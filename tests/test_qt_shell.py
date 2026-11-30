@@ -17255,6 +17255,59 @@ ApplicationWindow {
             finally:
                 controller._timer.stop()
 
+    def test_background_worker_retries_on_missing_heartbeat_and_stops_after_confirmation(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from qt_app.controllers import rescue_desk_controller as module
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / module.LAUNCHER_NAME).touch()
+            (root / "worker_gui.py").touch()
+            (root / ".env").write_text("WORKER_TOKEN=fixture-token\n", encoding="utf-8")
+            heartbeat = root / "heartbeat.json"
+            stopping = {
+                "state": "stopping",
+                "package_path": str(root),
+                "observed_at": datetime.now(timezone.utc).isoformat(),
+            }
+            heartbeat.write_text(json.dumps(stopping), encoding="utf-8")
+            controller = module.RescueDeskController(
+                root, heartbeat, lambda: False, background_allowed=lambda: True,
+            )
+            current = 100.0
+            try:
+                with (
+                    patch.object(module, "monotonic", side_effect=lambda: current),
+                    patch.object(controller, "_web_port_available", return_value=True),
+                    patch.object(module.subprocess, "Popen") as launch,
+                ):
+                    controller.enableBackground()
+                    launch.assert_not_called()
+                    self.assertTrue(controller._timer.isActive())
+                    stopping["observed_at"] = (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat()
+                    heartbeat.write_text(json.dumps(stopping), encoding="utf-8")
+                    controller._refresh()
+                    launch.assert_called_once()
+                    self.assertTrue(controller._timer.isActive())
+                    current += 20
+                    controller._refresh()
+                    launch.assert_called_once()
+
+                    current += 30
+                    controller._refresh()
+                    self.assertEqual(launch.call_count, 2)
+                    heartbeat.write_text(json.dumps({
+                        "state": "idle", "package_path": str(root),
+                        "observed_at": datetime.now(timezone.utc).isoformat(),
+                    }), encoding="utf-8")
+                    controller._refresh()
+                    self.assertFalse(controller._timer.isActive())
+                    current += 60
+                    controller._refresh()
+                    self.assertEqual(launch.call_count, 2)
+            finally:
+                controller._timer.stop()
+
     def test_rescue_desk_opens_restricted_nas_entry_without_local_web(self) -> None:
         from datetime import datetime, timezone
         from PySide6.QtNetwork import QHostAddress, QTcpServer

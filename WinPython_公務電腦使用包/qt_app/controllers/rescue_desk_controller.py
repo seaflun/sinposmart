@@ -28,6 +28,7 @@ from app_core.rescue_worker_install import (
 
 NAS_TASK_ENTRY_URL = "http://10.18.65.30:8091/"
 NAS_TASK_ENTRY_HEALTH_URL = f"{NAS_TASK_ENTRY_URL}task-entry/health"
+MAX_BACKGROUND_START_ATTEMPTS = 2
 WORKER_STATES = {
     "starting": "Worker 啟動中",
     "idle": "Worker 待命中",
@@ -61,6 +62,7 @@ class RescueDeskController(QObject):
         self._active = False
         self._background_enabled = False
         self._background_started = False
+        self._background_launch_attempts = 0
         self._launch_deadline = 0.0
         self._worker_state = ""
         self._web_state = "unconfirmed"
@@ -187,6 +189,7 @@ class RescueDeskController(QObject):
             DESKTOP_WEB_OPEN_BROWSER="false",
         )
         wscript = Path(os.environ.get("WINDIR", r"C:\Windows")) / "System32" / "wscript.exe"
+        self._launch_deadline = monotonic() + 45
         try:
             subprocess.Popen(
                 [str(wscript), str(self._package_dir / LAUNCHER_NAME)],
@@ -196,8 +199,6 @@ class RescueDeskController(QObject):
             )
         except OSError:
             self._problem = "無法啟動救護 Worker，請確認公務電腦使用包可執行。"
-        else:
-            self._launch_deadline = monotonic() + 45
         self.changed.emit()
 
     @Slot()
@@ -246,11 +247,15 @@ class RescueDeskController(QObject):
     def _start_background_if_ready(self) -> None:
         if not self._background_enabled or self._background_started or not self._background_allowed():
             return
-        if self._worker_state or self._launch_deadline > monotonic():
+        if self._worker_state in {"idle", "busy"}:
             self._background_started = True
         elif self._can_launch() and worker_has_token(self._package_dir):
-            self._background_started = True
-            self._launch_worker()
+            if self._background_launch_attempts < MAX_BACKGROUND_START_ATTEMPTS:
+                self._background_launch_attempts += 1
+                self._launch_worker()
+            else:
+                self._problem = self._problem or "救護 Worker 啟動後尚未回報，請在此頁手動啟動。"
+                self._background_started = True
         if self._background_started and not self._active:
             self._timer.stop()
 

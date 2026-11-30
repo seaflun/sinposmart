@@ -129,6 +129,41 @@ class CredentialRepositoryTests(unittest.TestCase):
                 self.assertNotIn("test-duty-pass", first.path.read_text(encoding="utf-8"))
                 self.assertNotIn("test-notice-pass", notice.path.read_text(encoding="utf-8"))
 
+    def test_personal_notice_is_promoted_once_and_available_after_switching_profiles(self):
+        from app_core import credential_repository as credentials
+        from app_core.notice_collection_service import FIXED_NOTICE_ACCOUNT
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old_profile = root / "old-profile"
+            new_profile = root / "new-profile"
+            shared = root / "shared"
+            shared.mkdir()
+            row = {"user_id": FIXED_NOTICE_ACCOUNT, "password": "old-profile-fixture"}
+            local = self.repository(old_profile / "DutyAutomation" / "saved_login.json").notice_repository()
+            self.assertTrue(local.save([row], FIXED_NOTICE_ACCOUNT))
+            original = local.path.read_bytes()
+            with (
+                patch.dict(os.environ, {"SINPOSMART_SHARED_CREDENTIALS_DIR": str(shared)}),
+                patch.dict(sys.modules, {"win32crypt": FakeDpapi}),
+                patch.object(credentials, "_validate_shared_storage"),
+            ):
+                with patch.dict(os.environ, {"LOCALAPPDATA": str(old_profile)}), patch.object(
+                    FakeDpapi, "CryptProtectData", wraps=FakeDpapi.CryptProtectData,
+                ) as encrypt:
+                    notice = credentials.create_default_credential_repository().notice_repository()
+                    self.assertEqual(notice.load().accounts[0]["password"], row["password"])
+                    self.assertEqual(encrypt.call_args.args[-1], 4)
+                with patch.dict(os.environ, {"LOCALAPPDATA": str(new_profile)}):
+                    notice = credentials.create_default_credential_repository().notice_repository()
+                    self.assertEqual(notice.load().accounts[0]["password"], row["password"])
+                    self.assertTrue(notice.save([dict(row, password="updated-shared-fixture")], FIXED_NOTICE_ACCOUNT))
+                with patch.dict(os.environ, {"LOCALAPPDATA": str(old_profile)}):
+                    notice = credentials.create_default_credential_repository().notice_repository()
+                    self.assertEqual(notice.load().accounts[0]["password"], "updated-shared-fixture")
+            self.assertEqual(local.path.read_bytes(), original)
+            self.assertFalse((shared / "saved_login.json").exists())
+
     def test_unavailable_shared_storage_cannot_fall_back_or_overwrite(self):
         from app_core import credential_repository as credentials
 

@@ -287,12 +287,30 @@ def _validate_shared_storage(directory: Path, *files: Path) -> None:
 class SharedCredentialRepository(CredentialRepository):
     uses_shared_storage = True
 
-    def __init__(self, path: Path, app_name: str, dpapi: Any | None) -> None:
+    def __init__(
+        self, path: Path, app_name: str, dpapi: Any | None, *, legacy_notice_path: Path | None = None,
+    ) -> None:
         super().__init__(path, app_name, dpapi, dpapi_flags=_CRYPTPROTECT_LOCAL_MACHINE)
         self._revision: bytes | None = None
+        self._legacy_notice_path = legacy_notice_path
 
     def notice_repository(self) -> CredentialRepository:
-        return SharedCredentialRepository(self.path.with_name("notice_login.json"), self.app_name, self.dpapi)
+        store = SharedCredentialRepository(self.path.with_name("notice_login.json"), self.app_name, self.dpapi)
+        source = self._legacy_notice_path
+        if source is None or source == store.path or store.path.exists() or not source.is_file():
+            return store
+
+        from app_core.notice_collection_service import FIXED_NOTICE_ACCOUNT
+
+        local = CredentialRepository(source, self.app_name, self.dpapi).load()
+        accounts = [
+            row for row in local.accounts
+            if row.get("user_id") == FIXED_NOTICE_ACCOUNT and row.get("password")
+        ]
+        if (local.can_persist and not local.invalid_file and len(accounts) == 1
+                and store.load().can_persist and not store.path.exists()):
+            store.save(accounts, FIXED_NOTICE_ACCOUNT)
+        return store
 
     def _read_payload(self) -> Any:
         raw = self.path.read_bytes()
@@ -354,8 +372,11 @@ def create_default_credential_repository(app_name: str = "SinpoSmart") -> Creden
         win32crypt = None
     shared_directory = os.environ.get("SINPOSMART_SHARED_CREDENTIALS_DIR", "").strip()
     prepared = Path(__file__).resolve().parents[2] / "local_data" / "DutyAutomation"
+    personal = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "DutyAutomation"
     if shared_directory or prepared.exists():
         directory = Path(shared_directory) if shared_directory else prepared
-        return SharedCredentialRepository(directory / "saved_login.json", app_name, win32crypt)
-    path = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "DutyAutomation" / "saved_login.json"
-    return CredentialRepository(path=path, app_name=app_name, dpapi=win32crypt)
+        return SharedCredentialRepository(
+            directory / "saved_login.json", app_name, win32crypt,
+            legacy_notice_path=personal / "notice_login.json",
+        )
+    return CredentialRepository(path=personal / "saved_login.json", app_name=app_name, dpapi=win32crypt)
