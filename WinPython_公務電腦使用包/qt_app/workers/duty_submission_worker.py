@@ -296,10 +296,12 @@ class DutyEntryQueueWorker(QObject):
                     request = DutySubmissionRequest("", "", 0, {"target_date": "", "actions": []})
                     self.requestFinished.emit(request_id)
         finally:
-            self._cancel_remaining()
-            self._close_browser_session()
-            self.stopped.emit()
-            QThread.currentThread().quit()
+            try:
+                self._cancel_remaining()
+                self._close_browser_session()
+            finally:
+                self.stopped.emit()
+                QThread.currentThread().quit()
 
     def _execute(self, request_id: int, request: DutySubmissionRequest) -> DutySubmissionResult:
         if self._rejected_credentials_session == (request.session_generation, request.user_id):

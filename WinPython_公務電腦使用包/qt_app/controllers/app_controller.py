@@ -14,7 +14,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import QObject, Property, QThread, QTimer, Qt, Signal, Slot
+from PySide6.QtCore import QObject, Property, QProcess, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtWidgets import QApplication
 
 from app_core.credential_repository import CredentialRepository
@@ -718,14 +718,48 @@ class AppController(QObject):
             self._pending_live_refresh_generation = None
             self._update_shutdown_started = True
         if not self._close_worker_admissions():
+            self._update_controller.report_shutdown_wait("勤務登打或通報收取")
+            return "busy"
+        notice_pending = self._notice_collection_controller.prepare_update_shutdown()
+        pending = notice_pending or self._update_shutdown_background_reason()
+        if pending:
+            self._update_controller.report_shutdown_wait(pending)
+            return "busy"
+
+        # This can enqueue a terminal result. Finish its worker while Qt still processes events.
+        self._finalize_active_tool_runs_for_shutdown()
+        pending = self._update_shutdown_background_reason()
+        if pending:
+            self._update_controller.report_shutdown_wait(pending)
             return "busy"
         self._update_shutdown_prepared = True
         return "ready"
+
+    def _update_shutdown_background_reason(self) -> str:
+        if self._operational_sync_workers or self._operational_sync_queue:
+            return "後台狀態同步"
+        labels = {
+            self._duty_execution_controller: "勤務登打瀏覽器",
+            self._duty_controller: "勤務資料查詢",
+            self._update_controller: "更新檢查或狀態回報",
+            self._session_controller: "登入驗證或帳密同步",
+            self._notice_collection_controller: "通報背景工作",
+        }
+        for thread in self.findChildren(QThread):
+            if thread.isRunning() or (thread.isFinished() and not thread.wait(0)):
+                return labels.get(thread.parent(), "其他背景工作")
+        for process in self.findChildren(QProcess):
+            if process.state() != QProcess.ProcessState.NotRunning:
+                if process.parent() is self._rescue_desk_controller:
+                    return "Windows 登入啟動捷徑作業"
+                return "背景程式"
+        return ""
 
     def _close_worker_admissions(self) -> bool:
         """Stop every timer and controller entry point before process exit."""
 
         self._worker_admissions_closed = True
+        self._background_manual_timer.stop()
         self._automatic_tools_timer.stop()
         self._hourly_refresh_timer.stop()
         self._board_retry_timer.stop()
@@ -743,6 +777,7 @@ class AppController(QObject):
             self._rescue_video_controller,
             self._civilpower_controller,
             self._notice_collection_controller,
+            self._rescue_desk_controller,
         ):
             prepare = getattr(controller, "prepare_shutdown_admission", None)
             if callable(prepare):
@@ -3068,17 +3103,21 @@ class AppController(QObject):
             return ""
 
     def _finalize_active_tool_runs_for_shutdown(self) -> None:
-        for tool_name, (tool_label, mode, _run_id) in tuple(self._active_tool_runs.items()):
-            self._shutdown_terminal_tool_runs.add(tool_name)
-            self._tool_run_failed(
-                tool_name,
-                tool_label,
-                "主程式關閉，未取得工具完成結果。",
-                mode=mode,
-                notify=False,
-                force=True,
-                allow_during_shutdown=True,
-            )
+        self._allow_shutdown_operational_sync = True
+        try:
+            for tool_name, (tool_label, mode, _run_id) in tuple(self._active_tool_runs.items()):
+                self._shutdown_terminal_tool_runs.add(tool_name)
+                self._tool_run_failed(
+                    tool_name,
+                    tool_label,
+                    "主程式關閉，未取得工具完成結果。",
+                    mode=mode,
+                    notify=False,
+                    force=True,
+                    allow_during_shutdown=True,
+                )
+        finally:
+            self._allow_shutdown_operational_sync = False
 
     def _rescue_video_run_succeeded(self, message: str) -> None:
         self._tool_run_finished(
@@ -3785,9 +3824,7 @@ class AppController(QObject):
                 thread.wait()
             self._tomorrow_schedule_thread_finished(request_id)
             thread.deleteLater()
-        self._allow_shutdown_operational_sync = True
         self._finalize_active_tool_runs_for_shutdown()
-        self._allow_shutdown_operational_sync = False
         self._duty_execution_controller.shutdown()
         self._duty_controller.shutdown()
         self._duty_sheet_controller.shutdown()

@@ -13,7 +13,7 @@ import zipfile
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, PropertyMock, call, patch
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -24109,6 +24109,116 @@ if return_code != 0 or loaded:
                         self.assertIn("1 筆到點自動登打", reason)
                 finally:
                     controller.shutdown()
+
+    def test_update_handoff_waits_for_browser_lane_cleanup_before_ready(self) -> None:
+        from PySide6.QtCore import QThread
+        from qt_app.controllers.app_controller import AppController
+
+        started = threading.Event()
+        release = threading.Event()
+
+        class ClosingBrowserThread(QThread):
+            def run(self):
+                started.set()
+                release.wait(5)
+
+        controller = AppController()
+        thread = ClosingBrowserThread(controller.dutyExecutionController)
+        thread.start()
+        try:
+            self.assertTrue(started.wait(1))
+            self.assertEqual(controller.prepareUpdateShutdown(), "busy")
+            self.assertIn("勤務登打瀏覽器", controller.updateController.statusText)
+            self.assertTrue(thread.isRunning())
+            release.set()
+            self.assertTrue(thread.wait(2000))
+            self.assertEqual(controller.prepareUpdateShutdown(), "ready")
+        finally:
+            release.set()
+            thread.wait(2000)
+            controller.shutdown()
+
+    def test_update_handoff_closes_notice_browser_off_the_gui_thread(self) -> None:
+        from PySide6.QtCore import QThread
+        from PySide6.QtTest import QTest
+        from app_core.notice_collection_service import NoticeCollectionService
+        from qt_app.controllers.app_controller import AppController
+
+        started = threading.Event()
+        release = threading.Event()
+        close_threads = []
+        gui_thread = QThread.currentThread()
+        controller = AppController()
+        notice = controller.noticeCollectionController
+
+        def close_browser():
+            close_threads.append(QThread.currentThread())
+            started.set()
+            release.wait(3)
+
+        try:
+            with patch.object(NoticeCollectionService, "has_browser_session", new_callable=PropertyMock, return_value=True), \
+                    patch.object(NoticeCollectionService, "close", side_effect=close_browser):
+                self.assertEqual(controller.prepareUpdateShutdown(), "busy")
+                self.assertTrue(started.wait(1))
+                self.assertIn("通報瀏覽器", controller.updateController.statusText)
+                self.assertIsNot(close_threads[0], gui_thread)
+                release.set()
+                for _ in range(20):
+                    QTest.qWait(10)
+                    if notice._browser_close_job is None:
+                        break
+                self.assertEqual(controller.prepareUpdateShutdown(), "ready")
+                self.assertEqual(len(close_threads), 1)
+        finally:
+            release.set()
+            controller.shutdown()
+
+    def test_rescue_startup_query_can_close_without_stopping_startup_install(self) -> None:
+        from PySide6.QtCore import QProcess
+        from qt_app.controllers.rescue_desk_controller import RescueDeskController
+
+        for action in ("check", "install"):
+            with self.subTest(action=action):
+                controller = RescueDeskController(Path.cwd(), Path("heartbeat.json"), lambda: False)
+                controller._startup_action = action
+                controller._timer.start()
+                with patch.object(controller._startup_process, "state", return_value=QProcess.ProcessState.Running), \
+                        patch.object(controller._startup_process, "kill") as kill:
+                    controller.prepare_shutdown_admission()
+                    self.assertEqual(kill.call_count, int(action == "check"))
+                    self.assertFalse(controller._timer.isActive())
+
+    def test_update_handoff_drains_results_created_by_shutdown(self) -> None:
+        from PySide6.QtTest import QTest
+        from qt_app.controllers.app_controller import AppController
+
+        started = threading.Event()
+        release = threading.Event()
+        events = []
+
+        def enqueue(record_type, **_fields):
+            events.append(record_type)
+            started.set()
+            release.wait(3)
+
+        controller = AppController(operational_sync_service=SimpleNamespace(enqueue_event=enqueue))
+        controller._active_tool_runs["duty_sheet"] = ("勤務表登打", "manual", "fixture-run")
+        try:
+            with patch.object(controller.toolController, "record_finished"):
+                self.assertEqual(controller.prepareUpdateShutdown(), "busy")
+                self.assertTrue(started.wait(1))
+                self.assertIn("後台狀態同步", controller.updateController.statusText)
+                release.set()
+                for _ in range(20):
+                    QTest.qWait(10)
+                    if not controller._operational_sync_workers:
+                        break
+                self.assertEqual(controller.prepareUpdateShutdown(), "ready")
+                self.assertEqual(events, ["tool_action_finished"])
+        finally:
+            release.set()
+            controller.shutdown()
 
     def test_update_shutdown_retries_closed_admissions_without_duplicate_logout(self) -> None:
         from app_core.session import LoginSession

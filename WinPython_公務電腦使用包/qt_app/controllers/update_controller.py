@@ -1004,6 +1004,19 @@ class UpdateController(UpdateWindowState):
         if self._remote_workers.pop(request_id, None) is not None:
             self.stateChanged.emit()
 
+    def report_shutdown_wait(self, reason: str) -> None:
+        """Expose drain progress without starting another status worker during shutdown."""
+        status = f"更新前正在等待{reason}結束"
+        if self._status_text == status:
+            return
+        self._status_text = status
+        self.stateChanged.emit()
+        self._show_view(
+            visible=True, phase="deferred", title="等待背景工作結束",
+            subtitle=reason, detail="背景工作結束後會繼續更新。",
+            progress=-1, busy=False, canInstall=False,
+        )
+
     @Slot(str)
     def deferUpdate(self, block_reason: str) -> None:
         if self._shutdown_admission:

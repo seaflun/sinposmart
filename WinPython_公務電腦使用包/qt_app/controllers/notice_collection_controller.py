@@ -106,6 +106,20 @@ class _NoticeSheetLinkJob(QThread):
             self.failed.emit()
 
 
+class _NoticeBrowserCloseJob(QThread):
+    def __init__(self, service: NoticeCollectionService, parent: QObject) -> None:
+        super().__init__(parent)
+        self._service = service
+        self.closed = False
+
+    def run(self) -> None:
+        try:
+            self._service.close()
+        except Exception:
+            return
+        self.closed = True
+
+
 class NoticeCollectionController(QObject):
     stateChanged = Signal()
     verificationStatusChanged = Signal()
@@ -137,6 +151,8 @@ class NoticeCollectionController(QObject):
         self._read_only = bool(read_only_acceptance)
         self._closing = False
         self._closed = False
+        self._browser_close_job: _NoticeBrowserCloseJob | None = None
+        self._browser_close_failed = False
         self._job = None
         self._schedule_data = {}
         self._status_text = ""
@@ -665,6 +681,30 @@ class NoticeCollectionController(QObject):
             self._job.requestInterruption()
         self.stateChanged.emit()
 
+    def prepare_update_shutdown(self) -> str:
+        if self._sheet_job is not None:
+            return "通報試算表查詢"
+        if self._job is not None:
+            return "通報收取"
+        if self._browser_close_failed:
+            return "通報瀏覽器清理失敗"
+        if self._closed or getattr(self._service, "has_browser_session", False) is not True:
+            return ""
+        if self._browser_close_job is None:
+            job = _NoticeBrowserCloseJob(self._service, self)
+            self._browser_close_job = job
+            job.finished.connect(self._browser_close_finished)
+            job.start()
+        return "通報瀏覽器關閉"
+
+    @Slot()
+    def _browser_close_finished(self) -> None:
+        job, self._browser_close_job = self._browser_close_job, None
+        if job is not None:
+            self._closed = job.closed
+            self._browser_close_failed = not job.closed
+            job.deleteLater()
+
     def shutdown(self) -> bool:
         self.prepare_shutdown_admission()
         if self._sheet_job is not None:
@@ -680,6 +720,9 @@ class NoticeCollectionController(QObject):
                 else:
                     self._failed(*outcome)
             self._job_finished()
+        if self._browser_close_job is not None:
+            self._browser_close_job.wait()
+            self._browser_close_finished()
         if not self._closed:
             self._service.close()
             self._closed = True

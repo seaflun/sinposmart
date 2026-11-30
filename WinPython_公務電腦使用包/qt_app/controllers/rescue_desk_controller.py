@@ -76,6 +76,7 @@ class RescueDeskController(QObject):
         self._web_port = web_port
         self._base_url = f"http://127.0.0.1:{web_port}"
         self._active = False
+        self._closing = False
         self._background_enabled = False
         self._background_started = False
         self._background_launch_attempts = 0
@@ -197,7 +198,7 @@ class RescueDeskController(QObject):
 
     @Slot(bool)
     def setActive(self, active: bool) -> None:
-        if active == self._active:
+        if self._closing or active == self._active:
             return
         self._active = active
         if not active:
@@ -218,12 +219,27 @@ class RescueDeskController(QObject):
 
     @Slot()
     def enableBackground(self) -> None:
-        if self._background_enabled:
+        if self._closing or self._background_enabled:
             return
         self._background_enabled = True
         self._register_windows_startup()
         self._timer.start()
         self._refresh()
+
+    def prepare_shutdown_admission(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self._active = False
+        self._nas_entry_ready = False
+        self._timer.stop()
+        if (self._startup_action == "check"
+                and self._startup_process.state() != QProcess.ProcessState.NotRunning):
+            # CheckOnly reads the shortcut. Let an in-progress shortcut install finish.
+            self._startup_process.kill()
+        for reply in (self._probe, self._nas_probe):
+            if reply is not None and reply.isRunning():
+                reply.abort()
 
     def _register_windows_startup(self) -> None:
         if self._startup_install_attempted or not self._background_allowed() or not self._bundled():
@@ -235,7 +251,7 @@ class RescueDeskController(QObject):
         self._start_windows_startup_process("check")
 
     def _start_windows_startup_process(self, action: str) -> bool:
-        if (self._startup_action or sys.platform != "win32" or self._startup_script is None
+        if (self._closing or self._startup_action or sys.platform != "win32" or self._startup_script is None
                 or not self._startup_script.is_file()):
             return False
         self._startup_action = action
@@ -382,6 +398,8 @@ class RescueDeskController(QObject):
         }
 
     def _refresh(self) -> None:
+        if self._closing:
+            return
         if self._background_enabled:
             self._register_windows_startup()
         self._read_worker_state()

@@ -1399,6 +1399,10 @@ class NoticeCollectionService:
                        for key, record in self._state.get("manual", {}).items()
                        if key not in self._state["collected"]))
 
+    @property
+    def has_browser_session(self) -> bool:
+        return self._browser is not None
+
     def close(self) -> None:
         if self._browser is not None:
             self._browser.close()
