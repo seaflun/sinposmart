@@ -151,6 +151,7 @@ class AppController(QObject):
                 and not self._worker_admissions_closed
             ),
             self,
+            background_allowed=lambda: not self._read_only_acceptance and not self._worker_admissions_closed,
         )
         self._diagnostics_service = diagnostics_service or DiagnosticsService(package_root)
         self._diagnostics_status = ""

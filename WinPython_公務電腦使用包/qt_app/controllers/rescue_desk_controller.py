@@ -7,6 +7,7 @@ import json
 import os
 import socket
 import subprocess
+import sys
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,8 +17,17 @@ from PySide6.QtCore import QObject, Property, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkProxy, QNetworkReply, QNetworkRequest
 
+from app_core.rescue_worker_install import (
+    BUNDLED_MARKER,
+    LAUNCHER_NAME,
+    worker_directory,
+    worker_has_token,
+    worker_package_installed,
+)
 
-LAUNCHER_NAME = "RUN_WORKER_GUI_WINPYTHON.vbs"
+
+NAS_TASK_ENTRY_URL = "http://10.18.65.30:8091/"
+NAS_TASK_ENTRY_HEALTH_URL = f"{NAS_TASK_ENTRY_URL}task-entry/health"
 WORKER_STATES = {
     "starting": "Worker 啟動中",
     "idle": "Worker 待命中",
@@ -39,19 +49,25 @@ class RescueDeskController(QObject):
         parent: QObject | None = None,
         *,
         web_port: int = 8090,
+        background_allowed: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__(parent)
         self._package_dir = package_dir.resolve()
         self._heartbeat_path = heartbeat_path
         self._authorized = authorized
+        self._background_allowed = background_allowed or (lambda: False)
         self._web_port = web_port
         self._base_url = f"http://127.0.0.1:{web_port}"
         self._active = False
+        self._background_enabled = False
+        self._background_started = False
         self._launch_deadline = 0.0
         self._worker_state = ""
         self._web_state = "unconfirmed"
         self._problem = ""
         self._probe: QNetworkReply | None = None
+        self._nas_probe: QNetworkReply | None = None
+        self._nas_entry_ready = False
         self._network = QNetworkAccessManager(self)
         self._network.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
         self._timer = QTimer(self)
@@ -59,15 +75,22 @@ class RescueDeskController(QObject):
         self._timer.timeout.connect(self._refresh)
 
     @classmethod
-    def for_public_pc(cls, authorized: Callable[[], bool], parent: QObject) -> RescueDeskController:
-        configured = os.environ.get("SINPOSMART_AMBULANCE_WORKER_DIR", "").strip()
-        package = Path(configured or "D:/WinPython_公務電腦使用包")
+    def for_public_pc(
+        cls, authorized: Callable[[], bool], parent: QObject, *, background_allowed: Callable[[], bool],
+    ) -> RescueDeskController:
+        package = worker_directory(Path(__file__).resolve().parents[2])
         local_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
         heartbeat = local_data / "AmbulanceReturnBot" / "worker_heartbeat.json"
-        return cls(package, heartbeat, authorized, parent)
+        return cls(package, heartbeat, authorized, parent, background_allowed=background_allowed)
 
     def _installed(self) -> bool:
-        return (self._package_dir / LAUNCHER_NAME).is_file() and (self._package_dir / "worker_gui.py").is_file()
+        return worker_package_installed(self._package_dir)
+
+    def _bundled(self) -> bool:
+        return (self._package_dir / BUNDLED_MARKER).is_file()
+
+    def _needs_worker_token(self) -> bool:
+        return self._bundled() and not worker_has_token(self._package_dir)
 
     @Property(str, notify=changed)
     def statusText(self) -> str:
@@ -75,6 +98,10 @@ class RescueDeskController(QObject):
             return self._problem
         if not self._installed():
             return "找不到救護 Worker 套件。"
+        if self._worker_state and self._nas_entry_ready:
+            return f"{WORKER_STATES[self._worker_state]}，NAS 登打入口可用。"
+        if self._needs_worker_token():
+            return "救護 Worker 已安裝，請先於 Worker 的 .env 設定 WORKER_TOKEN。"
         if self._web_state == "foreign":
             return "本機登打連接埠由其他程式使用。"
         if self._worker_state:
@@ -90,17 +117,21 @@ class RescueDeskController(QObject):
             return "無法確認本機登打頁。"
         return "正在確認本機登打頁。"
 
+    def _can_launch(self) -> bool:
+        return (
+            self._installed() and self._web_state == "absent"
+            and not self._needs_worker_token() and not self._worker_state
+            and self._launch_deadline <= monotonic()
+        )
+
     @Property(bool, notify=changed)
     def canStart(self) -> bool:
-        return (
-            self._active and self._installed() and self._web_state == "absent"
-            and not self._worker_state and self._launch_deadline <= monotonic()
-        )
+        return self._active and self._can_launch()
 
     @Property(bool, notify=changed)
     def canOpen(self) -> bool:
         return (
-            self._active and self._installed() and self._web_state == "ready"
+            self._active and self._installed() and (self._nas_entry_ready or self._web_state == "ready")
             and self._worker_state in {"idle", "busy"}
         )
 
@@ -109,7 +140,11 @@ class RescueDeskController(QObject):
         if active == self._active:
             return
         self._active = active
-        if active:
+        if not active:
+            self._nas_entry_ready = False
+            if self._nas_probe is not None:
+                self._nas_probe.abort()
+        if active or (self._background_enabled and not self._background_started):
             self._timer.start()
             self._refresh()
         else:
@@ -120,9 +155,19 @@ class RescueDeskController(QObject):
             self.changed.emit()
 
     @Slot()
-    def startWorker(self) -> None:
-        if not self._authorized() or not self.canStart:
+    def enableBackground(self) -> None:
+        if self._background_enabled:
             return
+        self._background_enabled = True
+        self._timer.start()
+        self._refresh()
+
+    @Slot()
+    def startWorker(self) -> None:
+        if self._authorized() and self.canStart:
+            self._launch_worker()
+
+    def _launch_worker(self) -> None:
         self._read_worker_state()
         if self._worker_state or not self._web_port_available():
             self._refresh()
@@ -133,6 +178,9 @@ class RescueDeskController(QObject):
             for key, value in os.environ.items()
             if not key.upper().startswith("SINPOSMART_") and key.upper() not in {"DUTY_ACCOUNT", "DUTY_PASSWORD"}
         }
+        if self._bundled():
+            env = {key: value for key, value in env.items() if not key.upper().startswith("WORKER_")}
+            env["WINPYTHON_DIR"] = str(Path(sys.executable).parent)
         env.update(
             WORKER_GUI_START_MINIMIZED="true",
             WORKER_STARTUP_LAUNCHER_ENABLED="false",
@@ -156,7 +204,8 @@ class RescueDeskController(QObject):
     def openEntry(self) -> None:
         if not self._authorized() or not self.canOpen:
             return
-        if not QDesktopServices.openUrl(QUrl(f"{self._base_url}/task-entry")):
+        url = NAS_TASK_ENTRY_URL if self._nas_entry_ready else f"{self._base_url}/task-entry"
+        if not QDesktopServices.openUrl(QUrl(url)):
             self._problem = "無法開啟登打網頁。"
             self.changed.emit()
 
@@ -189,7 +238,54 @@ class RescueDeskController(QObject):
                 )
                 self._probe = self._network.get(request)
                 self._probe.finished.connect(self._probe_finished)
+        if self._active:
+            self._refresh_nas_entry()
+        self._start_background_if_ready()
         self.changed.emit()
+
+    def _start_background_if_ready(self) -> None:
+        if not self._background_enabled or self._background_started or not self._background_allowed():
+            return
+        if self._worker_state or self._launch_deadline > monotonic():
+            self._background_started = True
+        elif self._can_launch() and worker_has_token(self._package_dir):
+            self._background_started = True
+            self._launch_worker()
+        if self._background_started and not self._active:
+            self._timer.stop()
+
+    def _refresh_nas_entry(self) -> None:
+        if not self._installed() or self._worker_state not in {"idle", "busy"}:
+            self._nas_entry_ready = False
+            return
+        if self._nas_probe is not None:
+            return
+        request = QNetworkRequest(QUrl(NAS_TASK_ENTRY_HEALTH_URL))
+        request.setTransferTimeout(1500)
+        request.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute,
+                             QNetworkRequest.RedirectPolicy.ManualRedirectPolicy)
+        self._nas_probe = self._network.get(request)
+        self._nas_probe.finished.connect(self._nas_probe_finished)
+
+    def _nas_probe_finished(self) -> None:
+        reply, self._nas_probe = self._nas_probe, None
+        if reply is None:
+            return
+        try:
+            self._nas_entry_ready = False
+            if (self._active and self._worker_state in {"idle", "busy"}
+                    and reply.error() == QNetworkReply.NetworkError.NoError
+                    and reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute) == 200):
+                try:
+                    payload = json.loads(bytes(reply.read(1025)))
+                    self._nas_entry_ready = isinstance(payload, dict) and (
+                        payload.get("ok") is True and payload.get("mode") == "task_entry"
+                    )
+                except (ValueError, TypeError):
+                    pass
+            self.changed.emit()
+        finally:
+            reply.deleteLater()
 
     def _web_port_available(self) -> bool:
         try:

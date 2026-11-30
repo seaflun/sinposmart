@@ -2,6 +2,17 @@
   "history_floor_version": "2026.09.24.0656",
   "releases": [
     {
+      "version": "2026.11.30.1411",
+      "period": "2026/11/30",
+      "title": "內建救護 Worker 與背景啟用",
+      "items": [
+        "一站通更新包內建救護 Worker 2026.11.30.1332，更新時安裝相依套件並準備本機 Worker，保留既有 Worker 設定。",
+        "本機 Worker 已設定 NAS token 時，開啟一站通即可啟用救護 Worker，值班帳號登出後仍可執行。",
+        "救災救護台支援通過就緒檢查的 NAS 專用入口，並保留本機登打入口。",
+        "修正左上角 SinpoSmart_一站通標題被截斷。"
+      ]
+    },
+    {
       "version": "2026.11.30.1330",
       "period": "2026/11/30",
       "title": "SinpoSmart_一站通整合救災救護台",

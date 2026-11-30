@@ -526,6 +526,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     app.sinposmart_main_window = root_window
     if not isolated_startup:
         QTimer.singleShot(0, controller.resumePendingAutoLogin)
+        QTimer.singleShot(0, controller.rescueDeskController.enableBackground)
     root_window.windowTitleChanged.connect(
         lambda _title: schedule_windows_title_bar(root_window)
     )

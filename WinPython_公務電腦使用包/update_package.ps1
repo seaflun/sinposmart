@@ -1011,6 +1011,7 @@ try {
         "app_core\notice_collection_browser.py",
         "app_core\notice_collection_dom.js",
         "app_core\operational_sync_service.py",
+        "app_core\rescue_worker_install.py",
         "app_core\credential_repository.py",
         "app_core\duty_sheet_service.py",
         "app_core\daily_vehicle_service.py",

@@ -17082,6 +17082,9 @@ ApplicationWindow {
             QTest.qWait(30)
 
             panel = root.findChild(QObject, "rescueDeskPage")
+            title = root.findChild(QObject, "appTitleLabel")
+            self.assertEqual(title.property("text"), "SinpoSmart_\u4e00\u7ad9\u901a")
+            self.assertGreaterEqual(title.property("width"), title.property("implicitWidth") - 0.5)
             self.assertEqual(root.property("title"), "救災救護台")
             self.assertTrue(panel.property("visible"))
             self.assertFalse(root.findChild(QObject, "dutyTaskArea").property("visible"))
@@ -17204,6 +17207,123 @@ ApplicationWindow {
             finally:
                 controller.setActive(False)
                 server.close()
+
+    def test_rescue_worker_starts_in_background_without_duty_login_once_configured(self) -> None:
+        from PySide6.QtNetwork import QHostAddress, QTcpServer
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication
+        from qt_app.controllers import rescue_desk_controller as module
+
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+        probe = QTcpServer()
+        self.assertTrue(probe.listen(QHostAddress.SpecialAddress.LocalHost, 0))
+        port = probe.serverPort()
+        probe.close()
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            (package / module.LAUNCHER_NAME).touch()
+            (package / "worker_gui.py").touch()
+            (package / module.BUNDLED_MARKER).touch()
+            settings = package / ".env"
+            settings.write_text("WORKER_TOKEN=\n", encoding="utf-8")
+            allowed = False
+            controller = module.RescueDeskController(
+                package, package / "heartbeat.json", lambda: False, web_port=port,
+                background_allowed=lambda: allowed,
+            )
+            controller._timer.setInterval(15)
+            try:
+                with patch.object(module.subprocess, "Popen") as launch:
+                    controller.enableBackground()
+                    QTest.qWait(45)
+                    launch.assert_not_called()
+
+                    allowed = True
+                    QTest.qWait(45)
+                    launch.assert_not_called()
+
+                    settings.write_text("WORKER_TOKEN=fixture-token\n", encoding="utf-8")
+                    QTest.qWait(90)
+                    launch.assert_called_once()
+                    self.assertFalse(controller.canStart)
+                    self.assertFalse(controller.canOpen)
+                    controller.setActive(True)
+                    controller.setActive(False)
+                    QTest.qWait(45)
+                    launch.assert_called_once()
+            finally:
+                controller._timer.stop()
+
+    def test_rescue_desk_opens_restricted_nas_entry_without_local_web(self) -> None:
+        from datetime import datetime, timezone
+        from PySide6.QtNetwork import QHostAddress, QTcpServer
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication
+        from qt_app.controllers import rescue_desk_controller as module
+
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+        local_port_probe = QTcpServer()
+        self.assertTrue(local_port_probe.listen(QHostAddress.SpecialAddress.LocalHost, 0))
+        local_port = local_port_probe.serverPort()
+        local_port_probe.close()
+        nas = QTcpServer()
+        self.assertTrue(nas.listen(QHostAddress.SpecialAddress.LocalHost, 0))
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            (package / module.LAUNCHER_NAME).touch()
+            (package / "worker_gui.py").touch()
+            heartbeat = package / "heartbeat.json"
+            heartbeat.write_text(json.dumps({
+                "state": "idle",
+                "observed_at": datetime.now(timezone.utc).isoformat(),
+                "package_path": str(package),
+            }), encoding="utf-8")
+            requests_seen = []
+            ready = False
+
+            def respond() -> None:
+                sock = nas.nextPendingConnection()
+
+                def reply() -> None:
+                    requests_seen.append(bytes(sock.readAll()).split(b"\r\n", 1)[0])
+                    body = b'{"ok":true,"mode":"task_entry"}'
+                    if ready:
+                        status = b"200 OK\r\n"
+                    else:
+                        status = b"302 Found\r\nLocation: /other\r\n"
+                    sock.write(b"HTTP/1.1 " + status + b"Connection: close\r\nContent-Length: "
+                               + str(len(body)).encode() + b"\r\n\r\n" + body)
+                    sock.disconnectFromHost()
+
+                sock.readyRead.connect(reply)
+
+            nas.newConnection.connect(respond)
+            health = f"http://127.0.0.1:{nas.serverPort()}/task-entry/health"
+            controller = module.RescueDeskController(package, heartbeat, lambda: True, web_port=local_port)
+            with patch.object(module, "NAS_TASK_ENTRY_HEALTH_URL", health), patch.object(
+                module.QDesktopServices, "openUrl", return_value=True
+            ) as open_url:
+                try:
+                    controller.setActive(True)
+                    QTest.qWait(120)
+                    self.assertFalse(controller.canOpen)
+                    self.assertEqual(requests_seen, [b"GET /task-entry/health HTTP/1.1"])
+                    controller.openEntry()
+                    open_url.assert_not_called()
+
+                    ready = True
+                    controller.setActive(False)
+                    controller.setActive(True)
+                    QTest.qWait(120)
+                    self.assertTrue(controller.canOpen)
+                    self.assertFalse(controller.canStart)
+                    controller.openEntry()
+                    self.assertEqual(open_url.call_args.args[0].toString(), module.NAS_TASK_ENTRY_URL)
+                finally:
+                    controller.setActive(False)
+                    nas.close()
 
     def test_qml_controls_apply_hover_feedback_from_design_tokens(self) -> None:
         from PySide6.QtCore import QObject, QPointF, Qt

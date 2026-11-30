@@ -6,6 +6,9 @@ from __future__ import annotations
 import importlib.util
 import platform
 import sys
+from pathlib import Path
+
+from app_core.rescue_worker_install import BUNDLE_DIRECTORY, install_bundled_worker, missing_worker_modules
 
 
 REQUIRED_MODULES = [
@@ -65,6 +68,19 @@ def main() -> int:
     except Exception as exc:
         fail(f"Chrome / ChromeDriver test failed: {exc}")
     ok("Chrome / ChromeDriver can start.")
+
+    package = Path(__file__).resolve().parent
+    if (package / BUNDLE_DIRECTORY).is_dir():
+        worker_missing = missing_worker_modules()
+        if worker_missing:
+            print(f"[WARN] Rescue Worker is missing runtime modules: {', '.join(worker_missing)}.")
+        else:
+            try:
+                install_bundled_worker(package)
+            except (OSError, ValueError):
+                print("[WARN] Bundled rescue Worker preparation failed. Check the configured installation directory.")
+            else:
+                ok("Local rescue Worker package is available.")
 
     ok("Environment check passed. Start the PySide6/QML SinpoSmart with duty_gui.pyw.")
     return 0

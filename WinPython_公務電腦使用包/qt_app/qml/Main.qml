@@ -554,7 +554,6 @@ ApplicationWindow {
 
             Label {
                 objectName: "appTitleLabel"
-                Layout.preferredWidth: 98
                 text: "SinpoSmart_一站通"
                 color: Design.infoText
                 font.pixelSize: Design.controlSize

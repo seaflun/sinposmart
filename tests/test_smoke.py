@@ -1795,6 +1795,60 @@ function Start-DutyGui {{ $script:restartedProcessId = 456; return $true }}
         self.assertNotIn("System.Diagnostics.ProcessStartInfo", launcher)
         self.assertNotIn("PYTHON_EXE", launcher)
 
+    def test_bundled_rescue_worker_prepares_local_install_without_starting(self) -> None:
+        installer = package_module("app_core.rescue_worker_install")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "DutyPackage"
+            bundle = root / "rescue_worker_bundle"
+            bundle.mkdir(parents=True)
+            for filename in ("RUN_WORKER_GUI_WINPYTHON.vbs", "worker_gui.py", "requirements.txt"):
+                (bundle / filename).touch()
+            (bundle / "VERSION.txt").write_text("2026.11.30.1332\n", encoding="utf-8")
+            (bundle / ".env.example").write_text(
+                "WORKER_TOKEN=\nWORKER_ID=public-duty-pc\nWORKER_STARTUP_LAUNCHER_ENABLED=true\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"COMPUTERNAME": "Fixture-PC"}), mock.patch(
+                "app_core.rescue_worker_install.LEGACY_WORKER_DIR", Path(directory) / "Legacy"
+            ), mock.patch("subprocess.Popen") as launch:
+                target = installer.install_bundled_worker(root, "")
+                self.assertEqual(target, installer.worker_directory(root, ""))
+                self.assertEqual(target.parent.parent, root.parent)
+                self.assertTrue((target / "RUN_WORKER_GUI_WINPYTHON.vbs").is_file())
+                settings = target / ".env"
+                self.assertIn("WORKER_ID=sinposmart-fixture-pc", settings.read_text(encoding="utf-8"))
+                self.assertIn("WORKER_STARTUP_LAUNCHER_ENABLED=false", settings.read_text(encoding="utf-8"))
+                self.assertFalse(installer.worker_has_token(target))
+                settings.write_text("WORKER_TOKEN=fixture-test-value\n", encoding="utf-8")
+                self.assertTrue(installer.worker_has_token(target))
+                self.assertEqual(installer.install_bundled_worker(root, ""), target)
+                self.assertEqual(settings.read_text(encoding="utf-8"), "WORKER_TOKEN=fixture-test-value\n")
+                launch.assert_not_called()
+
+    def test_bundled_rescue_worker_preserves_existing_and_incomplete_locations(self) -> None:
+        installer = package_module("app_core.rescue_worker_install")
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "DutyPackage"
+            (root / "rescue_worker_bundle").mkdir(parents=True)
+            existing = base / "ExistingWorker"
+            existing.mkdir()
+            config = existing / ".env"
+            config.write_bytes(b"WORKER_TOKEN=fixture-existing")
+            for filename in ("RUN_WORKER_GUI_WINPYTHON.vbs", "worker_gui.py"):
+                (existing / filename).touch()
+            self.assertEqual(installer.install_bundled_worker(root, str(existing)), existing)
+            self.assertEqual(config.read_bytes(), b"WORKER_TOKEN=fixture-existing")
+            incomplete = base / "IncompleteWorker"
+            incomplete.mkdir()
+            existing_config = incomplete / ".env"
+            existing_config.write_bytes(b"existing fixture")
+            with self.assertRaises(FileExistsError):
+                installer.install_bundled_worker(root, str(incomplete))
+            self.assertEqual(existing_config.read_bytes(), b"existing fixture")
+
     def test_environment_check_targets_qt_runtime_not_legacy_tk(self) -> None:
         source = (package_dir() / "check_environment.py").read_text(encoding="utf-8-sig")
 

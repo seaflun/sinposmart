@@ -32,6 +32,7 @@ temp/
 cache/
 .cache/
 .worktrees/
+/WinPython_*/rescue_worker_bundle/
 .agents/
 skills-lock.json
 google_site_duty_board/**/.clasp.json
