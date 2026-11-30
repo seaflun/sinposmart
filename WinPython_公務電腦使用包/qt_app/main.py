@@ -477,7 +477,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     configure_windows_notification_identity()
     app = QApplication(arguments)
     app.setApplicationName("SinpoSmart")
-    app.setApplicationDisplayName("SinpoSmart_一站通")
+    app.setApplicationDisplayName("SinpoSmart")
     if APP_ICON_PATH.is_file():
         app.setWindowIcon(QIcon(str(APP_ICON_PATH)))
 

@@ -2,6 +2,16 @@
   "history_floor_version": "2026.09.24.0656",
   "releases": [
     {
+      "version": "2026.11.30.2132",
+      "period": "2026/11/30",
+      "title": "SinpoSmart 視窗與救災救護台調整",
+      "items": [
+        "主視窗標題顯示 SinpoSmart，救災救護頁移除檢查更新按鈕。",
+        "開啟救災救護頁時查詢目前 Windows 帳號的啟動捷徑，顯示未設定、已確認或路徑不符。",
+        "內建救護 Worker 2026.11.30.2132 使用一般 Chrome 在 Windows 背景桌面登打。"
+      ]
+    },
+    {
       "version": "2026.11.30.1645",
       "period": "2026/11/30",
       "title": "一站通整合救災救護台與 Windows 登入啟動",

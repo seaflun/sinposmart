@@ -66,6 +66,8 @@ class RescueDeskController(QObject):
         self._background_allowed = background_allowed or (lambda: False)
         self._startup_script = startup_script
         self._startup_status = "尚未確認"
+        self._startup_action = ""
+        self._startup_install_attempted = False
         self._startup_process = QProcess(self)
         self._startup_process.setStandardOutputFile(QProcess.nullDevice())
         self._startup_process.setStandardErrorFile(QProcess.nullDevice())
@@ -205,6 +207,8 @@ class RescueDeskController(QObject):
         if active or (self._background_enabled and not self._background_started):
             self._timer.start()
             self._refresh()
+            if active:
+                self._check_windows_startup()
         else:
             self._timer.stop()
             self._web_state = "unconfirmed"
@@ -222,26 +226,57 @@ class RescueDeskController(QObject):
         self._refresh()
 
     def _register_windows_startup(self) -> None:
-        if (sys.platform != "win32" or not self._background_allowed() or not self._bundled()
-                or self._startup_script is None or not self._startup_script.is_file()):
+        if self._startup_install_attempted or not self._background_allowed() or not self._bundled():
             return
-        self._startup_status = "正在設定此 Windows 帳號"
-        self._startup_process.start(
-            "powershell.exe",
-            ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-             "-WindowStyle", "Hidden", "-File", str(self._startup_script)],
-        )
+        if self._start_windows_startup_process("install"):
+            self._startup_install_attempted = True
+
+    def _check_windows_startup(self) -> None:
+        self._start_windows_startup_process("check")
+
+    def _start_windows_startup_process(self, action: str) -> bool:
+        if (self._startup_action or sys.platform != "win32" or self._startup_script is None
+                or not self._startup_script.is_file()):
+            return False
+        self._startup_action = action
+        check_only = action == "check"
+        self._startup_status = "正在檢查此 Windows 帳號" if check_only else "正在設定此 Windows 帳號"
+        arguments = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                     "-WindowStyle", "Hidden", "-File", str(self._startup_script)]
+        if check_only:
+            arguments.append("-CheckOnly")
+        self._startup_process.start("powershell.exe", arguments)
+        self.changed.emit()
+        return True
 
     def _startup_shortcut_finished(self, exit_code: int, status: QProcess.ExitStatus) -> None:
-        if exit_code == 0 and status == QProcess.ExitStatus.NormalExit:
+        if not self._startup_action:
+            return
+        if status != QProcess.ExitStatus.NormalExit:
+            self._startup_shortcut_error()
+            return
+        if self._startup_action == "check":
+            self._startup_status = {
+                0: "已確認此帳號的啟動捷徑",
+                3: "此帳號未設定啟動捷徑",
+                4: "啟動捷徑指向其他位置",
+            }.get(exit_code, "無法確認此帳號的啟動捷徑")
+        elif exit_code == 0:
             self._startup_status = "此帳號下次登入時啟動"
-            self.changed.emit()
         else:
             self._startup_shortcut_error()
+            return
+        self._startup_action = ""
+        self.changed.emit()
 
     def _startup_shortcut_error(self, *_args: object) -> None:
-        self._startup_status = "此帳號的登入啟動設定失敗"
-        self.changed.emit()
+        if self._startup_action:
+            self._startup_status = (
+                "無法確認此帳號的啟動捷徑" if self._startup_action == "check"
+                else "此帳號的登入啟動設定失敗"
+            )
+            self._startup_action = ""
+            self.changed.emit()
 
     @Slot()
     def startWorker(self) -> None:
@@ -347,6 +382,8 @@ class RescueDeskController(QObject):
         }
 
     def _refresh(self) -> None:
+        if self._background_enabled:
+            self._register_windows_startup()
         self._read_worker_state()
         if self._worker_state:
             self._launch_deadline = 0.0

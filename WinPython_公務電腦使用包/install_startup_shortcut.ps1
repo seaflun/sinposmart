@@ -1,3 +1,5 @@
+param([switch]$CheckOnly)
+
 $ErrorActionPreference = "Stop"
 
 $projectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -14,16 +16,24 @@ if (-not $startupDir) {
     throw "Cannot locate the startup folder for the current Windows user."
 }
 $shortcutPath = Join-Path $startupDir "SinpoSmart.lnk"
+$exists = Test-Path -LiteralPath $shortcutPath -PathType Leaf
+if ($CheckOnly -and -not $exists) {
+    exit 3
+}
+
 $iconPath = Join-Path $projectDir "duty_tray_icon.ico"
 
 $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut($shortcutPath)
 $targetPath = Join-Path $env:WINDIR "System32\wscript.exe"
 $arguments = '"' + $launcher + '"'
-if ((Test-Path -LiteralPath $shortcutPath -PathType Leaf) -and
+if ($exists -and
     $shortcut.TargetPath -eq $targetPath -and $shortcut.Arguments -eq $arguments -and
     $shortcut.WorkingDirectory -eq $projectDir) {
     return
+}
+if ($CheckOnly) {
+    exit 4
 }
 
 $shortcut.TargetPath = $targetPath

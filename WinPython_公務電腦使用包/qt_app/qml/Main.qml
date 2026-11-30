@@ -554,7 +554,7 @@ ApplicationWindow {
 
             Label {
                 objectName: "appTitleLabel"
-                text: "SinpoSmart_一站通"
+                text: "SinpoSmart"
                 color: Design.infoText
                 font.pixelSize: Design.controlSize
                 font.bold: true
@@ -832,7 +832,6 @@ ApplicationWindow {
 
         RescueDeskPage {
             controller: window.backend.rescueDeskController
-            updateController: window.backend.updateController
             modeActive: modeTabs.currentIndex === 2 && window.backend.sessionController.isLoggedIn
             canOperate: !window.backend.readOnlyAcceptance && window.backend.sessionController.actorNo.length > 0
         }

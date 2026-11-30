@@ -8,7 +8,6 @@ ColumnLayout {
     id: rescueDeskPage
     objectName: "rescueDeskPage"
     required property var controller
-    required property var updateController
     required property bool modeActive
     required property bool canOperate
     visible: modeActive
@@ -114,16 +113,6 @@ ColumnLayout {
                     }
                 }
             }
-        }
-
-        AppleButton {
-            objectName: "rescueDeskCheckUpdatesButton"
-            Layout.columnSpan: 2
-            Layout.alignment: Qt.AlignRight
-            text: rescueDeskPage.updateController.isChecking ? "檢查中…" : "檢查一站通更新"
-            enabled: rescueDeskPage.canOperate && !rescueDeskPage.updateController.isChecking
-                     && !rescueDeskPage.updateController.updateDeferred
-            onClicked: rescueDeskPage.updateController.check()
         }
     }
 

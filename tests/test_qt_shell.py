@@ -16691,7 +16691,7 @@ ApplicationWindow {
         self.assertIn("readonly property int toolUsageMaxHeight: 104", design)
         self.assertNotIn("delegate: Rectangle", tool_usage)
         self.assertNotIn("emptyUsageCard", tool_usage)
-        self.assertIn('app.setApplicationDisplayName("SinpoSmart_一站通")', entrypoint)
+        self.assertIn('app.setApplicationDisplayName("SinpoSmart")', entrypoint)
         self.assertIn("configure_windows_notification_identity()", entrypoint)
         self.assertIn('APP_USER_MODEL_ID = "TYFD.DutyAutomation"', tray_controller)
         self.assertIn("ensure_windows_notification_shortcut()", tray_controller)
@@ -17083,13 +17083,14 @@ ApplicationWindow {
 
             panel = root.findChild(QObject, "rescueDeskPage")
             title = root.findChild(QObject, "appTitleLabel")
-            self.assertEqual(title.property("text"), "SinpoSmart_\u4e00\u7ad9\u901a")
+            self.assertEqual(title.property("text"), "SinpoSmart")
             self.assertGreaterEqual(title.property("width"), title.property("implicitWidth") - 0.5)
             self.assertEqual(root.property("title"), "救災救護台")
             self.assertTrue(panel.property("visible"))
             self.assertFalse(root.findChild(QObject, "dutyTaskArea").property("visible"))
             self.assertFalse(root.findChild(QObject, "rescueDeskStartWorkerButton").property("enabled"))
-            self.assertTrue(root.findChild(QObject, "rescueDeskCheckUpdatesButton").property("visible"))
+            self.assertIsNone(root.findChild(QObject, "rescueDeskCheckUpdatesButton"))
+            self.assertIsNotNone(root.findChild(QObject, "checkForUpdatesMenuItem"))
             self.assertEqual(root.findChild(QObject, "rescueDeskActivityLog").property("text"), "尚無執行紀錄")
             controller.sessionController.logout()
             self.assertEqual(mode_tabs.property("currentIndex"), 0)
@@ -17166,8 +17167,42 @@ ApplicationWindow {
                 self.assertEqual(controller.windowsStartupText, "正在設定此 Windows 帳號")
                 controller._startup_shortcut_finished(0, QProcess.ExitStatus.NormalExit)
                 self.assertEqual(controller.windowsStartupText, "此帳號下次登入時啟動")
-                controller._startup_shortcut_finished(1, QProcess.ExitStatus.NormalExit)
-                self.assertEqual(controller.windowsStartupText, "此帳號的登入啟動設定失敗")
+                controller._register_windows_startup()
+                start.assert_called_once()
+                controller._timer.stop()
+
+    def test_rescue_desk_checks_existing_windows_startup_without_registering(self) -> None:
+        from PySide6.QtCore import QProcess
+        from PySide6.QtWidgets import QApplication
+        from qt_app.controllers import rescue_desk_controller as rescue_desk
+
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            script = package / "install_startup_shortcut.ps1"
+            script.touch()
+            controller = rescue_desk.RescueDeskController(
+                package, package / "heartbeat.json", lambda: False, startup_script=script,
+            )
+            try:
+                with patch.object(rescue_desk.sys, "platform", "win32"), \
+                        patch.object(controller, "_refresh"), patch.object(controller._startup_process, "start") as start:
+                    controller.setActive(True)
+                    start.assert_called_once()
+                    self.assertEqual(start.call_args.args[1][-2:], [str(script), "-CheckOnly"])
+                    for attempt, code, message in (
+                        (1, 4, "啟動捷徑指向其他位置"),
+                        (2, 3, "此帳號未設定啟動捷徑"),
+                        (3, 0, "已確認此帳號的啟動捷徑"),
+                    ):
+                        self.assertEqual(start.call_count, attempt)
+                        controller._startup_shortcut_finished(code, QProcess.ExitStatus.NormalExit)
+                        self.assertEqual(controller.windowsStartupText, message)
+                        controller.setActive(False)
+                        if code != 0:
+                            controller.setActive(True)
+            finally:
                 controller._timer.stop()
 
     def test_rescue_desk_displays_only_safe_summary_from_current_worker(self) -> None:
