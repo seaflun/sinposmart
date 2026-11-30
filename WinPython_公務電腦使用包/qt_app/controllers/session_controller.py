@@ -369,6 +369,7 @@ class SessionController(QObject):
         session.actor_name = actor_name
         self._display_name = f"{actor_no}番 {actor_name}" if actor_name else f"{actor_no}番"
 
+        self._reload_accounts()
         account = self._account_by_user_id(session.user_id)
         if session.remember or account:
             self._save_successful_account(
@@ -592,6 +593,7 @@ class SessionController(QObject):
         if not self._state.complete_login(attempt_id, session):
             return
 
+        self._reload_accounts()
         account = self._account_by_user_id(user_id)
         actor_name = str(result.actor_name or "").strip()
         if actor_name:

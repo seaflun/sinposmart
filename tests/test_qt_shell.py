@@ -33526,6 +33526,52 @@ class SavedLoginPersistenceTests(unittest.TestCase):
                 self.assertEqual(self.path.read_bytes(), original)
                 self.assertEqual(controller._accounts[0]["password"], other["password"])
 
+    def test_relogin_loads_fresh_shared_id_and_keeps_other_account_updates(self):
+        from app_core.credential_repository import SharedCredentialRepository
+        from tests.test_credential_repository import FakeDpapi
+
+        own = {"actor_no": "7", "user_id": "probe-user", "password": "synthetic-password"}
+        other = {"actor_no": "2", "user_id": "other-user", "password": "old-local-password"}
+        editor = SharedCredentialRepository(self.path, "SinpoSmart", FakeDpapi)
+        reader = SharedCredentialRepository(self.path, "SinpoSmart", FakeDpapi)
+
+        with patch("app_core.credential_repository._validate_shared_storage"):
+            editor.load()
+            self.assertTrue(editor.save([own, other], "probe-user"))
+            controller = self.controller(repository=reader)
+            self.succeed(controller)
+            self.wait_sync(controller)
+            controller.logout()
+            self.posted.clear()
+
+            editor.load()
+            own = dict(own, id_number="A123456789")
+            other = dict(other, password="new-local-password")
+            self.assertTrue(editor.save([own, other], "probe-user"))
+            self.succeed(controller)
+            self.wait_sync(controller)
+
+            self.assertEqual(self.posted[0]["accounts"][0]["id_number"], own["id_number"])
+            self.assertEqual(len(self.posted[0]["accounts"]), 1)
+            self.assertEqual(self.posted[0]["accounts"][0]["duty_pc_save_status"], "saved")
+            self.assertNotIn("本機帳密未儲存", controller.loginStatus)
+            accounts = {entry["user_id"]: entry for entry in editor.load().accounts}
+            self.assertEqual(accounts["other-user"]["password"], other["password"])
+
+    def test_delayed_actor_resolution_syncs_id_saved_after_login_started(self):
+        own = {"actor_no": "7", "user_id": "probe-user", "password": "synthetic-password"}
+        self.repository.save([own], "probe-user")
+        controller = self.controller()
+        self.succeed(controller, actor_no="")
+        self.assertEqual(self.posted, [])
+
+        own = dict(own, id_number="A123456789")
+        self.repository.save([own], "probe-user")
+        self.assertTrue(controller.resolve_actor_no("7", "測試人員"))
+        self.wait_sync(controller)
+
+        self.assertEqual(self.posted[0]["accounts"][0]["id_number"], own["id_number"])
+
     def test_manual_sync_uses_verified_session_password_instead_of_saved_passwords(self):
         from app_core.session import LoginSession
 
