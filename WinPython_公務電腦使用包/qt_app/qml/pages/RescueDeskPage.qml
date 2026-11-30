@@ -11,8 +11,6 @@ ColumnLayout {
     required property bool modeActive
     required property bool canOperate
     visible: modeActive
-    Layout.fillWidth: true
-    Layout.fillHeight: visible
     spacing: 10
 
     onModeActiveChanged: controller.setActive(modeActive)
@@ -118,14 +116,14 @@ ColumnLayout {
 
     Rectangle {
         Layout.fillWidth: true
-        Layout.fillHeight: true
-        Layout.minimumHeight: 100
+        implicitHeight: Math.max(100, activityContent.implicitHeight + 24)
         radius: Design.radius
         color: Design.panel
         border.width: Design.borderWidth
         border.color: Design.border
 
         ColumnLayout {
+            id: activityContent
             anchors.fill: parent
             anchors.margins: 12
             spacing: 6
@@ -135,19 +133,14 @@ ColumnLayout {
                 font.bold: true
                 color: Design.text
             }
-            ScrollView {
+            Label {
+                objectName: "rescueDeskActivityLog"
                 Layout.fillWidth: true
-                Layout.fillHeight: true
-                contentWidth: availableWidth
-                Label {
-                    objectName: "rescueDeskActivityLog"
-                    width: parent ? parent.width : 0
-                    text: rescueDeskPage.controller.workerActivityText || "尚無執行紀錄"
-                    textFormat: Text.PlainText
-                    wrapMode: Text.WordWrap
-                    font.pixelSize: Design.bodySize
-                    color: Design.muted
-                }
+                text: rescueDeskPage.controller.workerActivityText || "尚無執行紀錄"
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap
+                font.pixelSize: Design.bodySize
+                color: Design.muted
             }
         }
     }

@@ -17077,7 +17077,7 @@ ApplicationWindow {
 
             menu_item = root.findChild(QObject, "rescueDeskModeTab")
             self.assertIsNotNone(menu_item)
-            self.assertEqual(menu_item.property("text"), "救災救護台")
+            self.assertEqual(menu_item.property("text"), "登打模式")
             self.assertTrue(QMetaObject.invokeMethod(menu_item, "triggered"))
             QTest.qWait(30)
 
@@ -17085,8 +17085,17 @@ ApplicationWindow {
             title = root.findChild(QObject, "appTitleLabel")
             self.assertEqual(title.property("text"), "SinpoSmart")
             self.assertGreaterEqual(title.property("width"), title.property("implicitWidth") - 0.5)
-            self.assertEqual(root.property("title"), "救災救護台")
+            self.assertEqual(root.property("title"), "登打模式")
             self.assertTrue(panel.property("visible"))
+            self.assertGreater(root.height(), root.minimumHeight())
+            self.assertGreater(root.maximumHeight(), root.height())
+            root.resize(root.width(), root.minimumHeight())
+            QTest.qWait(30)
+            scroll = root.findChild(QObject, "entryModeScroll").property("contentItem")
+            bottom = scroll.property("contentHeight") - scroll.property("height")
+            self.assertGreater(bottom, 0)
+            scroll.setProperty("contentY", bottom)
+            self.assertGreater(scroll.property("contentY"), 0)
             self.assertFalse(root.findChild(QObject, "dutyTaskArea").property("visible"))
             self.assertFalse(root.findChild(QObject, "rescueDeskStartWorkerButton").property("enabled"))
             self.assertIsNone(root.findChild(QObject, "rescueDeskCheckUpdatesButton"))
@@ -17239,6 +17248,16 @@ ApplicationWindow {
             self.assertEqual(controller.syncedAccountText, "8 番（主用）")
             self.assertEqual(controller.workerVersionText, "2026.11.30.1548")
             self.assertEqual(controller.workerActivityText, "12:00:03 耗材登打完成")
+
+            summary["synced_actor_no"] = "18"
+            summary_path.write_text(json.dumps(summary), encoding="utf-8")
+            controller._read_dashboard()
+            self.assertEqual(controller.syncedAccountText, "18 番已同步")
+
+            summary["synced_actor_no"] = "fixture-private-account"
+            summary_path.write_text(json.dumps(summary), encoding="utf-8")
+            controller._read_dashboard()
+            self.assertEqual(controller.syncedAccountText, "8 番（主用）")
 
             heartbeat["observed_at"] = (now - timedelta(minutes=2)).isoformat()
             heartbeat_path.write_text(json.dumps(heartbeat), encoding="utf-8")

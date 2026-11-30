@@ -129,11 +129,16 @@ class RescueDeskController(QObject):
     @Property(str, notify=changed)
     def syncedAccountText(self) -> str:
         actor = self._dashboard.get("actor_no")
+        recent = self._dashboard.get("synced_actor_no")
+        if recent and recent != actor:
+            return f"{recent} 番已同步"
         if actor == "8":
             return "8 番（主用）"
         if actor == "19":
             return "19 番（備援）"
-        return "尚未同步 8 番或 19 番" if self._dashboard else "等待 Worker 回報帳號"
+        if actor:
+            return f"{actor} 番已同步"
+        return "Worker 未回報同步番號" if self._dashboard else "等待 Worker 回報帳號"
 
     @Property(str, notify=changed)
     def workerVersionText(self) -> str:
@@ -385,17 +390,23 @@ class RescueDeskController(QObject):
         except (OSError, ValueError, TypeError, KeyError):
             return
         route = payload.get("route")
-        actor = payload.get("actor_no")
         events = payload.get("events")
         self._dashboard = {
             "route": route if route in ("lan", "tailscale") else "",
             "verified": payload.get("verified") is True,
-            "actor_no": actor if actor in ("8", "19") else "",
+            "actor_no": self._dashboard_actor_no(payload.get("actor_no")),
+            "synced_actor_no": self._dashboard_actor_no(payload.get("synced_actor_no")),
             "events": [
                 line for line in events[-12:] if isinstance(line, str)
                 and re.match(r"^\d{2}:\d{2}:\d{2} ", line) and line[9:] in WORKER_DASHBOARD_EVENTS
             ] if isinstance(events, list) else [],
         }
+
+    @staticmethod
+    def _dashboard_actor_no(value: object) -> str:
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,3}", value):
+            return value.lstrip("0")
+        return ""
 
     def _refresh(self) -> None:
         if self._closing:

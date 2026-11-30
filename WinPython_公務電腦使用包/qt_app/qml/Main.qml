@@ -24,7 +24,7 @@ ApplicationWindow {
            ? "登入頁面"
            : modeTabs.currentIndex === 1
              ? "審核模式"
-             : modeTabs.currentIndex === 2 ? "救災救護台" : "值班模式"
+             : modeTabs.currentIndex === 2 ? "登打模式" : "值班模式"
     color: Design.transparent
     palette.window: Design.background
     palette.windowText: Design.text
@@ -52,7 +52,7 @@ ApplicationWindow {
     readonly property int toolSideWidth: 400
     readonly property int dutyExpandedWidth: 964
     readonly property bool usesCustomTitleBar: true
-    readonly property bool canResizeWindow: modeTabs.currentIndex === 1
+    readonly property bool canResizeWindow: modeTabs.currentIndex !== 0
     property var activeToolSidePanel: null
     property string auditDetailText: ""
     property string errorMessage: ""
@@ -154,12 +154,15 @@ ApplicationWindow {
             if (window.activeToolSidePanel)
                 window.activeToolSidePanel.opened = false
             window.activeToolSidePanel = null
+            const workHeight = window.screen ? window.screen.desktopAvailableHeight : 600
+            const workTop = window.screen ? window.screen.virtualY : 0
             window.minimumWidth = window.dutyMainWidth
-            window.maximumWidth = window.dutyMainWidth
-            window.minimumHeight = 320 + Design.appTitleBarHeight
-            window.maximumHeight = window.minimumHeight
+            window.maximumWidth = Design.maximumWindowExtent
+            window.maximumHeight = Math.max(240, workHeight - 24)
+            window.minimumHeight = Math.min(280 + Design.appTitleBarHeight, window.maximumHeight)
             window.width = window.dutyMainWidth
-            window.height = window.minimumHeight
+            window.height = Math.min(520 + Design.appTitleBarHeight, window.maximumHeight)
+            window.y = Math.max(workTop, Math.min(window.y, workTop + workHeight - window.height))
             return
         }
         if (modeTabs.currentIndex === 1) {
@@ -716,7 +719,8 @@ ApplicationWindow {
         objectName: "mainContentHost"
         x: 14
         y: Design.appTitleBarHeight + Design.appContentTopSpacing
-        width: modeTabs.currentIndex === 1 ? window.auditMainWidth - 28 : window.dutyMainWidth - 28
+        width: (modeTabs.currentIndex === 2 ? window.width
+              : modeTabs.currentIndex === 1 ? window.auditMainWidth : window.dutyMainWidth) - 28
         height: window.height - Design.appTitleBarHeight
                 - Design.appContentTopSpacing - Design.appContentBottomSpacing
         spacing: 10
@@ -830,10 +834,26 @@ ApplicationWindow {
             }
         }
 
-        RescueDeskPage {
-            controller: window.backend.rescueDeskController
-            modeActive: modeTabs.currentIndex === 2 && window.backend.sessionController.isLoggedIn
-            canOperate: !window.backend.readOnlyAcceptance && window.backend.sessionController.actorNo.length > 0
+        ScrollView {
+            id: entryModeScroll
+            objectName: "entryModeScroll"
+            visible: entryModePage.modeActive
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            Layout.minimumHeight: 0
+            contentWidth: availableWidth
+            contentHeight: entryModePage.implicitHeight
+            clip: true
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+            RescueDeskPage {
+                id: entryModePage
+                width: entryModeScroll.availableWidth
+                height: implicitHeight
+                controller: window.backend.rescueDeskController
+                modeActive: modeTabs.currentIndex === 2 && window.backend.sessionController.isLoggedIn
+                canOperate: !window.backend.readOnlyAcceptance && window.backend.sessionController.actorNo.length > 0
+            }
         }
 
         DutyTaskArea {

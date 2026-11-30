@@ -223,7 +223,7 @@ RowLayout {
         }
         CommandMenuItem {
             objectName: "rescueDeskModeTab"
-            text: "救災救護台"
+            text: "登打模式"
             currentMode: dutyOperationBar.modeIndex === 2
             enabled: !currentMode
             onTriggered: dutyOperationBar.modeChangeRequested(2)
