@@ -51,13 +51,13 @@ SETUP_WINPYTHON.bat
 
 這台公務機的共用資料夾使用 `E:\SINPOSMART\local_data\DutyAutomation`。資料夾與 WinPython 安裝包並列，值班帳密存於 `saved_login.json`，通報帳密存於 `notice_login.json`。密碼使用這台電腦的加密範圍，此電腦所有可互動登入 Windows 的使用者均可使用這兩份檔案。
 
-以系統管理員身分開啟 Windows PowerShell 5.1，從公務機安裝包目錄執行下列 1 行命令，建立資料夾與 NTFS 權限。
+公務機安裝或更新時會在本機 NTFS 磁碟建立共用資料夾，並保留已有的共用帳密。執行安裝的 Windows 帳號需要能在安裝包旁建立資料夾。若初始化失敗，可開啟一般 Windows PowerShell 5.1，從公務機安裝包目錄執行下列命令查明原因。
 
 ```powershell
 .\setup_shared_credentials.ps1
 ```
 
-腳本完成後，重開 SinpoSmart 會自動使用共用資料夾。透過值班登入和通報設定重新收集帳密，再使用另一個 Windows 帳號驗證兩份帳密均可使用。
+安裝或腳本完成後，重開 SinpoSmart 會自動使用共用資料夾。首次啟用時，透過值班登入和通報設定保存帳密，再使用另一個 Windows 帳號驗證兩份帳密均可使用。
 
 ## 內建救護 Worker
 

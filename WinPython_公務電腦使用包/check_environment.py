@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import platform
+import subprocess
 import sys
 from pathlib import Path
 
@@ -31,6 +33,26 @@ def ok(message: str) -> None:
 def fail(message: str) -> None:
     print(f"[FAIL] {message}")
     raise SystemExit(1)
+
+
+def prepare_shared_credentials(package: Path) -> None:
+    powershell = (
+        Path(os.environ.get("SystemRoot", "C:/Windows"))
+        / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    )
+    try:
+        subprocess.run(
+            [str(powershell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-File", str(package / "setup_shared_credentials.ps1")],
+            check=True,
+            timeout=30,
+            capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        print("[WARN] Shared credential directory setup failed. Check the local folder permissions.")
+    else:
+        ok("Local shared credential directory is available.")
 
 
 def main() -> int:
@@ -81,6 +103,8 @@ def main() -> int:
                 print("[WARN] Bundled rescue Worker preparation failed. Check the configured installation directory.")
             else:
                 ok("Local rescue Worker package is available.")
+        if sys.platform == "win32":
+            prepare_shared_credentials(package)
 
     ok("Environment check passed. Start the PySide6/QML SinpoSmart with duty_gui.pyw.")
     return 0

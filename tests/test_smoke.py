@@ -1849,6 +1849,39 @@ function Start-DutyGui {{ $script:restartedProcessId = 456; return $true }}
                 installer.install_bundled_worker(root, str(incomplete))
             self.assertEqual(existing_config.read_bytes(), b"existing fixture")
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows public package setup")
+    def test_public_environment_check_prepares_shared_credentials_without_replacing_files(self) -> None:
+        module = package_module("check_environment")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "DutyPackage"
+            (package / "rescue_worker_bundle").mkdir(parents=True)
+            script = package / "setup_shared_credentials.ps1"
+            shutil.copyfile(package_dir() / script.name, script)
+            data = root / "local_data" / "DutyAutomation"
+
+            with (
+                mock.patch.object(module, "__file__", str(package / "check_environment.py")),
+                mock.patch.object(module.importlib.util, "find_spec", return_value=object()),
+                mock.patch("selenium.webdriver.Chrome"),
+                mock.patch.object(module, "missing_worker_modules", return_value=[]),
+                mock.patch.object(module, "install_bundled_worker"),
+                mock.patch.object(module, "ok") as report,
+            ):
+                self.assertEqual(module.main(), 0)
+                self.assertTrue(data.is_dir())
+                report.assert_any_call("Local shared credential directory is available.")
+
+                saved_files = {
+                    data / "saved_login.json": b"existing duty fixture",
+                    data / "notice_login.json": b"existing notice fixture",
+                }
+                for saved, content in saved_files.items():
+                    saved.write_bytes(content)
+                self.assertEqual(module.main(), 0)
+                for saved, content in saved_files.items():
+                    self.assertEqual(saved.read_bytes(), content)
+
     def test_environment_check_targets_qt_runtime_not_legacy_tk(self) -> None:
         source = (package_dir() / "check_environment.py").read_text(encoding="utf-8-sig")
 

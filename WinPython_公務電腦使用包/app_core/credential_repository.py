@@ -221,11 +221,13 @@ class CredentialRepository:
 _WINDOWS_INTERACTIVE = "S-1-5-4"
 _WINDOWS_ADMINS = "S-1-5-32-544"
 _WINDOWS_SYSTEM = "S-1-5-18"
+_WINDOWS_OWNER_RIGHTS = "S-1-3-4"
 _CRYPTPROTECT_LOCAL_MACHINE = 0x4
 _DRIVE_FIXED = 3
 
 
 def _validate_shared_storage(directory: Path, *files: Path) -> None:
+    import win32con
     import win32file
     import win32security
 
@@ -235,7 +237,9 @@ def _validate_shared_storage(directory: Path, *files: Path) -> None:
         if ancestor.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise PermissionError
 
-    allowed = {_WINDOWS_ADMINS, _WINDOWS_SYSTEM, _WINDOWS_INTERACTIVE}
+    required = {_WINDOWS_ADMINS, _WINDOWS_SYSTEM, _WINDOWS_INTERACTIVE}
+    permissions_change = win32con.WRITE_DAC | win32con.WRITE_OWNER | win32con.GENERIC_ALL
+    guarded_directory = False
     information = win32security.DACL_SECURITY_INFORMATION | win32security.OWNER_SECURITY_INFORMATION
     for target in (directory, *files):
         is_directory = target == directory
@@ -255,18 +259,28 @@ def _validate_shared_storage(directory: Path, *files: Path) -> None:
             raise PermissionError
         members = set()
         for index in range(acl.GetAceCount()):
-            header, _mask, sid = acl.GetAce(index)
+            (ace_type, flags), mask, sid = acl.GetAce(index)
             principal = win32security.ConvertSidToStringSid(sid)
-            if header[0] != win32security.ACCESS_ALLOWED_ACE_TYPE or principal not in allowed:
+            if ace_type != win32security.ACCESS_ALLOWED_ACE_TYPE:
+                raise PermissionError
+            if principal == _WINDOWS_OWNER_RIGHTS:
+                inherited = win32security.OBJECT_INHERIT_ACE | win32security.CONTAINER_INHERIT_ACE
+                if (mask not in {win32con.READ_CONTROL, win32con.READ_CONTROL | win32con.SYNCHRONIZE}
+                        or flags & win32security.INHERIT_ONLY_ACE
+                        or (is_directory and flags & inherited != inherited)):
+                    raise PermissionError
+            elif principal not in required or (principal == _WINDOWS_INTERACTIVE and mask & permissions_change):
                 raise PermissionError
             members.add(principal)
-        if members != allowed:
+        if members - {_WINDOWS_OWNER_RIGHTS} != required:
             raise PermissionError
-        if is_directory and (
-            not security.GetSecurityDescriptorControl()[0] & win32security.SE_DACL_PROTECTED
-            or win32security.ConvertSidToStringSid(security.GetSecurityDescriptorOwner())
-                not in {_WINDOWS_ADMINS, _WINDOWS_SYSTEM}
-        ):
+        if is_directory:
+            guarded_directory = _WINDOWS_OWNER_RIGHTS in members
+            owner = win32security.ConvertSidToStringSid(security.GetSecurityDescriptorOwner())
+            if (not security.GetSecurityDescriptorControl()[0] & win32security.SE_DACL_PROTECTED
+                    or (not guarded_directory and owner not in {_WINDOWS_ADMINS, _WINDOWS_SYSTEM})):
+                raise PermissionError
+        elif guarded_directory and _WINDOWS_OWNER_RIGHTS not in members:
             raise PermissionError
 
 

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -58,6 +60,48 @@ class CredentialRepositoryTests(unittest.TestCase):
             self.assertEqual(snapshot.last_selected, "user10")
             self.assertEqual(snapshot.accounts, accounts)
             self.assertTrue(snapshot.can_persist)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows filesystem security contract")
+    def test_shared_setup_uses_current_user_permissions_and_reopens_encrypted_accounts(self):
+        import ctypes
+        import win32api
+        import win32con
+        import win32crypt
+        import win32file
+
+        from app_core.credential_repository import SharedCredentialRepository
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "DutyPackage"
+            package.mkdir()
+            setup = package / "setup_shared_credentials.ps1"
+            shutil.copyfile(PACKAGE_ROOT / setup.name, setup)
+            command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(setup)]
+            configured = subprocess.run(command, capture_output=True, timeout=20)
+            self.assertEqual(configured.returncode, 0, configured.stderr.decode(errors="replace"))
+
+            data = root / "local_data" / "DutyAutomation"
+            duty_file = data / "saved_login.json"
+            store = SharedCredentialRepository(duty_file, "SinpoSmart", win32crypt)
+            self.assertTrue(store.load().can_persist)
+            account = {"user_id": "fixture-user", "password": "fixture-protected-password"}
+            self.assertTrue(store.save([account], account["user_id"]), store.last_error)
+            self.assertNotIn(account["password"], duty_file.read_text(encoding="utf-8"))
+            reopened = SharedCredentialRepository(duty_file, "SinpoSmart", win32crypt)
+            self.assertEqual(reopened.load().accounts[0]["password"], account["password"])
+            configured_again = subprocess.run(command, capture_output=True, timeout=20)
+            self.assertEqual(configured_again.returncode, 0, configured_again.stderr.decode(errors="replace"))
+
+            if not ctypes.windll.shell32.IsUserAnAdmin():
+                for entry in (data, duty_file):
+                    with self.subTest(entry=entry.name), self.assertRaises(win32api.error) as caught:
+                        win32file.CreateFile(
+                            str(entry), win32con.WRITE_DAC,
+                            win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE | win32con.FILE_SHARE_DELETE,
+                            None, win32con.OPEN_EXISTING, win32con.FILE_FLAG_BACKUP_SEMANTICS, None,
+                        )
+                    self.assertEqual(caught.exception.winerror, 5)
 
     def test_configured_shared_directory_keeps_duty_and_notice_across_windows_profiles(self):
         from app_core import credential_repository as credentials
