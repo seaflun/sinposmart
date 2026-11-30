@@ -17089,6 +17089,8 @@ ApplicationWindow {
             self.assertTrue(panel.property("visible"))
             self.assertFalse(root.findChild(QObject, "dutyTaskArea").property("visible"))
             self.assertFalse(root.findChild(QObject, "rescueDeskStartWorkerButton").property("enabled"))
+            self.assertTrue(root.findChild(QObject, "rescueDeskCheckUpdatesButton").property("visible"))
+            self.assertEqual(root.findChild(QObject, "rescueDeskActivityLog").property("text"), "尚無執行紀錄")
             controller.sessionController.logout()
             self.assertEqual(mode_tabs.property("currentIndex"), 0)
             self.assertFalse(panel.property("visible"))
@@ -17133,6 +17135,82 @@ ApplicationWindow {
                 self.assertNotIn("SINPOSMART_CREDENTIAL_SYNC_TOKEN", launch.call_args.kwargs["env"])
                 self.assertFalse(controller.canStart)
                 controller.setActive(False)
+
+    def test_rescue_desk_registers_current_windows_startup_once_for_bundled_package(self) -> None:
+        from PySide6.QtCore import QProcess
+        from PySide6.QtWidgets import QApplication
+        from qt_app.controllers import rescue_desk_controller as rescue_desk
+
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            script = package / "install_startup_shortcut.ps1"
+            script.touch()
+            controller = rescue_desk.RescueDeskController(
+                package, package / "heartbeat.json", lambda: False,
+                background_allowed=lambda: True, startup_script=script,
+            )
+            with patch.object(rescue_desk.sys, "platform", "win32"), \
+                    patch.object(controller._startup_process, "start") as start:
+                controller._register_windows_startup()
+                start.assert_not_called()
+                (package / rescue_desk.BUNDLED_MARKER).touch()
+                controller.enableBackground()
+                controller.enableBackground()
+                start.assert_called_once()
+                program, arguments = start.call_args.args
+                self.assertEqual(program, "powershell.exe")
+                self.assertEqual(arguments[-2:], ["-File", str(script)])
+                self.assertNotIn("RunAs", arguments)
+                self.assertEqual(controller.windowsStartupText, "正在設定此 Windows 帳號")
+                controller._startup_shortcut_finished(0, QProcess.ExitStatus.NormalExit)
+                self.assertEqual(controller.windowsStartupText, "此帳號下次登入時啟動")
+                controller._startup_shortcut_finished(1, QProcess.ExitStatus.NormalExit)
+                self.assertEqual(controller.windowsStartupText, "此帳號的登入啟動設定失敗")
+                controller._timer.stop()
+
+    def test_rescue_desk_displays_only_safe_summary_from_current_worker(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from PySide6.QtWidgets import QApplication
+        from qt_app.controllers.rescue_desk_controller import RescueDeskController
+
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory).resolve()
+            heartbeat_path = package / "worker_heartbeat.json"
+            summary_path = package / "worker_dashboard.json"
+            now = datetime.now(timezone.utc)
+            heartbeat = {"pid": 42, "package_path": str(package), "observed_at": now.isoformat(), "state": "idle"}
+            summary = {
+                "pid": 41, "package_path": str(package), "route": "lan", "verified": True, "actor_no": "8",
+                "events": ["12:00:03 耗材登打完成", "12:00:04 fixture-private-detail"],
+            }
+            heartbeat_path.write_text(json.dumps(heartbeat), encoding="utf-8")
+            summary_path.write_text(json.dumps(summary), encoding="utf-8")
+            (package / "VERSION.txt").write_text("2026.11.30.1548", encoding="utf-8")
+
+            controller = RescueDeskController(package, heartbeat_path, lambda: True)
+            controller._read_worker_state()
+            controller._read_dashboard()
+            self.assertEqual(controller.nasConnectionText, "等待 Worker 回報連線")
+            self.assertEqual(controller.workerActivityText, "")
+
+            summary["pid"] = 42
+            summary_path.write_text(json.dumps(summary), encoding="utf-8")
+            controller._read_dashboard()
+            self.assertEqual(controller.nasConnectionText, "區網・已驗證")
+            self.assertEqual(controller.syncedAccountText, "8 番（主用）")
+            self.assertEqual(controller.workerVersionText, "2026.11.30.1548")
+            self.assertEqual(controller.workerActivityText, "12:00:03 耗材登打完成")
+
+            heartbeat["observed_at"] = (now - timedelta(minutes=2)).isoformat()
+            heartbeat_path.write_text(json.dumps(heartbeat), encoding="utf-8")
+            controller._read_worker_state()
+            controller._read_dashboard()
+            self.assertEqual(controller.syncedAccountText, "等待 Worker 回報帳號")
+            self.assertEqual(controller.workerActivityText, "")
 
     def test_rescue_desk_requires_matching_local_worker_and_web_status_to_open_entry(self) -> None:
         from datetime import datetime, timezone

@@ -832,6 +832,7 @@ ApplicationWindow {
 
         RescueDeskPage {
             controller: window.backend.rescueDeskController
+            updateController: window.backend.updateController
             modeActive: modeTabs.currentIndex === 2 && window.backend.sessionController.isLoggedIn
             canOperate: !window.backend.readOnlyAcceptance && window.backend.sessionController.actorNo.length > 0
         }

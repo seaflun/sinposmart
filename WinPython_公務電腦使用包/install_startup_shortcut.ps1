@@ -10,13 +10,24 @@ if (-not $launcher) {
 }
 
 $startupDir = [Environment]::GetFolderPath("Startup")
+if (-not $startupDir) {
+    throw "Cannot locate the startup folder for the current Windows user."
+}
 $shortcutPath = Join-Path $startupDir "SinpoSmart.lnk"
 $iconPath = Join-Path $projectDir "duty_tray_icon.ico"
 
 $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut($shortcutPath)
-$shortcut.TargetPath = Join-Path $env:WINDIR "System32\wscript.exe"
-$shortcut.Arguments = '"' + $launcher + '"'
+$targetPath = Join-Path $env:WINDIR "System32\wscript.exe"
+$arguments = '"' + $launcher + '"'
+if ((Test-Path -LiteralPath $shortcutPath -PathType Leaf) -and
+    $shortcut.TargetPath -eq $targetPath -and $shortcut.Arguments -eq $arguments -and
+    $shortcut.WorkingDirectory -eq $projectDir) {
+    return
+}
+
+$shortcut.TargetPath = $targetPath
+$shortcut.Arguments = $arguments
 $shortcut.WorkingDirectory = $projectDir
 $shortcut.Description = "Start SinpoSmart duty automation after Windows login"
 if (Test-Path -LiteralPath $iconPath) {

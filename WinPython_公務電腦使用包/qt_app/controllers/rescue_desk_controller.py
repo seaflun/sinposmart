@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -13,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic
 
-from PySide6.QtCore import QObject, Property, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, Property, QProcess, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkProxy, QNetworkReply, QNetworkRequest
 
@@ -29,6 +30,11 @@ from app_core.rescue_worker_install import (
 NAS_TASK_ENTRY_URL = "http://10.18.65.30:8091/"
 NAS_TASK_ENTRY_HEALTH_URL = f"{NAS_TASK_ENTRY_URL}task-entry/health"
 MAX_BACKGROUND_START_ATTEMPTS = 2
+WORKER_DASHBOARD_EVENTS = {
+    "帳密同步完成", "帳密同步失敗", "救護 Worker 啟動", "開始背景更新",
+    "耗材身分證字號已補齊", "案件查詢未找到耗材身分證字號",
+    "耗材登打完成", "耗材登打失敗", "勤務工作紀錄登打失敗",
+}
 WORKER_STATES = {
     "starting": "Worker 啟動中",
     "idle": "Worker 待命中",
@@ -51,12 +57,20 @@ class RescueDeskController(QObject):
         *,
         web_port: int = 8090,
         background_allowed: Callable[[], bool] | None = None,
+        startup_script: Path | None = None,
     ) -> None:
         super().__init__(parent)
         self._package_dir = package_dir.resolve()
         self._heartbeat_path = heartbeat_path
         self._authorized = authorized
         self._background_allowed = background_allowed or (lambda: False)
+        self._startup_script = startup_script
+        self._startup_status = "尚未確認"
+        self._startup_process = QProcess(self)
+        self._startup_process.setStandardOutputFile(QProcess.nullDevice())
+        self._startup_process.setStandardErrorFile(QProcess.nullDevice())
+        self._startup_process.finished.connect(self._startup_shortcut_finished)
+        self._startup_process.errorOccurred.connect(self._startup_shortcut_error)
         self._web_port = web_port
         self._base_url = f"http://127.0.0.1:{web_port}"
         self._active = False
@@ -66,6 +80,8 @@ class RescueDeskController(QObject):
         self._launch_deadline = 0.0
         self._launch_process: subprocess.Popen[bytes] | None = None
         self._worker_state = ""
+        self._worker_pid = 0
+        self._dashboard: dict = {}
         self._web_state = "unconfirmed"
         self._problem = ""
         self._probe: QNetworkReply | None = None
@@ -81,10 +97,14 @@ class RescueDeskController(QObject):
     def for_public_pc(
         cls, authorized: Callable[[], bool], parent: QObject, *, background_allowed: Callable[[], bool],
     ) -> RescueDeskController:
-        package = worker_directory(Path(__file__).resolve().parents[2])
+        package_root = Path(__file__).resolve().parents[2]
+        package = worker_directory(package_root)
         local_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
         heartbeat = local_data / "AmbulanceReturnBot" / "worker_heartbeat.json"
-        return cls(package, heartbeat, authorized, parent, background_allowed=background_allowed)
+        return cls(
+            package, heartbeat, authorized, parent, background_allowed=background_allowed,
+            startup_script=package_root / "install_startup_shortcut.ps1",
+        )
 
     def _installed(self) -> bool:
         return worker_package_installed(self._package_dir)
@@ -94,6 +114,39 @@ class RescueDeskController(QObject):
 
     def _needs_worker_token(self) -> bool:
         return self._bundled() and not worker_has_token(self._package_dir)
+
+    @Property(str, notify=changed)
+    def nasConnectionText(self) -> str:
+        route = {"lan": "區網", "tailscale": "Tailscale"}.get(self._dashboard.get("route"), "")
+        if not route:
+            return "等待 Worker 回報連線"
+        verified = "已驗證" if self._dashboard.get("verified") is True else "尚未驗證"
+        return f"{route}・{verified}"
+
+    @Property(str, notify=changed)
+    def syncedAccountText(self) -> str:
+        actor = self._dashboard.get("actor_no")
+        if actor == "8":
+            return "8 番（主用）"
+        if actor == "19":
+            return "19 番（備援）"
+        return "尚未同步 8 番或 19 番" if self._dashboard else "等待 Worker 回報帳號"
+
+    @Property(str, notify=changed)
+    def workerVersionText(self) -> str:
+        try:
+            version = (self._package_dir / "VERSION.txt").read_text(encoding="utf-8-sig").strip()
+        except (OSError, ValueError):
+            return "—"
+        return version if re.fullmatch(r"\d{4}\.\d{2}\.\d{2}\.\d{4}", version) else "—"
+
+    @Property(str, notify=changed)
+    def windowsStartupText(self) -> str:
+        return self._startup_status
+
+    @Property(str, notify=changed)
+    def workerActivityText(self) -> str:
+        return "\n".join(self._dashboard.get("events", ()))
 
     @Property(str, notify=changed)
     def statusText(self) -> str:
@@ -164,8 +217,31 @@ class RescueDeskController(QObject):
         if self._background_enabled:
             return
         self._background_enabled = True
+        self._register_windows_startup()
         self._timer.start()
         self._refresh()
+
+    def _register_windows_startup(self) -> None:
+        if (sys.platform != "win32" or not self._background_allowed() or not self._bundled()
+                or self._startup_script is None or not self._startup_script.is_file()):
+            return
+        self._startup_status = "正在設定此 Windows 帳號"
+        self._startup_process.start(
+            "powershell.exe",
+            ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-WindowStyle", "Hidden", "-File", str(self._startup_script)],
+        )
+
+    def _startup_shortcut_finished(self, exit_code: int, status: QProcess.ExitStatus) -> None:
+        if exit_code == 0 and status == QProcess.ExitStatus.NormalExit:
+            self._startup_status = "此帳號下次登入時啟動"
+            self.changed.emit()
+        else:
+            self._startup_shortcut_error()
+
+    def _startup_shortcut_error(self, *_args: object) -> None:
+        self._startup_status = "此帳號的登入啟動設定失敗"
+        self.changed.emit()
 
     @Slot()
     def startWorker(self) -> None:
@@ -189,6 +265,7 @@ class RescueDeskController(QObject):
             pythonw = Path(sys.executable).with_name("pythonw.exe")
             env["WINPYTHON_DIR"] = str(pythonw.parent)
             env["WORKER_RUN_ONCE"] = "false"
+            env["WORKER_GUI_EMBEDDED"] = "true"
             command = [str(pythonw), str(self._package_dir / "worker_gui.py")]
         else:
             wscript = Path(os.environ.get("WINDIR", r"C:\Windows")) / "System32" / "wscript.exe"
@@ -224,6 +301,7 @@ class RescueDeskController(QObject):
 
     def _read_worker_state(self) -> None:
         self._worker_state = ""
+        self._worker_pid = 0
         try:
             heartbeat = json.loads(self._heartbeat_path.read_text(encoding="utf-8"))
             observed = datetime.fromisoformat(heartbeat["observed_at"])
@@ -232,8 +310,41 @@ class RescueDeskController(QObject):
                 state = heartbeat["state"]
                 if state in WORKER_STATES:
                     self._worker_state = state
+                    pid = heartbeat.get("pid")
+                    if type(pid) is int and pid > 0:
+                        self._worker_pid = pid
         except (OSError, ValueError, KeyError, TypeError):
             pass
+
+    def _read_dashboard(self) -> None:
+        self._dashboard = {}
+        if not self._worker_pid:
+            return
+        path = self._heartbeat_path.with_name("worker_dashboard.json")
+        try:
+            with path.open("rb") as handle:
+                raw = handle.read(8193)
+            if len(raw) > 8192:
+                return
+            payload = json.loads(raw)
+            if (not isinstance(payload, dict) or type(payload.get("pid")) is not int
+                    or payload["pid"] != self._worker_pid
+                    or Path(payload["package_path"]) != self._package_dir):
+                return
+        except (OSError, ValueError, TypeError, KeyError):
+            return
+        route = payload.get("route")
+        actor = payload.get("actor_no")
+        events = payload.get("events")
+        self._dashboard = {
+            "route": route if route in ("lan", "tailscale") else "",
+            "verified": payload.get("verified") is True,
+            "actor_no": actor if actor in ("8", "19") else "",
+            "events": [
+                line for line in events[-12:] if isinstance(line, str)
+                and re.match(r"^\d{2}:\d{2}:\d{2} ", line) and line[9:] in WORKER_DASHBOARD_EVENTS
+            ] if isinstance(events, list) else [],
+        }
 
     def _refresh(self) -> None:
         self._read_worker_state()
@@ -260,6 +371,7 @@ class RescueDeskController(QObject):
                 self._probe = self._network.get(request)
                 self._probe.finished.connect(self._probe_finished)
         if self._active:
+            self._read_dashboard()
             self._refresh_nas_entry()
         self._start_background_if_ready()
         self.changed.emit()
