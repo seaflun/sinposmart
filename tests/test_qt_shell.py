@@ -13879,7 +13879,7 @@ class OperationalSyncServiceTests(unittest.TestCase):
         self.assertEqual(posted, [payload])
         self.assertEqual(pending, "")
 
-    def test_event_preserves_legacy_lan_default_url_when_only_token_is_configured(self) -> None:
+    def test_event_uses_current_lan_default_url_when_only_token_is_configured(self) -> None:
         from app_core.operational_sync_service import OperationalSyncService
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -13893,10 +13893,10 @@ class OperationalSyncServiceTests(unittest.TestCase):
                 self.assertTrue(service.event_enabled)
                 self.assertEqual(
                     service.event_url,
-                    "http://10.30.65.30:8080/api/sinposmart/events",
+                    "http://10.18.65.30:8080/api/sinposmart/events",
                 )
 
-    def test_remote_update_callback_preserves_legacy_lan_default_when_only_token_is_configured(self) -> None:
+    def test_remote_update_poll_and_status_use_new_lan_for_defaults_and_legacy_settings(self) -> None:
         from qt_app.controllers.update_controller import _remote_update_endpoint
         from qt_app.workers.update_check_worker import RemoteUpdateWorker
 
@@ -13905,17 +13905,32 @@ class OperationalSyncServiceTests(unittest.TestCase):
         response.__exit__ = Mock(return_value=False)
         response.read.return_value = b'{"ok":true}'
         request_id = "44444444-4444-4444-8444-444444444444"
-        with patch.dict(os.environ, {"SINPOSMART_CREDENTIAL_SYNC_TOKEN": "synthetic-token"}, clear=True), \
-                patch("urllib.request.urlopen", return_value=response) as open_request:
-            endpoint = _remote_update_endpoint()
-            self.assertEqual(endpoint, "http://10.30.65.30:8080/api/sinposmart/remote-update")
-            worker = RemoteUpdateWorker(1, endpoint, "synthetic-token", "synthetic-worker", "2026.10.24.0209",
-                status_request={"request_id": request_id, "status": "completed", "installed_version": "2026.10.24.0209"})
-            self.assertTrue(worker._request()["ok"])
-            sent = open_request.call_args.args[0]
-            self.assertEqual(sent.full_url, endpoint + "/" + request_id + "/status")
-            self.assertEqual(sent.get_method(), "POST")
-            self.assertEqual(json.loads(sent.data)["status"], "completed")
+        endpoint = "http://10.18.65.30:8080/api/sinposmart/remote-update"
+        for settings in (
+            {},
+            {"SINPOSMART_BACKEND_EVENT_URL": "http://10.30.65.30:8080/api/sinposmart/events"},
+            {"SINPOSMART_REMOTE_UPDATE_URL": "http://10.30.65.30:8080/api/sinposmart/remote-update/"},
+        ):
+            with self.subTest(settings=settings), patch.dict(os.environ, settings, clear=True), patch(
+                "app_core.credential_sync_service.urllib.request.build_opener"
+            ) as build:
+                build.return_value.open.return_value = response
+                configured = _remote_update_endpoint()
+                for status in (None, {"request_id": request_id, "status": "completed"}):
+                    worker = RemoteUpdateWorker(1, configured, "synthetic-token", "synthetic-worker",
+                                                "2026.10.24.0209", status_request=status)
+                    self.assertTrue(worker._request()["ok"])
+
+                poll, status = [call.args[0] for call in build.return_value.open.call_args_list]
+                self.assertEqual(
+                    poll.full_url,
+                    endpoint + "?worker_id=synthetic-worker&package_version=2026.10.24.0209",
+                )
+                self.assertEqual(poll.get_method(), "GET")
+                self.assertEqual(status.full_url, endpoint + "/" + request_id + "/status")
+                self.assertEqual(status.get_method(), "POST")
+                self.assertEqual(json.loads(status.data)["status"], "completed")
+                self.assertEqual(status.get_header("X-credential-sync-token"), "synthetic-token")
 
     def test_event_failure_is_safely_recorded_and_kept_for_retry(self) -> None:
         from app_core.operational_sync_service import OperationalSyncService
@@ -13998,10 +14013,10 @@ class SecureSyncTransportTests(unittest.TestCase):
             self.assertFalse(service.has_pending_diagnostics)
             calls = build.return_value.open.call_args_list
             self.assertEqual([call.args[0].full_url for call in calls], [
-                "http://10.30.65.30:8080/api/sinposmart/identity",
-                "http://10.30.65.30:8080/api/sinposmart/notice-credentials/TEST-PC",
-                "http://10.30.65.30:8080/api/sinposmart/notice-credentials/TEST-PC/ack",
-                "http://10.30.65.30:8080/api/sinposmart/diagnostics/" + digest])
+                "http://10.18.65.30:8080/api/sinposmart/identity",
+                "http://10.18.65.30:8080/api/sinposmart/notice-credentials/TEST-PC",
+                "http://10.18.65.30:8080/api/sinposmart/notice-credentials/TEST-PC/ack",
+                "http://10.18.65.30:8080/api/sinposmart/diagnostics/" + digest])
             self.assertNotIn(b"fixture-notice-password", calls[2].args[0].data)
 
     def test_notice_commands_and_diagnostics_pass_the_real_lan_transport_policy(self):
@@ -14011,7 +14026,7 @@ class SecureSyncTransportTests(unittest.TestCase):
                  "/api/sinposmart/diagnostics/" + "a" * 64)
         for path in paths:
             with self.subTest(path=path), patch.object(transport.urllib.request, "build_opener") as build:
-                request = transport.urllib.request.Request("http://10.30.65.30:8080" + path)
+                request = transport.urllib.request.Request("http://10.18.65.30:8080" + path)
                 transport.open_sync_request(request, timeout=1)
                 build.return_value.open.assert_called_once_with(request, timeout=1)
                 proxy = next(handler for handler in build.call_args.args if isinstance(handler, transport.urllib.request.ProxyHandler))
@@ -14025,7 +14040,7 @@ class SecureSyncTransportTests(unittest.TestCase):
         for path in paths:
             with self.subTest(path=path), patch.object(transport.urllib.request, "build_opener") as build:
                 with self.assertRaises(transport.SyncTransportError):
-                    transport.open_sync_request(transport.urllib.request.Request("http://10.30.65.30:8080" + path), timeout=1)
+                    transport.open_sync_request(transport.urllib.request.Request("http://10.18.65.30:8080" + path), timeout=1)
                 build.assert_not_called()
 
     def test_plain_http_cannot_send_credentials_before_transport_is_verified(self) -> None:
@@ -14083,7 +14098,7 @@ class SecureSyncTransportTests(unittest.TestCase):
                        if isinstance(handler, transport.urllib.request.ProxyHandler)]
             self.assertEqual([handler.proxies for handler in proxies], [{}])
 
-    def test_token_only_legacy_lan_heartbeat_reaches_identity_and_heartbeat_without_tailscale(self) -> None:
+    def test_token_only_current_lan_heartbeat_reaches_identity_and_heartbeat_without_tailscale(self) -> None:
         import app_core.credential_sync_service as transport
         from app_core.operational_sync_service import GuiHeartbeatReporter, OperationalSyncService
 
@@ -14113,8 +14128,8 @@ class SecureSyncTransportTests(unittest.TestCase):
             self.assertTrue(service.send_heartbeat(payload)["accepted"])
             verify.assert_not_called()
             self.assertEqual([request.full_url for request in requests], [
-                "http://10.30.65.30:8080/api/sinposmart/identity",
-                "http://10.30.65.30:8080/api/sinposmart/heartbeat",
+                "http://10.18.65.30:8080/api/sinposmart/identity",
+                "http://10.18.65.30:8080/api/sinposmart/heartbeat",
             ])
             self.assertEqual(json.loads(requests[1].data)["route"]["identity_status"], "verified")
             self.assertEqual(json.loads(service.status_path.read_text(encoding="utf-8"))["heartbeat"]["state"], "ok")
@@ -14194,11 +14209,11 @@ class SecureSyncTransportTests(unittest.TestCase):
             operational._post_board({"content_hash": "synthetic-hash"})
             sent = [call.args[0].full_url for call in build.return_value.open.call_args_list]
             self.assertEqual(sent, [
-                "http://10.30.65.30:8080/api/credential-sync",
-                "http://10.30.65.30:8080/api/sinposmart/events",
-                "http://10.30.65.30:8080/api/sinposmart/civilpower-roster",
-                "http://10.30.65.30:8080/api/sinposmart/identity",
-                "http://10.30.65.30:8080/api/sinposmart/heartbeat",
+                "http://10.18.65.30:8080/api/credential-sync",
+                "http://10.18.65.30:8080/api/sinposmart/events",
+                "http://10.18.65.30:8080/api/sinposmart/civilpower-roster",
+                "http://10.18.65.30:8080/api/sinposmart/identity",
+                "http://10.18.65.30:8080/api/sinposmart/heartbeat",
                 "https://script.google.com/macros/s/example/exec",
             ])
             verify.assert_not_called()
@@ -14228,6 +14243,21 @@ class SecureSyncTransportTests(unittest.TestCase):
             with self.assertRaises(transport.SyncTransportError):
                 service._heartbeat_request("/identity")
             build.assert_not_called()
+
+
+    def test_remote_update_over_tailscale_requires_live_peer(self) -> None:
+        import app_core.credential_sync_service as transport
+        from qt_app.workers.update_check_worker import RemoteUpdateWorker
+
+        endpoint = "http://100.114.126.58:8080/api/sinposmart/remote-update"
+        worker = RemoteUpdateWorker(1, endpoint, "synthetic-token", "synthetic-worker", "2026.10.24.0209")
+        with patch.object(transport, "_tailscale_peer_verified", return_value=False) as verify, patch.object(
+            transport.urllib.request, "build_opener"
+        ) as build:
+            with self.assertRaises(transport.SyncTransportError):
+                worker._request()
+            build.assert_not_called()
+            verify.assert_called_once_with("100.114.126.58")
 
 
 class CredentialSyncServiceTests(unittest.TestCase):
@@ -16333,6 +16363,7 @@ ApplicationWindow {
                 "DutyQuickToolsPanel 1.0 DutyQuickToolsPanel.qml",
                 "DutyOperationBar 1.0 DutyOperationBar.qml",
                 "DutyTaskArea 1.0 DutyTaskArea.qml",
+                "RescueDeskPage 1.0 RescueDeskPage.qml",
                 "CivilpowerToolPanel 1.0 CivilpowerToolPanel.qml",
             ],
         )
@@ -16660,7 +16691,7 @@ ApplicationWindow {
         self.assertIn("readonly property int toolUsageMaxHeight: 104", design)
         self.assertNotIn("delegate: Rectangle", tool_usage)
         self.assertNotIn("emptyUsageCard", tool_usage)
-        self.assertIn('app.setApplicationDisplayName("SinpoSmart")', entrypoint)
+        self.assertIn('app.setApplicationDisplayName("SinpoSmart_一站通")', entrypoint)
         self.assertIn("configure_windows_notification_identity()", entrypoint)
         self.assertIn('APP_USER_MODEL_ID = "TYFD.DutyAutomation"', tray_controller)
         self.assertIn("ensure_windows_notification_shortcut()", tray_controller)
@@ -16775,7 +16806,7 @@ ApplicationWindow {
         self.assertIn("controller.checkAndPreview(", rescue_video)
         self.assertIn("controller.prepareDelete(", rescue_video)
         self.assertNotIn('text: "工具中心"', source)
-        self.assertNotIn("modeTabs.currentIndex === 2", source)
+        self.assertIn('objectName: "rescueDeskModeTab"', source)
         for object_name in (
             "modeTabs",
             "dutyModeTab",
@@ -16982,11 +17013,11 @@ ApplicationWindow {
         self.assertNotIn("signal auditModeRequested()", source)
         self.assertNotIn('objectName: "loggedOutAuditModeButton"', source)
         self.assertIn(
-            "currentIndex === 1 && !window.backend.sessionController.isLoggedIn",
+            "currentIndex !== 0 && !window.backend.sessionController.isLoggedIn",
             (PACKAGE_ROOT / "qt_app" / "qml" / "Main.qml").read_text(encoding="utf-8"),
         )
         self.assertIn(
-            "window.backend.setDutyModeActive(currentIndex === 0)",
+            "window.backend.setDutyModeActive(currentIndex !== 1)",
             (PACKAGE_ROOT / "qt_app" / "qml" / "Main.qml").read_text(encoding="utf-8"),
         )
         self.assertIn(
@@ -17023,6 +17054,156 @@ ApplicationWindow {
             root.close()
             controller.shutdown()
             cleanup_acceptance_directory(controller)
+
+    def test_qml_rescue_desk_opens_from_mode_menu_and_closes_on_logout(self) -> None:
+        from PySide6.QtCore import QObject, QMetaObject
+        from PySide6.QtTest import QTest
+        from app_core.session import LoginSession
+        from qt_app.main import STARTUP_SMOKE_ARG, cleanup_acceptance_directory, create_app_controller, create_engine
+
+        controller = create_app_controller([STARTUP_SMOKE_ARG])
+        engine = create_engine(controller)
+        root = engine.rootObjects()[0]
+        try:
+            mode_tabs = root.findChild(QObject, "modeTabs")
+            mode_tabs.setProperty("currentIndex", 2)
+            self.assertEqual(mode_tabs.property("currentIndex"), 0)
+            attempt = controller._session_state.begin_login()
+            controller._session_state.complete_login(
+                attempt, LoginSession("10", "acceptance-user", "fixture", verified=True)
+            )
+            controller.sessionController.sessionChanged.emit()
+            QTest.qWait(30)
+
+            menu_item = root.findChild(QObject, "rescueDeskModeTab")
+            self.assertIsNotNone(menu_item)
+            self.assertEqual(menu_item.property("text"), "救災救護台")
+            self.assertTrue(QMetaObject.invokeMethod(menu_item, "triggered"))
+            QTest.qWait(30)
+
+            panel = root.findChild(QObject, "rescueDeskPage")
+            self.assertEqual(root.property("title"), "救災救護台")
+            self.assertTrue(panel.property("visible"))
+            self.assertFalse(root.findChild(QObject, "dutyTaskArea").property("visible"))
+            self.assertFalse(root.findChild(QObject, "rescueDeskStartWorkerButton").property("enabled"))
+            controller.sessionController.logout()
+            self.assertEqual(mode_tabs.property("currentIndex"), 0)
+            self.assertFalse(panel.property("visible"))
+        finally:
+            root.close()
+            controller.shutdown()
+            cleanup_acceptance_directory(controller)
+
+    def test_rescue_desk_starts_existing_worker_in_background_and_prevents_repeat_start(self) -> None:
+        from PySide6.QtNetwork import QHostAddress, QTcpServer
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication
+        from qt_app.controllers.rescue_desk_controller import RescueDeskController
+
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+        reserve_port = QTcpServer()
+        self.assertTrue(reserve_port.listen(QHostAddress.SpecialAddress.LocalHost, 0))
+        port = reserve_port.serverPort()
+        reserve_port.close()
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            launcher = package / "RUN_WORKER_GUI_WINPYTHON.vbs"
+            launcher.touch()
+            (package / "worker_gui.py").touch()
+            controller = RescueDeskController(package, package / "heartbeat.json", lambda: True, web_port=port)
+
+            with patch.dict(os.environ, {"SINPOSMART_CREDENTIAL_SYNC_TOKEN": "test-only"}), \
+                    patch("qt_app.controllers.rescue_desk_controller.subprocess.Popen") as launch:
+                controller.setActive(True)
+                for _ in range(200):
+                    if controller.canStart:
+                        break
+                    QTest.qWait(25)
+                self.assertTrue(controller.canStart)
+                controller.startWorker()
+                controller.startWorker()
+                launch.assert_called_once()
+                self.assertEqual(launch.call_args.args[0][-1], str(launcher))
+                self.assertEqual(launch.call_args.kwargs["env"]["WORKER_GUI_START_MINIMIZED"], "true")
+                self.assertEqual(launch.call_args.kwargs["env"]["WORKER_STARTUP_LAUNCHER_ENABLED"], "false")
+                self.assertNotIn("SINPOSMART_CREDENTIAL_SYNC_TOKEN", launch.call_args.kwargs["env"])
+                self.assertFalse(controller.canStart)
+                controller.setActive(False)
+
+    def test_rescue_desk_requires_matching_local_worker_and_web_status_to_open_entry(self) -> None:
+        from datetime import datetime, timezone
+        from PySide6.QtNetwork import QHostAddress, QTcpServer
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication
+        from qt_app.controllers.rescue_desk_controller import RescueDeskController
+
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            (package / "RUN_WORKER_GUI_WINPYTHON.vbs").touch()
+            (package / "worker_gui.py").touch()
+            heartbeat = package / "heartbeat.json"
+            server = QTcpServer()
+            self.assertTrue(server.listen(QHostAddress.SpecialAddress.LocalHost, 0))
+            web_package = package / "unrelated"
+
+            def serve_status() -> None:
+                socket = server.nextPendingConnection()
+
+                def reply() -> None:
+                    request = bytes(socket.readAll())
+                    self.assertIn(b"GET /status ", request)
+                    body = json.dumps({"ok": True, "app_dir": str(web_package)}).encode()
+                    socket.write(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
+                        + str(len(body)).encode() + b"\r\n\r\n" + body
+                    )
+                    socket.disconnectFromHost()
+
+                socket.readyRead.connect(reply)
+
+            server.newConnection.connect(serve_status)
+            authorized = False
+            controller = RescueDeskController(
+                package, heartbeat, lambda: authorized, web_port=server.serverPort()
+            )
+            try:
+                controller.setActive(True)
+                QTest.qWait(100)
+                self.assertIn("其他程式", controller.statusText)
+                self.assertFalse(controller.canStart)
+                self.assertFalse(controller.canOpen)
+
+                web_package = package
+                controller.setActive(False)
+                controller.setActive(True)
+                QTest.qWait(100)
+                self.assertFalse(controller.canStart)
+                self.assertFalse(controller.canOpen)
+
+                heartbeat.write_text(json.dumps({
+                    "state": "idle",
+                    "observed_at": datetime.now(timezone.utc).isoformat(),
+                    "package_path": str(package),
+                }), encoding="utf-8")
+                controller.setActive(False)
+                controller.setActive(True)
+                QTest.qWait(100)
+                self.assertIn("待命中", controller.statusText)
+                self.assertTrue(controller.canOpen)
+                with patch("qt_app.controllers.rescue_desk_controller.QDesktopServices.openUrl",
+                           return_value=True) as launch_browser:
+                    controller.openEntry()
+                    launch_browser.assert_not_called()
+                    authorized = True
+                    controller.openEntry()
+                    launch_browser.assert_called_once()
+                    self.assertEqual(launch_browser.call_args.args[0].path(), "/task-entry")
+            finally:
+                controller.setActive(False)
+                server.close()
 
     def test_qml_controls_apply_hover_feedback_from_design_tokens(self) -> None:
         from PySide6.QtCore import QObject, QPointF, Qt

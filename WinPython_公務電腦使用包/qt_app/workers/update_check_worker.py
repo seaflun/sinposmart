@@ -9,6 +9,7 @@ import urllib.parse
 import urllib.request
 
 from PySide6.QtCore import QObject, Signal, Slot
+from app_core.credential_sync_service import open_sync_request
 
 from app_core.update_repository import UpdateCheckError, UpdateRepository
 
@@ -103,7 +104,7 @@ class RemoteUpdateWorker(QObject):
                 method="POST",
             )
         try:
-            with urllib.request.urlopen(request, timeout=8) as response:
+            with open_sync_request(request, timeout=8) as response:
                 data = json.loads(response.read().decode("utf-8") or "{}")
         except urllib.error.HTTPError as exc:
             raise RuntimeError(f"遠端更新伺服器回應 HTTP {exc.code}") from exc

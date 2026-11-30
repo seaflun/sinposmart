@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
+import stat
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -25,10 +27,13 @@ class SavedAccountsSnapshot:
 class CredentialRepository:
     """Read and write the existing saved_login.json contract without UI state."""
 
-    def __init__(self, path: Path, app_name: str, dpapi: Any | None) -> None:
+    uses_shared_storage = False
+
+    def __init__(self, path: Path, app_name: str, dpapi: Any | None, *, dpapi_flags: int = 0) -> None:
         self.path = Path(path)
         self.app_name = app_name
         self.dpapi = dpapi
+        self._dpapi_flags = dpapi_flags
         self.can_persist = dpapi is not None
         self.needs_backup = False
         self._decryption_failed = False
@@ -53,7 +58,7 @@ class CredentialRepository:
             None,
             None,
             None,
-            0,
+            self._dpapi_flags,
         )
         return base64.b64encode(encrypted).decode("ascii")
 
@@ -92,13 +97,16 @@ class CredentialRepository:
             "id_number": str(account.get("id_number", "") or ""),
         }
 
+    def _read_payload(self) -> Any:
+        return json.loads(self.path.read_text(encoding="utf-8"))
+
     def load(self) -> SavedAccountsSnapshot:
         self._decryption_failed = False
         self.can_persist = self.dpapi is not None
         if not self.path.exists():
             return SavedAccountsSnapshot([], "", self.can_persist)
         try:
-            payload = json.loads(self.path.read_text(encoding="utf-8"))
+            payload = self._read_payload()
             if not isinstance(payload, dict):
                 raise ValueError("Saved account file must contain an object.")
         except Exception:
@@ -177,6 +185,8 @@ class CredentialRepository:
                 "last_selected": last_selected,
                 "accounts": [self.account_payload(account) for account in accounts],
             }
+            if self.uses_shared_storage:
+                payload["protection"] = "machine"
         except Exception:
             self.last_error = "帳密加密失敗，原帳號檔已保留。"
             return False
@@ -208,10 +218,130 @@ class CredentialRepository:
         return True
 
 
+_WINDOWS_INTERACTIVE = "S-1-5-4"
+_WINDOWS_ADMINS = "S-1-5-32-544"
+_WINDOWS_SYSTEM = "S-1-5-18"
+_CRYPTPROTECT_LOCAL_MACHINE = 0x4
+_DRIVE_FIXED = 3
+
+
+def _validate_shared_storage(directory: Path, *files: Path) -> None:
+    import win32file
+    import win32security
+
+    if not directory.is_absolute() or ".." in directory.parts or win32file.GetDriveType(directory.anchor) != _DRIVE_FIXED:
+        raise PermissionError
+    for ancestor in (directory, *directory.parents):
+        if ancestor.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise PermissionError
+
+    allowed = {_WINDOWS_ADMINS, _WINDOWS_SYSTEM, _WINDOWS_INTERACTIVE}
+    information = win32security.DACL_SECURITY_INFORMATION | win32security.OWNER_SECURITY_INFORMATION
+    for target in (directory, *files):
+        is_directory = target == directory
+        try:
+            entry = target.lstat()
+        except FileNotFoundError:
+            if is_directory:
+                raise
+            continue
+        if entry.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise PermissionError
+        if not (stat.S_ISDIR(entry.st_mode) if is_directory else stat.S_ISREG(entry.st_mode)):
+            raise PermissionError
+        security = win32security.GetNamedSecurityInfo(str(target), win32security.SE_FILE_OBJECT, information)
+        acl = security.GetSecurityDescriptorDacl()
+        if acl is None:
+            raise PermissionError
+        members = set()
+        for index in range(acl.GetAceCount()):
+            header, _mask, sid = acl.GetAce(index)
+            principal = win32security.ConvertSidToStringSid(sid)
+            if header[0] != win32security.ACCESS_ALLOWED_ACE_TYPE or principal not in allowed:
+                raise PermissionError
+            members.add(principal)
+        if members != allowed:
+            raise PermissionError
+        if is_directory and (
+            not security.GetSecurityDescriptorControl()[0] & win32security.SE_DACL_PROTECTED
+            or win32security.ConvertSidToStringSid(security.GetSecurityDescriptorOwner())
+                not in {_WINDOWS_ADMINS, _WINDOWS_SYSTEM}
+        ):
+            raise PermissionError
+
+
+class SharedCredentialRepository(CredentialRepository):
+    uses_shared_storage = True
+
+    def __init__(self, path: Path, app_name: str, dpapi: Any | None) -> None:
+        super().__init__(path, app_name, dpapi, dpapi_flags=_CRYPTPROTECT_LOCAL_MACHINE)
+        self._revision: bytes | None = None
+
+    def notice_repository(self) -> CredentialRepository:
+        return SharedCredentialRepository(self.path.with_name("notice_login.json"), self.app_name, self.dpapi)
+
+    def _read_payload(self) -> Any:
+        raw = self.path.read_bytes()
+        self._revision = hashlib.sha256(raw).digest()
+        payload = json.loads(raw.decode("utf-8"))
+        accounts = payload.get("accounts") if isinstance(payload, dict) else None
+        if (not isinstance(accounts, list) or payload.get("protection") != "machine"
+                or any(not isinstance(row, dict) or "password" in row
+                       or not isinstance(row.get("password_dpapi"), str) for row in accounts)):
+            raise ValueError("Invalid shared credential format.")
+        return payload
+
+    def load(self) -> SavedAccountsSnapshot:
+        self.last_error = ""
+        self._revision = None
+        try:
+            _validate_shared_storage(self.path.parent, self.path)
+        except Exception:
+            self.last_error = "\u7121\u6cd5\u4f7f\u7528\u5171\u7528\u5e33\u5bc6\u8cc7\u6599\u593e\uff0c\u8acb\u6aa2\u67e5\u8a2d\u5b9a\u53ca Windows \u6388\u6b0a\u3002"
+            self.can_persist = False
+            return SavedAccountsSnapshot([], "", False)
+        snapshot = super().load()
+        if snapshot.invalid_file:
+            self.can_persist = False
+            return replace(snapshot, can_persist=False)
+        return replace(snapshot, needs_rewrite=False)
+
+    def save(self, accounts: list[dict[str, str]], last_selected: str = "") -> bool:
+        import msvcrt
+
+        self.last_error = ""
+        lock_path = self.path.with_suffix(".lock")
+        try:
+            _validate_shared_storage(self.path.parent, self.path, lock_path)
+            with lock_path.open("a+b") as lock:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                try:
+                    current = self.path.read_bytes()
+                except FileNotFoundError:
+                    current = None
+                revision = hashlib.sha256(current).digest() if current is not None else None
+                if revision != self._revision:
+                    self.last_error = "\u5171\u7528\u5e33\u5bc6\u5df2\u7531\u5176\u4ed6\u5de5\u4f5c\u968e\u6bb5\u66f4\u65b0\uff0c\u8acb\u91cd\u65b0\u958b\u555f\u7a0b\u5f0f\u3002"
+                    return False
+                if self.needs_backup or not super().save(accounts, last_selected):
+                    return False
+                self._revision = hashlib.sha256(self.path.read_bytes()).digest()
+        except Exception:
+            self.last_error = "\u7121\u6cd5\u5b58\u53d6\u5171\u7528\u5e33\u5bc6\uff0c\u8acb\u6aa2\u67e5\u8a2d\u5b9a\u3001Windows \u6388\u6b0a\u6216\u5176\u4ed6\u5de5\u4f5c\u968e\u6bb5\u3002"
+            return False
+        return True
+
+
 def create_default_credential_repository(app_name: str = "SinpoSmart") -> CredentialRepository:
     try:
         import win32crypt
     except ImportError:
         win32crypt = None
+    shared_directory = os.environ.get("SINPOSMART_SHARED_CREDENTIALS_DIR", "").strip()
+    prepared = Path(__file__).resolve().parents[2] / "local_data" / "DutyAutomation"
+    if shared_directory or prepared.exists():
+        directory = Path(shared_directory) if shared_directory else prepared
+        return SharedCredentialRepository(directory / "saved_login.json", app_name, win32crypt)
     path = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "DutyAutomation" / "saved_login.json"
     return CredentialRepository(path=path, app_name=app_name, dpapi=win32crypt)

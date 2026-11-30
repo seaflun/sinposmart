@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -57,6 +58,66 @@ class CredentialRepositoryTests(unittest.TestCase):
             self.assertEqual(snapshot.last_selected, "user10")
             self.assertEqual(snapshot.accounts, accounts)
             self.assertTrue(snapshot.can_persist)
+
+    def test_configured_shared_directory_keeps_duty_and_notice_across_windows_profiles(self):
+        from app_core import credential_repository as credentials
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            shared = root / "shared"
+            shared.mkdir()
+            with patch.dict(os.environ, {"SINPOSMART_SHARED_CREDENTIALS_DIR": str(shared)}), patch.dict(
+                sys.modules, {"win32crypt": FakeDpapi},
+            ), patch.object(credentials, "_validate_shared_storage", create=True):
+                with patch.dict(os.environ, {"LOCALAPPDATA": str(root / "old-profile")}):
+                    first = credentials.create_default_credential_repository()
+                    notice = first.notice_repository()
+                    self.assertEqual(first.path, shared / "saved_login.json")
+                    self.assertEqual(notice.path, shared / "notice_login.json")
+                    with patch.object(FakeDpapi, "CryptProtectData", wraps=FakeDpapi.CryptProtectData) as encrypt:
+                        self.assertTrue(first.save([{"user_id": "duty-fixture", "password": "test-duty-pass"}]))
+                        self.assertTrue(notice.save([{"user_id": "notice-fixture", "password": "test-notice-pass"}]))
+                        self.assertEqual([call.args[-1] for call in encrypt.call_args_list], [4, 4])
+                with patch.dict(os.environ, {"LOCALAPPDATA": str(root / "new-profile")}):
+                    second = credentials.create_default_credential_repository()
+                    self.assertEqual(second.load().accounts[0]["password"], "test-duty-pass")
+                    self.assertEqual(second.notice_repository().load().accounts[0]["password"], "test-notice-pass")
+                self.assertNotIn("test-duty-pass", first.path.read_text(encoding="utf-8"))
+                self.assertNotIn("test-notice-pass", notice.path.read_text(encoding="utf-8"))
+
+    def test_unavailable_shared_storage_cannot_fall_back_or_overwrite(self):
+        from app_core import credential_repository as credentials
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            shared = Path(temp_dir) / "shared"
+            shared.mkdir()
+            path = shared / "saved_login.json"
+            path.write_bytes(b"fixture")
+            with patch.dict(os.environ, {"SINPOSMART_SHARED_CREDENTIALS_DIR": str(shared), "LOCALAPPDATA": temp_dir}), patch.dict(
+                sys.modules, {"win32crypt": FakeDpapi},
+            ), patch.object(credentials, "_validate_shared_storage", create=True, side_effect=PermissionError):
+                repository = credentials.create_default_credential_repository()
+                self.assertEqual(repository.path, path)
+                self.assertFalse(repository.load().can_persist)
+                repository.enable_persistence()
+                self.assertFalse(repository.save([{"user_id": "duty-fixture", "password": "test-pass"}]))
+                self.assertEqual(path.read_bytes(), b"fixture")
+
+    def test_stale_shared_session_cannot_overwrite_another_sessions_update(self):
+        from app_core import credential_repository as credentials
+
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ, {"SINPOSMART_SHARED_CREDENTIALS_DIR": temp_dir, "LOCALAPPDATA": temp_dir},
+        ), patch.dict(sys.modules, {"win32crypt": FakeDpapi}), patch.object(
+            credentials, "_validate_shared_storage", create=True,
+        ):
+            first = credentials.create_default_credential_repository()
+            stale = credentials.create_default_credential_repository()
+            self.assertEqual(first.path, Path(temp_dir) / "saved_login.json")
+            stale.load()
+            self.assertTrue(first.save([{"user_id": "first", "password": "test-pass"}]))
+            self.assertFalse(stale.save([{"user_id": "second", "password": "test-pass"}]))
+            self.assertEqual(stale.load().accounts[0]["user_id"], "first")
 
     def test_load_accepts_legacy_single_account_plaintext_format(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

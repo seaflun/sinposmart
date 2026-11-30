@@ -24,7 +24,7 @@ ApplicationWindow {
            ? "登入頁面"
            : modeTabs.currentIndex === 1
              ? "審核模式"
-             : "值班模式"
+             : modeTabs.currentIndex === 2 ? "救災救護台" : "值班模式"
     color: Design.transparent
     palette.window: Design.background
     palette.windowText: Design.text
@@ -150,6 +150,18 @@ ApplicationWindow {
     }
 
     function syncLegacyWindowGeometry() {
+        if (modeTabs.currentIndex === 2) {
+            if (window.activeToolSidePanel)
+                window.activeToolSidePanel.opened = false
+            window.activeToolSidePanel = null
+            window.minimumWidth = window.dutyMainWidth
+            window.maximumWidth = window.dutyMainWidth
+            window.minimumHeight = 320 + Design.appTitleBarHeight
+            window.maximumHeight = window.minimumHeight
+            window.width = window.dutyMainWidth
+            window.height = window.minimumHeight
+            return
+        }
         if (modeTabs.currentIndex === 1) {
             if (window.activeToolSidePanel)
                 window.activeToolSidePanel.opened = false
@@ -506,14 +518,14 @@ ApplicationWindow {
         property int currentIndex: 0
         visible: false
         onCurrentIndexChanged: {
-            if (currentIndex === 1 && !window.backend.sessionController.isLoggedIn) {
+            if (currentIndex !== 0 && !window.backend.sessionController.isLoggedIn) {
                 currentIndex = 0
                 return
             }
-            window.backend.setDutyModeActive(currentIndex === 0)
+            window.backend.setDutyModeActive(currentIndex !== 1)
             if (currentIndex === 0)
                 window.backend.returnToDutySchedule()
-            else
+            else if (currentIndex === 1)
                 window.backend.openAuditMode()
             window.syncLegacyWindowGeometry()
         }
@@ -543,7 +555,7 @@ ApplicationWindow {
             Label {
                 objectName: "appTitleLabel"
                 Layout.preferredWidth: 98
-                text: "SinpoSmart"
+                text: "SinpoSmart_一站通"
                 color: Design.infoText
                 font.pixelSize: Design.controlSize
                 font.bold: true
@@ -817,6 +829,12 @@ ApplicationWindow {
                 }
 
             }
+        }
+
+        RescueDeskPage {
+            controller: window.backend.rescueDeskController
+            modeActive: modeTabs.currentIndex === 2 && window.backend.sessionController.isLoggedIn
+            canOperate: !window.backend.readOnlyAcceptance && window.backend.sessionController.actorNo.length > 0
         }
 
         DutyTaskArea {

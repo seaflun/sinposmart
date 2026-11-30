@@ -65,6 +65,7 @@ from qt_app.controllers.daily_vehicle_controller import DailyVehicleController
 from qt_app.controllers.duty_sheet_controller import DutySheetController
 from qt_app.controllers.duty_execution_controller import DutyExecutionController
 from qt_app.controllers.rest_monthly_controller import RestMonthlyController
+from qt_app.controllers.rescue_desk_controller import RescueDeskController
 from qt_app.controllers.rescue_video_controller import RescueVideoController
 from qt_app.controllers.session_controller import SessionController
 from qt_app.controllers.tool_controller import ToolController
@@ -142,6 +143,15 @@ class AppController(QObject):
             parent=self,
         )
         package_root = Path(__file__).resolve().parents[2]
+        self._rescue_desk_controller = RescueDeskController.for_public_pc(
+            lambda: (
+                self._session_controller.isLoggedIn
+                and bool(self._session_controller.actorNo)
+                and not self._read_only_acceptance
+                and not self._worker_admissions_closed
+            ),
+            self,
+        )
         self._diagnostics_service = diagnostics_service or DiagnosticsService(package_root)
         self._diagnostics_status = ""
         self._operational_sync_service = operational_sync_service or OperationalSyncService(package_root)
@@ -516,6 +526,10 @@ class AppController(QObject):
     @Property(QObject, constant=True)
     def sessionController(self) -> SessionController:
         return self._session_controller
+
+    @Property(QObject, constant=True)
+    def rescueDeskController(self) -> RescueDeskController:
+        return self._rescue_desk_controller
 
     @Property(QObject, constant=True)
     def dutyController(self) -> DutyController:

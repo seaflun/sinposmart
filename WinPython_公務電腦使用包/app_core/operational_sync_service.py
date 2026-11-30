@@ -20,13 +20,13 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from app_core.duty_task_projection import action_summary
-from app_core.credential_sync_service import SyncTransportError, open_sync_request
+from app_core.credential_sync_service import NAS_LAN_ORIGIN, SyncTransportError, open_sync_request
 from app_core.diagnostics_service import MAX_DIAGNOSTIC_ARCHIVE_BYTES
 
 
 JsonPoster = Callable[[dict[str, Any]], dict[str, Any]]
 SENSITIVE_KEY_PARTS = ("password", "passwd", "token", "secret", "cookie", "authorization")
-DEFAULT_SINPOSMART_BACKEND_EVENT_URL = "http://10.30.65.30:8080/api/sinposmart/events"
+DEFAULT_SINPOSMART_BACKEND_EVENT_URL = f"{NAS_LAN_ORIGIN}/api/sinposmart/events"
 SYNC_STATUS_FILENAME = "sinposmart_operational_sync_status.json"
 GUI_HEARTBEAT_INTERVAL_MS = 10_000
 HEARTBEAT_STATES = frozenset({"starting", "idle", "busy", "updating", "failed", "stopping"})
@@ -416,7 +416,7 @@ class OperationalSyncService:
 
     @property
     def event_url(self) -> str:
-        """Keep the released Tk runtime's NAS event endpoint fallback."""
+        """Use the configured event endpoint or the current NAS LAN default."""
 
         return os.environ.get(
             "SINPOSMART_BACKEND_EVENT_URL",

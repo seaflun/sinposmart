@@ -125,7 +125,7 @@ function Get-Sha256FromText {
     return $firstToken.ToLowerInvariant()
 }
 
-$skipDirs = @("logs", "runtime_outputs", "tmp", "snapshots", "__pycache__", "artifacts")
+$skipDirs = @("logs", "runtime_outputs", "tmp", "snapshots", "__pycache__", "artifacts", "local_data")
 $alwaysSkipFiles = @(
     "duty_sheet_legacy\config.json",
     "duty_sheet_legacy/effortless-leaf-353501-63492cc3ece4.json",
@@ -159,7 +159,7 @@ function Test-SkipPackagePath {
     }
 
     $fileName = [System.IO.Path]::GetFileName($RelativePath)
-    if ($fileName -eq "desktop.ini") {
+    if ($fileName -in @("desktop.ini", "saved_login.json", "notice_login.json")) {
         return $true
     }
     if ($fileName -eq ".env" -or ($fileName.StartsWith(".env.") -and $fileName -ne ".env.example")) {
@@ -653,6 +653,7 @@ function New-PackageBackup {
     $backupFiles = @(
         "VERSION.txt",
         "update_package.ps1",
+        "setup_shared_credentials.ps1",
         "UPDATE_PACKAGE.bat",
         "RUN_DUTY_GUI_WINPYTHON.bat",
         "RUN_DUTY_GUI_WINPYTHON.vbs",

@@ -128,7 +128,7 @@ class SessionController(QObject):
             factory = getattr(self._repository, "notice_repository", None)
             if callable(factory):
                 store = factory()
-                if store.path.exists():
+                if getattr(store, "uses_shared_storage", False) or store.path.exists():
                     snapshot = store.load()
                     matches = [account for account in snapshot.accounts if account.get("user_id") == user_id]
                     return dict(matches[0]) if len(matches) == 1 and not snapshot.invalid_file else None
@@ -478,6 +478,8 @@ class SessionController(QObject):
         if not self._read_only_acceptance and snapshot.can_persist and snapshot.needs_rewrite:
             if not self._repository.save(self._accounts, snapshot.last_selected):
                 self._local_save_warning = self._save_failure_message()
+        elif not snapshot.can_persist and getattr(self._repository, "last_error", ""):
+            self._local_save_warning = self._save_failure_message()
         elif snapshot.accounts and not snapshot.can_persist:
             self._local_save_warning = "本機帳密無法解密，原帳號檔已保留。"
         if self._local_save_warning:

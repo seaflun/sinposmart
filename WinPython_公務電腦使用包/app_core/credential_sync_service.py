@@ -14,12 +14,16 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
 
 
 CredentialPoster = Callable[[dict[str, Any]], dict[str, Any]]
 ACCOUNT_FIELDS = ("actor_no", "user_id", "password", "display_name", "name", "id_number", "duty_pc_save_status")
+_NAS_LAN_HOST = "10.18.65.30"
+_LEGACY_NAS_LAN_HOST = "10.30.65.30"
+_NAS_LAN_PORT = 8080
+NAS_LAN_ORIGIN = f"http://{_NAS_LAN_HOST}:{_NAS_LAN_PORT}"
 _OVERLAY_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _NAS_API_PATHS = {"/api/credential-sync", "/api/sinposmart/events", "/api/sinposmart/civilpower-roster",
                   "/api/sinposmart/identity", "/api/sinposmart/heartbeat"}
@@ -60,6 +64,18 @@ def _tailscale_peer_verified(address: str) -> bool:
         return False
 
 
+def _lan_api_allowed(path: str, query: str) -> bool:
+    if path == "/api/sinposmart/remote-update":
+        parameters = parse_qsl(query, keep_blank_values=True, strict_parsing=True)
+        return not query or sorted(name for name, _ in parameters) == ["package_version", "worker_id"]
+    return not query and (path in _NAS_API_PATHS or re.fullmatch(
+        r"/api/sinposmart/(?:diagnostics/[0-9a-f]{64}"
+        r"|notice-credentials/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(?:/ack)?"
+        r"|remote-update/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/status)",
+        path,
+    ) is not None)
+
+
 def _sync_target(url: str) -> tuple[str, bool]:
     try:
         parsed = urlsplit(url)
@@ -69,11 +85,12 @@ def _sync_target(url: str) -> tuple[str, bool]:
             raise ValueError()
         if parsed.scheme == "https":
             return url, False
-        if (parsed.hostname == "10.30.65.30" and parsed.port == 8080
-                and (parsed.path in _NAS_API_PATHS or re.fullmatch(
-                    r"/api/sinposmart/(?:diagnostics/[0-9a-f]{64}|notice-credentials/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(?:/ack)?)",
-                    parsed.path) is not None) and not parsed.query):
-            return url, True  # Preserve the fixed NAS LAN route without using proxies.
+        if parsed.hostname in {_NAS_LAN_HOST, _LEGACY_NAS_LAN_HOST}:
+            if parsed.port != _NAS_LAN_PORT or not _lan_api_allowed(parsed.path, parsed.query):
+                raise ValueError()
+            # Resolve the old configuration locally, before opening the direct connection.
+            query = f"?{parsed.query}" if parsed.query else ""
+            return f"{NAS_LAN_ORIGIN}{parsed.path}{query}", True
         address = ipaddress.ip_address(parsed.hostname)
         if address not in _OVERLAY_NETWORK:
             raise ValueError()

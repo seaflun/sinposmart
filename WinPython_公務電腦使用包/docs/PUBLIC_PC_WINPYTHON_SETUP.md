@@ -47,10 +47,24 @@ SETUP_WINPYTHON.bat
 - `RUN_DUTY_GUI_WINPYTHON.bat`：用 WinPython 啟動 GUI，除錯時可直接執行。
 - `RUN_DUTY_GUI_WINPYTHON.vbs`：正式啟動，隱藏小黑窗。
 
+## 公務機共用帳密
+
+這台公務機的共用資料夾使用 `E:\SINPOSMART\local_data\DutyAutomation`。資料夾與 WinPython 安裝包並列，值班帳密存於 `saved_login.json`，通報帳密存於 `notice_login.json`。密碼使用這台電腦的加密範圍，此電腦所有可互動登入 Windows 的使用者均可使用這兩份檔案。
+
+以系統管理員身分開啟 Windows PowerShell 5.1，從公務機安裝包目錄執行下列 1 行命令，建立資料夾與 NTFS 權限。
+
+```powershell
+.\setup_shared_credentials.ps1
+```
+
+腳本完成後，重開 SinpoSmart 會自動使用共用資料夾。透過值班登入和通報設定重新收集帳密，再使用另一個 Windows 帳號驗證兩份帳密均可使用。
+
 ## 注意事項
 
 - 帳號清單存在各電腦本機，不會跟著 Google Drive 共用。
 - 需要啟用帳密同步時，請在該電腦設定 `SINPOSMART_CREDENTIAL_SYNC_TOKEN` 與 `SINPOSMART_CREDENTIAL_SYNC_URL`；登入成功後會自動同步當次值班台帳密。
+- 公務電腦的 NAS 區網位址為 `http://10.18.65.30:8080`。新安裝依 `.env.example` 設定。既有 `.env` 的 `SINPOSMART_CREDENTIAL_SYNC_URL`、`SINPOSMART_BACKEND_EVENT_URL` 與 `SINPOSMART_REMOTE_UPDATE_URL` 若仍使用原區網位址 `http://10.30.65.30:8080`，正式 Qt 介面啟動後會把支援的請求直接送往新位址，本機設定檔會保留原值。
+- 公務電腦已連上新坡 Tailscale 時，可將對應網址的 NAS 主機與連接埠改為 `http://100.114.126.58:8080` 並保留 API 路徑。程式會在送出前確認 Tailscale 的 NAS 節點在線。
 - 勤務表與比對資料仍會留在專案資料夾內，兩台電腦可透過 Google Drive 同步。
 - 每日 10:45 會開啟 `每日勤務表`，21:55 會開啟 `夜間勤務`；同一分鐘只執行一次。
 - 如果公務電腦不能連外網，`SETUP_WINPYTHON.bat` 可能無法下載 `requirements.txt` 內的套件；這時需要先在可連網電腦準備離線 wheel。
