@@ -64,6 +64,7 @@ class RescueDeskController(QObject):
         self._background_started = False
         self._background_launch_attempts = 0
         self._launch_deadline = 0.0
+        self._launch_process: subprocess.Popen[bytes] | None = None
         self._worker_state = ""
         self._web_state = "unconfirmed"
         self._problem = ""
@@ -111,6 +112,8 @@ class RescueDeskController(QObject):
             return f"{WORKER_STATES[self._worker_state]}，{entry}。"
         if self._launch_deadline > monotonic():
             return "Worker 啟動中，等待回報。"
+        if self._launch_process is not None:
+            return "Worker 背景程序已啟動，尚未回報。"
         if self._web_state == "ready":
             return "登打頁已啟動，等待目前 Windows 帳號的 Worker 回報。"
         if self._web_state == "absent":
@@ -123,7 +126,7 @@ class RescueDeskController(QObject):
         return (
             self._installed() and self._web_state == "absent"
             and not self._needs_worker_token() and not self._worker_state
-            and self._launch_deadline <= monotonic()
+            and self._launch_process is None and self._launch_deadline <= monotonic()
         )
 
     @Property(bool, notify=changed)
@@ -180,25 +183,34 @@ class RescueDeskController(QObject):
             for key, value in os.environ.items()
             if not key.upper().startswith("SINPOSMART_") and key.upper() not in {"DUTY_ACCOUNT", "DUTY_PASSWORD"}
         }
-        if self._bundled():
+        bundled = self._bundled()
+        if bundled:
             env = {key: value for key, value in env.items() if not key.upper().startswith("WORKER_")}
-            env["WINPYTHON_DIR"] = str(Path(sys.executable).parent)
+            pythonw = Path(sys.executable).with_name("pythonw.exe")
+            env["WINPYTHON_DIR"] = str(pythonw.parent)
+            env["WORKER_RUN_ONCE"] = "false"
+            command = [str(pythonw), str(self._package_dir / "worker_gui.py")]
+        else:
+            wscript = Path(os.environ.get("WINDIR", r"C:\Windows")) / "System32" / "wscript.exe"
+            command = [str(wscript), str(self._package_dir / LAUNCHER_NAME)]
         env.update(
             WORKER_GUI_START_MINIMIZED="true",
             WORKER_STARTUP_LAUNCHER_ENABLED="false",
             DESKTOP_WEB_OPEN_BROWSER="false",
         )
-        wscript = Path(os.environ.get("WINDIR", r"C:\Windows")) / "System32" / "wscript.exe"
         self._launch_deadline = monotonic() + 45
         try:
-            subprocess.Popen(
-                [str(wscript), str(self._package_dir / LAUNCHER_NAME)],
+            process = subprocess.Popen(
+                command,
                 cwd=self._package_dir,
                 env=env,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except OSError:
             self._problem = "無法啟動救護 Worker，請確認公務電腦使用包可執行。"
+        else:
+            if bundled:
+                self._launch_process = process
         self.changed.emit()
 
     @Slot()
@@ -227,6 +239,14 @@ class RescueDeskController(QObject):
         self._read_worker_state()
         if self._worker_state:
             self._launch_deadline = 0.0
+        if self._worker_state in {"idle", "busy"}:
+            self._problem = ""
+        if self._launch_process is not None:
+            exit_code = self._launch_process.poll()
+            if exit_code is not None:
+                self._launch_process = None
+                if not self._worker_state:
+                    self._problem = f"救護 Worker 尚未回報，啟動程序已結束（代碼 {exit_code}）。"
         if self._installed() and self._probe is None:
             if self._web_port_available():
                 self._web_state = "absent"

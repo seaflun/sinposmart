@@ -17235,6 +17235,7 @@ ApplicationWindow {
             controller._timer.setInterval(15)
             try:
                 with patch.object(module.subprocess, "Popen") as launch:
+                    launch.return_value.poll.return_value = None
                     controller.enableBackground()
                     QTest.qWait(45)
                     launch.assert_not_called()
@@ -17246,12 +17247,49 @@ ApplicationWindow {
                     settings.write_text("WORKER_TOKEN=fixture-token\n", encoding="utf-8")
                     QTest.qWait(90)
                     launch.assert_called_once()
+                    pythonw = Path(sys.executable).with_name("pythonw.exe")
+                    self.assertEqual(launch.call_args.args[0], [str(pythonw), str(package / "worker_gui.py")])
+                    self.assertEqual(launch.call_args.kwargs["env"]["WINPYTHON_DIR"], str(pythonw.parent))
+                    self.assertEqual(launch.call_args.kwargs["env"]["WORKER_RUN_ONCE"], "false")
                     self.assertFalse(controller.canStart)
                     self.assertFalse(controller.canOpen)
                     controller.setActive(True)
                     controller.setActive(False)
                     QTest.qWait(45)
                     launch.assert_called_once()
+            finally:
+                controller._timer.stop()
+
+    def test_bundled_worker_waits_for_running_child_before_retrying(self) -> None:
+        from qt_app.controllers import rescue_desk_controller as module
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / module.LAUNCHER_NAME).touch()
+            (root / "worker_gui.py").touch()
+            (root / module.BUNDLED_MARKER).touch()
+            (root / ".env").write_text("WORKER_TOKEN=fixture-token\n", encoding="utf-8")
+            controller = module.RescueDeskController(
+                root, root / "heartbeat.json", lambda: False, background_allowed=lambda: True,
+            )
+            current = 100.0
+            child = Mock()
+            child.poll.return_value = None
+            try:
+                with (
+                    patch.object(module, "monotonic", side_effect=lambda: current),
+                    patch.object(controller, "_web_port_available", return_value=True),
+                    patch.object(module.subprocess, "Popen", return_value=child) as launch,
+                ):
+                    controller.enableBackground()
+                    current += 50
+                    controller._refresh()
+                    launch.assert_called_once()
+                    self.assertIn("尚未回報", controller.statusText)
+
+                    child.poll.return_value = 3
+                    controller._refresh()
+                    self.assertEqual(launch.call_count, 2)
             finally:
                 controller._timer.stop()
 
