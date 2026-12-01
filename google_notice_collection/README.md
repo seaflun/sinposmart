@@ -23,6 +23,7 @@
 - 缺少、無法驗證或與原收取分鐘不符的責任資料留白待確認；逐筆回報實際寫入的簽收人員。新列備註只保留通報編號、收取時間、番號及全名，SinpoSmart signing: 與番號姓名分成兩行，實際簽收選項顯示於 F 欄；完整責任時點與證明雜湊保留在 GUI 查核資料，不回填既有簽收。
 - 一般人員先比對下拉選項原值，再比對去姓姓名；缺少職稱時不依同姓猜測長官身分。多位值班人員或無有效下拉選項時留白，仍正常收取內容。
 - 姓名轉換快取與舊版分開，避免更新後沿用舊的裁姓結果。既有簽收列不回填、不覆寫。
+- 接班人登入後，GUI 用 `supplementSignatures` 補簽可證實屬於該班的原通報。只對原收取備註標為待人工確認且 F 欄空白的列寫入，按原列下拉選項驗證並讀回，保留原備註。新 GUI 與同一網址的 Apps Script 都需包含補簽功能。
 
 ## 測試與部署
 
@@ -34,7 +35,7 @@
 
 ## 請求授權與收據復原
 
-- 每個 `checkExisting`、`getWriteResult`、`writeRecords` 請求均需頂層 `sync_key`；未設定、缺少或錯誤的密鑰會在存取正式資料與收據前拒絕。
+- 每個 `checkExisting`、`getWriteResult`、`writeRecords`、`supplementSignatures` 請求均需頂層 `sync_key`；未設定、缺少或錯誤的密鑰會在存取正式資料與收據前拒絕。
 - Apps Script 的 Script Properties 只保存 `NOTICE_COLLECTION_SYNC_KEY_SHA256` 驗證碼，不保存原密鑰。擁有者可透過 `configureNoticeCollectionAuthorization(verifierSha256)` 設定；設定函式只允許 `sinpo666@gmail.com` 且不回傳驗證碼。
 - 公務包優先使用受控設定 `SINPOSMART_NOTICE_COLLECTION_SYNC_KEY`；未另設定時，由既有 `SINPOSMART_CREDENTIAL_SYNC_TOKEN` 以 HMAC-SHA256、固定用途字串 `SinpoSmartNoticeCollection:v1` 派生獨立密鑰。密鑰、原 token 與驗證碼皆不納入 Git、更新包、日誌或通報紀錄。
 - 輪替受控密鑰或原 token 時，應先準備對應 Script Property，並在維護時段協調公務包與同一 Web App deployment；不要藉由保留匿名寫入來繞過授權。

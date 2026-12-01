@@ -217,6 +217,16 @@ class NoticeCollectionResult:
     scan_to: str = ""
     scan_verified_at: str = ""
     signing_pending_count: int = 0
+    backfilled_signing_keys: list[str] = field(default_factory=list)
+
+
+def _signing_recipient_matches(proof: dict, recipient: str) -> bool:
+    name, role = proof.get("name", ""), proof.get("role", "")
+    if proof.get("status") != "confirmed" or not recipient or not isinstance(name, str):
+        return False
+    if role in {"小隊長", "分隊長"}:
+        return recipient == name[:1] + role[0]
+    return recipient in {name, name[1:]}
 
 
 def _local_time(value: datetime) -> datetime:
@@ -231,7 +241,7 @@ def confirmed_notice_responsibility(data: dict, comparisons: dict, executed: set
         actual_handoff_times=actual_handoff_times, verified_handoff_keys=verified_handoff_keys)
     if not live or not isinstance(official_comparison_data, dict) or not isinstance(data, dict) or not data:
         return planned
-    official, at = _official_notice_responsibility(data, official_comparison_data, now)
+    official, at, _written_at = _official_notice_responsibility(data, official_comparison_data, now)
     planned_at = datetime.fromisoformat(planned["handoffSlotAt"]) if planned.get("status") == "confirmed" else None
     if at is None or planned_at is not None and planned_at > at:
         return planned
@@ -250,7 +260,7 @@ def confirmed_notice_responsibility(data: dict, comparisons: dict, executed: set
     return official
 
 
-def _official_notice_responsibility(data: dict, official_data: dict, now: datetime) -> tuple[dict, datetime | None]:
+def _official_notice_responsibility(data: dict, official_data: dict, now: datetime) -> tuple[dict, datetime | None, datetime | None]:
     from app_core.duty_task_projection import action_staff
     from compare_rehearsal_records import entry_row_fields, flatten_rows
 
@@ -269,16 +279,16 @@ def _official_notice_responsibility(data: dict, official_data: dict, now: dateti
             continue  # Legacy exact-pair verification remains available; it cannot certify an adjusted handoff.
         rows, metadata = payload.get("visible_entry_rows"), payload.get("visible_entry_metadata")
         if not isinstance(rows, list) or not isinstance(metadata, list) or len(rows) != len(metadata):
-            return unknown, now
+            return unknown, now, None
         for row, evidence in zip(rows, metadata):
             if not isinstance(evidence, dict) or evidence.get("schema") != "entry-log-v1":
-                return unknown, now
+                return unknown, now, None
             if evidence.get("direction") not in {"值班", "值退"}:
                 continue
             try:
                 at = _local_time(datetime.fromisoformat(evidence["record_at"]))
             except (ValueError, TypeError, KeyError):
-                return unknown, now
+                return unknown, now, None
             if not now - timedelta(hours=24) <= at <= now:
                 continue
             entries = groups.setdefault(at, [])
@@ -296,23 +306,39 @@ def _official_notice_responsibility(data: dict, official_data: dict, now: dateti
                     or written is None or written > now):
                 entries.append(None)
             else:
-                entries.append((evidence["direction"], numbers[0]))
+                entries.append((evidence["direction"], numbers[0], written))
     if not groups:
-        return unknown, None
+        return unknown, None, None
     at = max(groups)
     entries = groups[at]
-    distinct = set(entries)
+    distinct = {item[:2] if item is not None else None for item in entries}
     incoming = {item[1] for item in distinct if item is not None and item[0] == "值班"}
     outgoing = {item[1] for item in distinct if item is not None and item[0] == "值退"}
     if None in distinct or len(incoming) != 1 or len(outgoing) != 1 or incoming == outgoing:
-        return unknown, at
+        return unknown, at, None
     actor = next(iter(outgoing))
     actions = [{"kind": "entry_log", "source": "值班交接", "actor": actor, "target": number,
                 "time": at.strftime("%H:%M"), "fields": {"出或入": direction},
                 "duplicate_key": f"official:{at.isoformat()}:{direction}:{number}"}
                for direction, number in sorted(distinct)]
     official = {"target_date": f"{at.year - 1911:03d}{at:%m%d}", "actions": actions, "today": {"staff": staff}}
-    return _planned_notice_responsibility(official, {i: {"group": "done"} for i in range(2)}, set(), now, live=True), at
+    proof = _planned_notice_responsibility(official, {i: {"group": "done"} for i in range(2)}, set(), now, live=True)
+    return proof, at, max(entry[2] for entry in entries)
+
+
+def confirmed_notice_signing_backfill(data: dict, official_data: dict, logged_at: datetime, actor_no: str,
+                                      current_proof: dict) -> dict | None:
+    """Use the actual write time of a verified handoff pair as the lower bound."""
+    logged_at = _local_time(logged_at)
+    proof, handoff_at, written_at = _official_notice_responsibility(data, official_data, logged_at)
+    if (handoff_at is None or written_at is None
+            or proof.get("status") != "confirmed" or current_proof.get("status") != "confirmed"
+            or proof.get("actorNo") != actor_no or current_proof.get("actorNo") != actor_no
+            or proof.get("handoffSlotAt") != current_proof.get("handoffSlotAt")):
+        return None
+    # The official write timestamp has minute precision. The order within that minute is unknown.
+    verified_from = max(handoff_at, written_at.replace(second=0, microsecond=0) + timedelta(minutes=1))
+    return {**proof, "backfillFrom": verified_from.isoformat()} if verified_from < logged_at else None
 
 
 def _planned_notice_responsibility(data: dict, comparisons: dict, executed: set, now: datetime, *,
@@ -682,7 +708,8 @@ class NoticeCollectionService:
             message="通報帳號 tyfd01214 登入驗證成功。",
         )
 
-    def collect(self, password: str, received_at: datetime, cancel=None, *, responsibility=None) -> NoticeCollectionResult:
+    def collect(self, password: str, received_at: datetime, cancel=None, *, responsibility=None,
+                signing_backfill=None) -> NoticeCollectionResult:
         try:
             self.login_guard.require_allowed(self._now())
         except Exception:
@@ -698,7 +725,7 @@ class NoticeCollectionService:
         try:
             result = self._collect(password, received_at, cancel)
             self._collection_stage = "scan"
-            self._reconcile_recent(password, received_at, cancel)
+            self._reconcile_recent(password, received_at, cancel, signing_backfill=signing_backfill)
             self._pending_read_for_attempt = {key for key in self._pending_read_for_attempt
                 if self._state["confirmed"].get(key, {}).get("read_state") != "confirmed"}
             result.pending_read_count = len(self._pending_read_for_attempt | self._pending_read_keys(received_at))
@@ -709,6 +736,8 @@ class NoticeCollectionService:
             if result.signing_pending_count and result.status == "success":
                 result.status, result.error_stage, result.error_code = "partial", "write", "recipient_unconfirmed"
                 result.message = f"已入表；{result.signing_pending_count} 則簽收人員待人工確認。"
+            if result.backfilled_signing_keys:
+                result.message += f" 已補簽 {len(result.backfilled_signing_keys)} 則通報。"
             self._consecutive_scan_browser_failures = 0
             return result
         except Exception as exc:
@@ -751,7 +780,7 @@ class NoticeCollectionService:
         except Exception:
             pass  # Browser cleanup cannot replace the failure or change stored receipts.
 
-    def _reconcile_recent(self, password: str, now: datetime, cancel) -> None:
+    def _reconcile_recent(self, password: str, now: datetime, cancel, *, signing_backfill=None) -> None:
         """Keep already-read publications separate from automatic write receipts."""
         start, end = (now - timedelta(days=2)).date(), now.date()
         recent = self._browser.scan_recent(password, start, end, cancel=cancel)
@@ -798,6 +827,11 @@ class NoticeCollectionService:
                 manual[key]["observed_duty_key"] = duty_key
         if state != self._state:
             self._persist(state)
+        if signing_backfill:
+            try:
+                self._supplement_signatures(recent, signing_backfill, now, cancel)
+            except NoticeCollectionError as exc:
+                self._save_failure_diagnostic("collect:supplement_signatures", exc, secrets=(password,))
         result = self.last_result
         result.scan_scope, result.scan_from, result.scan_to = "publication_window", start.isoformat(), end.isoformat()
         result.scan_verified_at = _local_time(self._now()).isoformat(timespec="seconds")
@@ -1069,6 +1103,67 @@ class NoticeCollectionService:
             raise NoticeCollectionError("試算表比對的通報識別碼不符，已停止收取。")
         return existing, repairs
 
+    def _supplement_signatures(self, recent: list[dict], window: dict, now: datetime, cancel) -> None:
+        try:
+            logged_at = datetime.fromisoformat(window["capturedAt"])
+            start = datetime.fromisoformat(window["backfillFrom"])
+            proof = _frozen_responsibility(window, logged_at)
+            if (proof["status"] != "confirmed" or start.utcoffset() is None
+                    or not datetime.fromisoformat(proof["handoffSlotAt"]) <= start < logged_at <= now):
+                return
+        except (KeyError, TypeError, ValueError):
+            return
+        observed_dates: dict[str, set[str]] = {}
+        for row in recent:
+            key = self._record_key(row)
+            if key == row.get("noticeId"):
+                observed_dates.setdefault(key, set()).add(row["date"])
+        candidates = []
+        for key, received in self._state["collected"].items():
+            meta = self._state["confirmed"].get(key, {})
+            original_proof = meta.get("responsibility", {})
+            if (meta.get("signing_state") != "unknown" or meta.get("signed_by")
+                    or (isinstance(original_proof, dict) and original_proof.get("status") == "confirmed"
+                        and original_proof.get("actorNo") != proof["actorNo"])):
+                continue
+            at = _local_time(datetime.fromisoformat(received))
+            if not start <= at < logged_at:
+                continue
+            dates = observed_dates.get(key, set())
+            original_date = meta.get("notice_date")
+            if isinstance(original_date, str) and re.fullmatch(r"\d{3}-\d{2}-\d{2}", original_date):
+                dates = dates | {original_date}
+            if len(dates) == 1:
+                candidates.append({"key": key, "noticeId": key, "date": next(iter(dates)),
+                                   "receivedAt": at.strftime("%Y.%m.%d.%H%M"),
+                                   "responsibility": {**proof, "capturedAt": at.isoformat()}})
+        for offset in range(0, len(candidates), MAX_RECORDS):
+            self._check_cancel(cancel)
+            batch = candidates[offset:offset + MAX_RECORDS]
+            response = self._post({"action": "supplementSignatures", "fromAt": start.isoformat(),
+                                   "loginAt": logged_at.isoformat(), "records": batch})
+            results = response.get("signingResults")
+            expected = {row["key"]: row for row in batch}
+            if response.get("status") != "success" or not isinstance(results, list):
+                raise NoticeCollectionError("補簽回報不完整。")
+            seen = set()
+            state = copy.deepcopy(self._state)
+            for item in results:
+                key = item.get("key") if isinstance(item, dict) else None
+                if not isinstance(key, str) or key not in expected or key in seen:
+                    raise NoticeCollectionError("補簽回報與原始通報不符。")
+                recipient = item.get("recipient")
+                entry_proof = expected[key]["responsibility"]
+                if (item.get("status") != "confirmed" or not isinstance(recipient, str)
+                        or not _signing_recipient_matches(entry_proof, recipient)):
+                    raise NoticeCollectionError("補簽回報與正式交班人員不符。")
+                seen.add(key)
+                state["confirmed"][key].update(signing_state="confirmed", signed_by=recipient,
+                                               responsibility=entry_proof)
+            if seen:
+                self._persist(state)
+                self.last_result.backfilled_signing_keys.extend(sorted(seen))
+
     def _finish_write(self, intent: dict, response: dict) -> tuple[set[str], list[str]]:
         if response.get("requestId") != intent["request_id"]:
             raise NoticeCollectionError("試算表寫入收據識別碼不符，保留待確認紀錄。")
@@ -1102,14 +1197,11 @@ class NoticeCollectionService:
             row = next(row for row in intent["records"] if row["key"] == key)
             proof = row.get("responsibility", {})
             signature = signed.get(key, {})
-            if signature.get("status") == "confirmed":
-                name, role = proof.get("name", ""), proof.get("role", "")
-                candidate = name[:1] + "小" if role == "小隊長" else name[:1] + "分" if role == "分隊長" else name
-                allowed = {candidate} if role in {"小隊長", "分隊長"} else {candidate, candidate[1:]}
-                if proof.get("status") != "confirmed" or signature["recipient"] not in allowed:
-                    raise _NoticeSigningError("簽收回報與收取時責任人不符，保留待確認。", code="recipient_unconfirmed")
+            if signature.get("status") == "confirmed" and not _signing_recipient_matches(proof, signature["recipient"]):
+                raise _NoticeSigningError("簽收回報與收取時責任人不符，保留待確認。", code="recipient_unconfirmed")
             state.setdefault("confirmed", {})[key] = {
                 "subject": str(row.get("subject", ""))[:240], "read_state": "pending",
+                **({"notice_date": row["date"]} if row.get("noticeId") == key else {}),
                 "publisher": self._publisher_text(intent.get("publishers", {}).get(key) or row.get("sender")),
                 "responsibility": copy.deepcopy(row.get("responsibility", {})),
                 "signing_state": signed.get(key, {}).get("status", "unknown"),
@@ -1142,10 +1234,11 @@ class NoticeCollectionService:
         if self._state_error:
             error_stage, result = "state", None
         raw_new = set(result.written_keys) if result is not None else set()
+        backfilled = set(result.backfilled_signing_keys) if result is not None else set()
         records = []
         for key, received in self._state["collected"].items() if not self._state_error else ():
             received_at = _local_time(datetime.fromisoformat(received))
-            if (received_at.date() != now.date() and key not in raw_new
+            if (received_at.date() != now.date() and key not in raw_new and key not in backfilled
                     and not (shift is not None and _local_time(shift.start) <= received_at < _local_time(shift.end))):
                 continue
             metadata = self._state.get("confirmed", {}).get(key, {})

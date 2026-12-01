@@ -460,6 +460,63 @@ function confirmedRecipientRecord(name = '莊勝斌', role = '小隊長') {
       handoffSlotAt: '2026-10-21T08:00:00+08:00', evidenceKey: 'a'.repeat(64) } };
 }
 
+test('late-login supplement writes only original blank F and reads it back', () => {
+  const f = fixture();
+  const s = f.sandbox;
+  s.out = (value) => value;
+  const original = { ...confirmedRecipientRecord(), key: '123', noticeId: '123', date: '115-10-21' };
+  let note = 'SinpoSmart noticeId: 123\nSinpoSmart receivedAt: 2026.10.21.1005\nSinpoSmart signing: 待人工確認';
+  let current = '';
+  let count = 0;
+  let formula = '';
+  const cell = { getValue: () => current, getFormula: () => formula,
+    getDataValidation: () => ({ getCriteriaValues: () => [{ getDisplayValues: () => [['莊小']] }] }),
+    setValue(value) { current = value; count++; } };
+  const sheet = { getRange(row, column) {
+    assert.equal(row, 47);
+    if (column === 4) return { getNote: () => note };
+    assert.equal(column, 6);
+    return cell;
+  } };
+  s.getTarget = (date, ctx) => {
+    assert.equal(date, original.date);
+    assert.equal(f.events.locked, true);
+    assert.equal(ctx.allowCreate, false);
+    return { sheet };
+  };
+  const entry = { row: 47, matches: 1, content: '有效內文' };
+  s.getNoticeIndex = () => ({ ids: { 'key|123': entry } });
+  const fromAt = '2026-10-21T10:00:00+08:00';
+  const loginAt = '2026-10-21T10:08:00+08:00';
+  function post(overrides = {}) {
+    return s.doPost({ postData: { contents: JSON.stringify({ action: 'supplementSignatures',
+      sync_key: FIXTURE_SYNC_KEY, records: [original], fromAt, loginAt, ...overrides }) } });
+  }
+  assert.equal(post({ sync_key: 'unauthorized' }).status, 'error');
+  assert.equal(f.events.lockCalls, 0);
+  assert.equal(post({ loginAt: original.responsibility.capturedAt }).signingResults.length, 0);
+  assert.equal(post().signingResults.length, 1);
+  assert.equal(current, '莊小');
+  assert.equal(post().signingResults.length, 1);
+  assert.equal(count, 1);
+  current = '人工簽收';
+  assert.equal(post().signingResults.length, 0);
+  current = '';
+  formula = '=IF(FALSE,"別人","")';
+  assert.equal(post().signingResults.length, 0);
+  formula = '';
+  entry.matches = 2;
+  assert.equal(post().signingResults.length, 0);
+  entry.matches = 1;
+  const originalNote = note;
+  note = originalNote.replace('1005', '1004');
+  assert.equal(post().signingResults.length, 0);
+  note = originalNote + '\nSinpoSmart signing:\n 1番 測試人員';
+  assert.equal(post().signingResults.length, 0);
+  assert.equal(count, 1);
+  assert.equal(f.events.locked, false);
+});
+
 test('notice signing uses each frozen confirmed person and never a scheduled fallback', () => {
   const s = fixture().sandbox;
   const records = [confirmedRecipientRecord(), confirmedRecipientRecord('林宏澤', '隊員'),

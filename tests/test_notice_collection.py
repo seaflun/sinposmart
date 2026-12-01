@@ -152,6 +152,50 @@ class NoticeLoginProtectionTests(unittest.TestCase):
 
 
 class NoticeCollectionTests(unittest.TestCase):
+    def test_late_login_signs_only_original_receipts_inside_verified_window(self):
+        from app_core.notice_collection_service import NoticeCollectionService
+
+        with tempfile.TemporaryDirectory() as directory:
+            browser = FakeBrowser()
+            calls = []
+
+            def post(payload):
+                calls.append(payload)
+                return {"status": "success", "signingResults": [
+                    {"key": row["key"], "recipient": "接班乙", "status": "confirmed"}
+                    for row in payload["records"]]}
+
+            service = NoticeCollectionService(Path(directory), browser=browser, poster=post)
+            start = datetime.fromisoformat("2026-10-21T23:55:00+08:00")
+            login = start + timedelta(minutes=10)
+            timestamps = {"1": start - timedelta(seconds=1), "2": start, "3": login,
+                          "4": start + timedelta(minutes=1), "5": start + timedelta(minutes=2)}
+            for key, received in timestamps.items():
+                service._state["collected"][key] = received.isoformat()
+                service._state["confirmed"][key] = {"signing_state": "unknown", "signed_by": "", "read_state": "confirmed"}
+            service._state["confirmed"]["4"].update(signing_state="confirmed", signed_by="已簽甲")
+            service._state["confirmed"]["5"]["notice_date"] = "115-10-10"
+            browser.recent_rows = [{**notice(key), "isUnread": False,
+                                    "publishedAt": "2026-10-21T08:00:00+08:00"} for key in ("1", "2", "3", "4")]
+            proof = {"schema_version": 1, "status": "confirmed", "actorNo": "25", "name": "接班乙",
+                     "role": "隊員", "capturedAt": login.isoformat(), "handoffSlotAt": start.isoformat(),
+                     "evidenceKey": "a" * 64, "backfillFrom": start.isoformat()}
+            result = service.collect("synthetic", login + timedelta(minutes=1), signing_backfill=proof)
+            self.assertEqual(result.written_keys, [])
+            self.assertEqual(result.backfilled_signing_keys, ["2", "5"])
+            self.assertEqual([payload["action"] for payload in calls], ["supplementSignatures"])
+            self.assertEqual([(row["key"], row["date"]) for row in calls[0]["records"]],
+                             [("2", "115-10-21"), ("5", "115-10-10")])
+            self.assertEqual(service._state["confirmed"]["4"]["signed_by"], "已簽甲")
+            self.assertEqual(service._state["collected"]["2"], start.isoformat())
+            report = service.report_parts("test-run", "success", result.checked_at,
+                                          next_check=result.checked_at + timedelta(minutes=1), result=result)[0]
+            self.assertEqual(report["new_count"], 0)
+            self.assertTrue(any(row["received_at"] == start.isoformat() and row["signed_by"] == "接班乙"
+                                for row in report["records"]))
+            service.collect("synthetic", login + timedelta(minutes=2), signing_backfill=proof)
+            self.assertEqual(len(calls), 1)
+
     def test_three_consecutive_scan_failures_close_browser_without_retry_or_changing_receipts(self):
         from app_core.notice_collection_service import NoticeCollectionError, NoticeCollectionService
         browser = FakeBrowser()
@@ -743,7 +787,7 @@ class NoticeCollectionTests(unittest.TestCase):
             self.assertNotIn("observed_duty_key", str(report))
 
     def test_official_adjusted_handoff_can_confirm_recipient_without_guessing_schedule(self):
-        from app_core.notice_collection_service import confirmed_notice_responsibility
+        from app_core.notice_collection_service import confirmed_notice_responsibility, confirmed_notice_signing_backfill
 
         data = self._handoff_responsibility_fixture()
         data["today"]["staff"]["4"] = {"name": "臨時值班丙", "role": "小隊長"}
@@ -763,6 +807,15 @@ class NoticeCollectionTests(unittest.TestCase):
         proof = resolve(official)
         self.assertEqual((proof["status"], proof["actorNo"], proof["handoffSlotAt"]),
                          ("confirmed", "25", "2026-10-27T10:00:00+08:00"))
+        login = datetime(2026, 10, 27, 10, 5)
+        window = confirmed_notice_signing_backfill(data, official, login, "25", proof)
+        self.assertEqual(window["backfillFrom"], "2026-10-27T10:02:00+08:00")
+        self.assertEqual(window["capturedAt"], "2026-10-27T10:05:00+08:00")
+        self.assertEqual(window["handoffSlotAt"], proof["handoffSlotAt"])
+        self.assertIsNone(confirmed_notice_signing_backfill(data, official, login, "4", proof))
+        self.assertIsNone(confirmed_notice_signing_backfill(data, official, login, "25", {"status": "unknown"}))
+        self.assertIsNone(confirmed_notice_signing_backfill(
+            data, official, login.replace(minute=1, second=45), "25", proof))
         self.assertEqual(resolve(official, previous=proof)["evidenceKey"], proof["evidenceKey"])
         self.assertEqual(resolve({"1151027": {"visible_entry_rows": rows[1:],
             "visible_entry_metadata": metadata[1:]}})["status"], "unknown")
@@ -776,6 +829,7 @@ class NoticeCollectionTests(unittest.TestCase):
             "115/10/27 10:00", "新坡分隊", "值班(宿)", "原班甲", "隊員", "值班", "", "115/10/27 10:01", "值班"])
         ambiguous["1151027"]["visible_entry_metadata"].append({**metadata[1], "primary_name": "原班甲"})
         self.assertEqual(resolve(ambiguous)["status"], "unknown")
+        self.assertIsNone(confirmed_notice_signing_backfill(data, ambiguous, login, "25", proof))
         malformed = {"1151027": {"visible_entry_rows": rows, "visible_entry_metadata": []}}
         self.assertEqual(confirmed_notice_responsibility(data, {0: {"group": "done"}, 1: {"group": "done"}},
             set(), datetime(2026, 10, 27, 10, 5), live=True, official_comparison_data=malformed)["status"], "unknown")

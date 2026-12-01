@@ -130,6 +130,7 @@ class DutyController(QObject):
         self._staff: dict[str, dict[str, Any]] = {}
         self._comparisons: dict[int, dict[str, Any]] = {}
         self._notice_live_comparisons = False
+        self._notice_comparison_session_generation: int | None = None
         self._notice_official_comparison_data: dict = {}
         self._notice_verified_handoff_keys: set[str] = set()
         self._notice_last_responsibility = self._load_notice_responsibility()
@@ -923,6 +924,7 @@ class DutyController(QObject):
             return
         self._session_generation = generation
         self._session_user_id = user_id
+        self._notice_comparison_session_generation = None
         self._notice_verified_handoff_keys.clear()
         self._session_closing = not bool(user_id)
         if not user_id:
@@ -1257,6 +1259,16 @@ class DutyController(QObject):
             self._notice_last_responsibility = None
             self._save_manual_departure_pair_keys()
         return proof
+
+    def notice_signing_backfill(self, actor_no: str, logged_at: datetime, current_proof: dict) -> dict | None:
+        from app_core.notice_collection_service import confirmed_notice_signing_backfill
+
+        if (not actor_no or self._preview_loaded or not self._notice_live_comparisons
+                or self._notice_comparison_session_generation != self._session_generation):
+            return None
+        return confirmed_notice_signing_backfill(
+            self._schedule_data, self._notice_official_comparison_data, logged_at, actor_no, current_proof,
+        )
 
     def _capture_context_is_current(
         self,
@@ -3881,6 +3893,7 @@ class DutyController(QObject):
             comparison_data=snapshot.comparison_data,
         )
         self._notice_live_comparisons = True
+        self._notice_comparison_session_generation = self._session_generation
         self.notice_responsibility(datetime.now())
         publish_events = self._capture_publish_events.get(request_id, True)
         if not schedule_was_ready and publish_events:
@@ -3943,6 +3956,7 @@ class DutyController(QObject):
         self._comparisons = comparisons
         self._notice_official_comparison_data = dict(payload)
         self._notice_live_comparisons = True
+        self._notice_comparison_session_generation = self._session_generation
         self.notice_responsibility(datetime.now())
         self._schedule_status = "已更新已登打比對資料。"
         self._refresh_projection()

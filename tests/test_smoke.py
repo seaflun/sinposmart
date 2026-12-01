@@ -171,14 +171,37 @@ class DailyVehicleVerificationTests(unittest.TestCase):
         driver.find_elements.assert_called_once()
         self.assertEqual(actions[-1], "cleanup")
 
+    def test_query_timeout_reopens_document_and_uses_a_new_query_before_reading_rows(self) -> None:
+        module = self.module
+        driver, wait, _old, new, actions = self._query_fixture([
+            {"ready": False, "failed": False}, {"ready": True, "failed": False}])
+
+        def reopen(*_args):
+            self.assertEqual(actions, ["begin", "click", "state", "cleanup"])
+            driver.find_elements.assert_not_called()
+
+        with mock.patch.object(module.time, "monotonic", side_effect=[0, 0, 11, 20, 35]), \
+                mock.patch.object(module.time, "sleep"), \
+                mock.patch.object(module, "ensure_requested_date"), \
+                mock.patch.object(module, "navigate_vehicle_document", side_effect=reopen) as navigate:
+            self.assertEqual(module.query_grid_rows(driver, wait, "maintain"), [new])
+        navigate.assert_called_once_with(driver, wait, "maintain")
+        begins = [call.args[2] for call in driver.execute_script.call_args_list
+                  if call.args[0] == module.GRID_QUERY_OBSERVER_SCRIPT and call.args[1] == "begin"]
+        self.assertEqual(len(set(begins)), 2)
+        self.assertEqual(actions[-1], "cleanup")
+
     def test_search_error_and_missing_binding_are_unconfirmed_and_cleanup(self) -> None:
         for state in ({"ready": False, "failed": True}, {"ready": False, "failed": False}):
             with self.subTest(state=state):
                 driver, wait, _old, _new, actions = self._query_fixture([state])
-                with mock.patch.object(self.module.time, "monotonic", side_effect=[0, 0, 11]), \
-                        mock.patch.object(self.module.time, "sleep"):
+                with mock.patch.object(self.module.time, "monotonic", side_effect=[0, 0, 11, 20, 20, 41]), \
+                        mock.patch.object(self.module.time, "sleep"), \
+                        mock.patch.object(self.module, "ensure_requested_date"), \
+                        mock.patch.object(self.module, "navigate_vehicle_document") as navigate:
                     with self.assertRaisesRegex(RuntimeError, "state_unconfirmed"):
                         self.module.query_grid_rows(driver, wait, "maintain")
+                self.assertEqual(navigate.call_count, int(not state["failed"]))
                 driver.find_elements.assert_not_called()
                 self.assertEqual(actions[-1], "cleanup")
 

@@ -46,7 +46,8 @@ class _NoticeCollectionJob(QThread):
     verified = Signal()
     failed = Signal(str, str)
 
-    def __init__(self, service, password: str, received_at: datetime, parent=None, *, verify_only=False, responsibility=None):
+    def __init__(self, service, password: str, received_at: datetime, parent=None, *,
+                 verify_only=False, responsibility=None, signing_backfill=None):
         super().__init__(parent)
         self._service = service
         self._password = password
@@ -54,6 +55,7 @@ class _NoticeCollectionJob(QThread):
         self.verify_only = bool(verify_only)
         self.failure_code = ""
         self._responsibility = copy.deepcopy(responsibility)
+        self._signing_backfill = copy.deepcopy(signing_backfill)
         self.poll_outcome: tuple[str, object] | None = None
 
     def run(self) -> None:
@@ -62,9 +64,10 @@ class _NoticeCollectionJob(QThread):
                 self._service.verify_login(self._password, cancel=self.isInterruptionRequested)
                 self.verified.emit()
             else:
+                options = {"signing_backfill": self._signing_backfill} if self._signing_backfill else {}
                 result = self._service.collect(
                     self._password, self._received_at, cancel=self.isInterruptionRequested,
-                    responsibility=self._responsibility,
+                    responsibility=self._responsibility, **options,
                 )
                 self.poll_outcome = ("collected", result)
                 self.collected.emit(result)
@@ -130,13 +133,14 @@ class NoticeCollectionController(QObject):
         self, service, saved_account_lookup: Callable, busy_reason: Callable,
         schedule_repository=None, parent=None, *, now_factory=None,
         read_only_acceptance=False, timer_start=True, responsibility_provider=None,
-        reminder_actor_provider=None, reminder_state_path=None,
+        reminder_actor_provider=None, reminder_state_path=None, signing_backfill_provider=None,
     ):
         super().__init__(parent)
         self._service = service
         self._lookup = saved_account_lookup
         self._busy_reason = busy_reason
         self._responsibility_provider = responsibility_provider
+        self._signing_backfill_provider = signing_backfill_provider
         self._reminder_actor_provider = reminder_actor_provider
         self._reminder_state_path = Path(reminder_state_path) if reminder_state_path is not None else None
         self._shown_reminders = set()
@@ -535,8 +539,14 @@ class NoticeCollectionController(QObject):
             responsibility = self._responsibility_provider(now) if self._responsibility_provider else None
         except Exception:
             responsibility = None
+        signing_backfill = None
+        if not verify_only and self._signing_backfill_provider is not None:
+            try:
+                signing_backfill = self._signing_backfill_provider(responsibility)
+            except Exception:
+                pass
         job = _NoticeCollectionJob(self._service, password, now, self, verify_only=verify_only,
-                                   responsibility=responsibility)
+                                   responsibility=responsibility, signing_backfill=signing_backfill)
         job.collected.connect(self._collected)
         job.verified.connect(self._verified)
         job.failed.connect(self._verification_failed if verify_only else self._failed)

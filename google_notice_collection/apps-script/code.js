@@ -28,6 +28,14 @@ function doPost(e) {
       return checkExisting(validateRecords(data.records || []), ctx);
     }
     if (data && data.action === "getWriteResult") return getWriteResult(data.requestId);
+    if (data && data.action === "supplementSignatures") {
+      var records = validateRecords(data.records);
+      lock = LockService.getScriptLock();
+      lock.waitLock(30000);
+      locked = true;
+      writeMayHaveStarted = true;
+      return out({ status: "success", signingResults: supplementNoticeSignatures(records, data.fromAt, data.loginAt, ctx) });
+    }
 
     var request = parseWriteRequest(data);
     requestId = request.requestId;
@@ -500,11 +508,48 @@ function getCurrentDutyRecipient(record) {
     : proof.role === "分隊長" ? name.charAt(0) + "分" : name };
 }
 
-function getValidDutyRecipient(sheet, recipient, role) {
+function supplementNoticeSignatures(records, fromAt, loginAt, ctx) {
+  var start = Date.parse(fromAt), end = Date.parse(loginAt);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end || end - start > 86400000) {
+    throw new Error("Invalid signature window");
+  }
+  var confirmed = [];
+  records.forEach(function(record) {
+    var id = norm(record.noticeId);
+    var signing = getCurrentDutyRecipient(record);
+    if (!id || record.key !== id || !signing.recipient) return;
+    var slot = Date.parse(record.responsibility.handoffSlotAt);
+    var receiptTime = Date.parse(record.responsibility.capturedAt);
+    if (start < slot || receiptTime < start || receiptTime >= end) return;
+    var target = getTarget(record.date, ctx);
+    if (target.error) return;
+    var entry = getNoticeIdEntry(getNoticeIndex(target, ctx), id);
+    if (!entry || entry.matches !== 1 || isNoticeContentUnavailable(entry.content)) return;
+    var note = String(target.sheet.getRange(entry.row, 4).getNote() || "").split(/\r?\n/);
+    var idNotes = note.filter(function(line) { return /^SinpoSmart noticeId:/.test(line); });
+    var receiptNotes = note.filter(function(line) { return /^SinpoSmart receivedAt:/.test(line); });
+    var signingNotes = note.filter(function(line) { return /^SinpoSmart signing:/.test(line); });
+    if (idNotes.length !== 1 || idNotes[0] !== "SinpoSmart noticeId: " + id
+        || receiptNotes.length !== 1 || receiptNotes[0] !== "SinpoSmart receivedAt: " + record.receivedAt
+        || signingNotes.length !== 1 || signingNotes[0] !== "SinpoSmart signing: 待人工確認") return;
+    var recipient = getValidDutyRecipient(target.sheet, signing.recipient, record.responsibility.role, entry.row);
+    if (!recipient) return;
+    var cell = target.sheet.getRange(entry.row, 6);
+    if (cell.getFormula()) return;
+    if (cell.getValue() === "") {
+      cell.setValue(recipient);
+      SpreadsheetApp.flush();
+    }
+    if (cell.getValue() === recipient) confirmed.push({ key: id, status: "confirmed", recipient: recipient });
+  });
+  return confirmed;
+}
+
+function getValidDutyRecipient(sheet, recipient, role, row) {
   recipient = norm(recipient);
   if (!recipient) return "";
   try {
-    var rule = sheet.getRange(3, 6).getDataValidation();
+    var rule = sheet.getRange(row || 3, 6).getDataValidation();
     var criteria = rule ? rule.getCriteriaValues() : [];
     var sourceRange = criteria[0];
     if (!sourceRange || typeof sourceRange.getDisplayValues !== "function") return "";

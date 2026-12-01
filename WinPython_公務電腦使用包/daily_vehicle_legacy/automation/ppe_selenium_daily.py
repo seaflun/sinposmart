@@ -312,6 +312,24 @@ def navigate_vehicle_document(driver: webdriver.Chrome, wait: WebDriverWait, con
 
 
 def query_grid_rows(driver: webdriver.Chrome, wait: WebDriverWait, context: str, *, allow_empty: bool = False) -> list:
+    for attempt, timeout in enumerate((10, 20)):
+        try:
+            return _query_grid_rows_once(driver, wait, context, allow_empty=allow_empty, timeout=timeout)
+        except _GridQueryTimeout:
+            if attempt:
+                print("[sinposmart-vehicle-diagnostic] query_current_response_timeout", flush=True)
+                raise VehicleVerificationError("state_unconfirmed") from None
+            print("[sinposmart-vehicle-diagnostic] query_retry_fresh_document", flush=True)
+            ensure_requested_date()
+            navigate_vehicle_document(driver, wait, context)
+
+
+class _GridQueryTimeout(Exception):
+    """The search did not produce a fresh bound result within the allotted time."""
+
+
+def _query_grid_rows_once(driver: webdriver.Chrome, wait: WebDriverWait, context: str,
+                          *, allow_empty: bool, timeout: int) -> list:
     phase = "maintenance" if context == "maintain" else "equipment"
     print(f"[sinposmart-stage] {phase}_page_ready", flush=True)
     pathname, query_name = (("/CarMaintainCheck/Index", "QueryData") if context == "maintain"
@@ -330,7 +348,7 @@ def query_grid_rows(driver: webdriver.Chrome, wait: WebDriverWait, context: str,
         if driver.execute_script(GRID_QUERY_OBSERVER_SCRIPT, "click", token, search_button) is not True:
             raise VehicleVerificationError("state_unconfirmed")
         print(f"[sinposmart-stage] {phase}_query_wait", flush=True)
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             state = driver.execute_script(GRID_QUERY_OBSERVER_SCRIPT, "state", token)
             if (not isinstance(state, dict) or state.get("token") != token
@@ -344,8 +362,7 @@ def query_grid_rows(driver: webdriver.Chrome, wait: WebDriverWait, context: str,
                 break
             time.sleep(0.1)
         else:
-            print("[sinposmart-vehicle-diagnostic] query_current_response_timeout", flush=True)
-            raise VehicleVerificationError("state_unconfirmed")
+            raise _GridQueryTimeout
         print(f"[sinposmart-stage] {phase}_query_verify", flush=True)
         try:
             wait_for_spinner(wait)

@@ -449,10 +449,13 @@ class NoticeCollectionControllerTests(unittest.TestCase):
     def test_job_receives_an_immutable_responsibility_snapshot_from_the_main_thread(self):
         self.controller.shutdown()
         proof = {"status": "confirmed", "actorNo": "1"}
+        window = {**proof, "backfillFrom": "2026-10-21T08:01:00+08:00"}
         provider_threads = []
         provider = Mock(side_effect=lambda _now: provider_threads.append(threading.get_ident()) or proof)
+        backfill_provider = Mock(return_value=window)
         self.controller = NoticeCollectionController(self.service, self.lookup, self.busy,
-            responsibility_provider=provider, now_factory=lambda: self.now, timer_start=False)
+            responsibility_provider=provider, signing_backfill_provider=backfill_provider,
+            now_factory=lambda: self.now, timer_start=False)
         self.enable_saved_account()
         self.controller.check_due()
         self.wait_for(lambda: not self.controller.isRunning)
@@ -460,6 +463,9 @@ class NoticeCollectionControllerTests(unittest.TestCase):
         self.assertTrue(all(call.args == (self.now,) for call in provider.call_args_list))
         self.assertTrue(all(thread == threading.get_ident() for thread in provider_threads))
         self.assertEqual(self.service.collect.call_args.kwargs["responsibility"], proof)
+        backfill_provider.assert_called_once_with(proof)
+        self.assertEqual(self.service.collect.call_args.kwargs["signing_backfill"], window)
+        self.assertIsNot(self.service.collect.call_args.kwargs["signing_backfill"], window)
 
     @classmethod
     def setUpClass(cls):

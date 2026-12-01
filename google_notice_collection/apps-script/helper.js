@@ -70,10 +70,13 @@ function getNoticeIndex(target, ctx) {
         noticeIndex.composites[compositeKey].persisted = true;
       }
       if (noticeId) {
-        noticeIndex.ids[noticeSetKey(noticeId)] = {
+        var idKey = noticeSetKey(noticeId);
+        var previous = noticeIndex.ids[idKey];
+        noticeIndex.ids[idKey] = {
           persisted: true,
           row: index + 3,
-          content: values[index][2]
+          content: values[index][2],
+          matches: previous ? previous.matches + 1 : 1
         };
       } else {
         if (!noticeIndex.legacyRows[compositeKey]) noticeIndex.legacyRows[compositeKey] = [];

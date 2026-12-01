@@ -252,6 +252,7 @@ class AppController(QObject):
         self._synced_actor_no = ""
         self._synced_user_id = ""
         self._synced_session_generation = -1
+        self._notice_signing_login_at: datetime | None = None
         self._last_login_actor_no = ""
         self._last_login_user_id = ""
         self._last_login_display_name = ""
@@ -290,6 +291,7 @@ class AppController(QObject):
             self,
             read_only_acceptance=self._read_only_acceptance,
             responsibility_provider=getattr(self._duty_controller, "notice_responsibility", None),
+            signing_backfill_provider=self._notice_signing_backfill,
             reminder_actor_provider=lambda: self._session_controller.actorNo
                 if self._session_controller.isLoggedIn and self._duty_mode_active else "",
             reminder_state_path=package_root / "runtime_outputs" / "notice_collection" / "reminder.json",
@@ -1740,6 +1742,14 @@ class AppController(QObject):
         user_id, password = credentials
         self._session_controller.login(user_id, password, False, login_method="automatic")
 
+    def _notice_signing_backfill(self, current_proof: dict | None) -> dict | None:
+        if (self._notice_signing_login_at is None or self._actor_identity_pending
+                or not self._session_controller.isLoggedIn or not isinstance(current_proof, dict)):
+            return None
+        return self._duty_controller.notice_signing_backfill(
+            self._session_controller.actorNo, self._notice_signing_login_at, current_proof,
+        )
+
     def _sync_session_actor(self) -> None:
         previous_actor_no = self._synced_actor_no
         previous_user_id = self._synced_user_id
@@ -1748,6 +1758,11 @@ class AppController(QObject):
         logged_in = self._session_controller.isLoggedIn
         actor_no = self._session_controller.actorNo if logged_in else ""
         user_id = self._session_controller.userId if logged_in else ""
+        session = self._session_state.session
+        if not logged_in or session is None or not session.verified:
+            self._notice_signing_login_at = None
+        elif self._notice_signing_login_at is None or session_generation != previous_generation or user_id != previous_user_id:
+            self._notice_signing_login_at = datetime.now()
         if (
             actor_no == self._synced_actor_no
             and user_id == self._synced_user_id
@@ -1785,7 +1800,6 @@ class AppController(QObject):
         if self._offline_fixture_acceptance:
             self._pending_live_refresh_generation = None
             return
-        session = self._session_state.session
         if session is not None and session.verified:
             self._duty_controller.resume_unreturned_return_recovery_after_verified_login()
             if actor_no and not self._actor_identity_pending:
