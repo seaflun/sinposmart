@@ -408,13 +408,19 @@ class NoticeCollectionControllerTests(unittest.TestCase):
         self.controller.set_schedule_data(self.schedule())
         self.assertFalse(self.controller.hasShiftNotices)
         self.service.has_notices_for_responsibility.return_value = True
+        self.service.counts.return_value = (1, 1)
         self.controller.check_due()
         self.assertTrue(self.controller.hasShiftNotices)
+        self.assertIn("已自動收取 1 則通報", self.controller.statusText)
+        self.assertNotIn("紅點為最近確認班次的通報提醒", self.controller.statusText)
         self.now = self.now.replace(hour=10, minute=5)
         provider.return_value = {**proof, "capturedAt": self.now.isoformat()}
         self.service.has_notices_for_responsibility.return_value = False
+        self.service.counts.return_value = (0, 1)
         self.controller._set_notice("檢查失敗", "error")
         self.assertTrue(self.controller.hasShiftNotices)
+        self.assertIn("紅點為最近確認班次的通報提醒", self.controller.statusText)
+        self.assertIn("排班時段已自動收取 0 則通報", self.controller.statusText)
         provider.side_effect = RuntimeError("暫時無法比對")
         self.controller.check_due()
         self.assertTrue(self.controller.hasShiftNotices)
@@ -425,6 +431,7 @@ class NoticeCollectionControllerTests(unittest.TestCase):
         provider.return_value = {**proof, "capturedAt": self.now.isoformat(), "actorNo": "2", "evidenceKey": "b" * 64}
         self.controller.check_due()
         self.assertFalse(self.controller.hasShiftNotices)
+        self.assertNotIn("紅點為最近確認班次的通報提醒", self.controller.statusText)
 
     def test_activity_capsule_tracks_waiting_running_failure_and_shutdown(self):
         self.assertEqual(self.controller.activityLabel, "等待排程")
@@ -793,7 +800,7 @@ class NoticeCollectionControllerTests(unittest.TestCase):
         self.controller.set_schedule_data(self.schedule())
         self.controller.check_due()
         self.service.collect.assert_not_called()
-        self.assertIn("當班時段已自動收取 5 則通報", self.controller.statusText)
+        self.assertIn("排班時段已自動收取 5 則通報", self.controller.statusText)
         self.assertIn("今日累積 10 則", self.controller.statusText)
 
     def test_different_account_is_rejected_even_if_lookup_returns_a_password(self):
@@ -872,7 +879,7 @@ class NoticeCollectionControllerTests(unittest.TestCase):
                 self.wait_for(lambda: not self.controller.isRunning)
                 self.assertEqual(
                     self.controller.statusText,
-                    f"當班時段已自動收取 {counts[0]} 則通報，今日累積 {counts[1]} 則。{suffix}",
+                    f"排班時段已自動收取 {counts[0]} 則通報，今日累積 {counts[1]} 則。{suffix}",
                 )
                 self.assertEqual(self.controller.statusTone, tone)
 
@@ -894,11 +901,11 @@ class NoticeCollectionControllerTests(unittest.TestCase):
         self.service.counts.side_effect = lambda now, shift: (5 if now.hour < 10 else 0, 10)
         self.controller.set_schedule_data(self.schedule())
         self.assertEqual(self.controller.currentShiftText, "08-10")
-        self.assertIn("當班時段已自動收取 5 則通報", self.controller.statusText)
+        self.assertIn("排班時段已自動收取 5 則通報", self.controller.statusText)
         self.now = self.now.replace(hour=10)
         self.controller.check_due()
         self.assertEqual(self.controller.currentShiftText, "10-12")
-        self.assertIn("當班時段已自動收取 0 則通報", self.controller.statusText)
+        self.assertIn("排班時段已自動收取 0 則通報", self.controller.statusText)
         self.assertIn("今日累積 10 則", self.controller.statusText)
 
     def test_historical_audit_snapshot_does_not_replace_current_station_shift(self):
@@ -940,7 +947,7 @@ class NoticeCollectionControllerTests(unittest.TestCase):
         ]
         self.service.counts.side_effect = lambda now, shift: (5, 10 if now.day == 21 else 0)
         self.controller.set_schedule_data(schedule)
-        self.assertIn("當班時段已自動收取 5 則通報", self.controller.statusText)
+        self.assertIn("排班時段已自動收取 5 則通報", self.controller.statusText)
         self.assertIn("今日累積 10 則", self.controller.statusText)
         self.now += timedelta(minutes=1)
         self.controller.check_due()

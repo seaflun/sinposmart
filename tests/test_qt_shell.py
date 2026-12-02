@@ -15338,7 +15338,7 @@ ApplicationWindow {
             QTest.qWait(30)
             received_color = indicator.property("color")
             self.assertNotIn(received_color, (idle_color, running_color))
-            self.assertIn("本班已收到通報", indicator.property("statusDescription"))
+            self.assertIn("最近確認的班次有通報", indicator.property("statusDescription"))
             self.assertEqual(card.property("height"), original_height)
             notice._job = None
             notice.stateChanged.emit()

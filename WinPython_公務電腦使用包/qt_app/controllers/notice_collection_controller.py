@@ -432,9 +432,11 @@ class NoticeCollectionController(QObject):
         try:
             shift_count, today_count = self._service.counts(now, shift=shift)
             if shift is not None:
-                text = f"當班時段已自動收取 {shift_count} 則通報，今日累積 {today_count} 則。"
+                text = f"排班時段已自動收取 {shift_count} 則通報，今日累積 {today_count} 則。"
+                if shift_count == 0 and self._has_shift_notices:
+                    text += " 紅點為最近確認班次的通報提醒。"
             else:
-                text = f"當班時段待取得，今日累積 {today_count} 則。"
+                text = f"排班時段待取得，今日累積 {today_count} 則。"
         except NoticeCollectionError:
             text = "當班時段通報收取紀錄暫時無法讀取。"
         if self._reminder_journal_error:

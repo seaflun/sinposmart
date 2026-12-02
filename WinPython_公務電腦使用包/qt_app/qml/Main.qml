@@ -799,7 +799,7 @@ ApplicationWindow {
                         id: noticeCollectionIndicator
                         objectName: "noticeCollectionStatusDot"
                         property string statusDescription: (window.backend.noticeCollectionController.hasShiftNotices
-                                                            ? "本班已收到通報；" : "")
+                                                            ? "最近確認的班次有通報；" : "")
                                                            + window.backend.noticeCollectionController.activityLabel
                                                            + (window.backend.noticeCollectionController.loginProtectionText.length > 0
                                                               ? "；" + window.backend.noticeCollectionController.loginProtectionText : "")
