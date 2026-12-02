@@ -342,7 +342,9 @@ def expected_on_duty_numbers(workbook, sheet, day_int, excluded_numbers):
         return expected
     return expected_on_duty_numbers_from_daily_sheet(sheet, excluded_numbers)
 
-def validate_daily_sheet_assignments(workbook, sheet, day_int, excluded_numbers):
+def validate_daily_sheet_assignments(
+    workbook, sheet, day_int, excluded_numbers, *, ambulance1_columns=(), ambulance1_excluded_numbers=frozenset()
+):
     """檢查每日勤務表是否有公式錯誤、同時段重複排班或漏排。"""
     issues = []
     start_col = find_header_column(sheet, 5, "值班")
@@ -365,7 +367,8 @@ def validate_daily_sheet_assignments(workbook, sheet, day_int, excluded_numbers)
             text_value = str(value or "").strip()
             if text_value.upper() in formula_error_values:
                 formula_errors.append(sheet.cell(row=row, column=col).coordinate)
-            for person in clean_to_list_excluding(value, excluded_numbers):
+            column_exclusions = ambulance1_excluded_numbers if col in ambulance1_columns else excluded_numbers
+            for person in clean_to_list_excluding(value, column_exclusions):
                 seen[person] = seen.get(person, 0) + 1
                 if seen[person] == 2:
                     duplicates.append(person)
@@ -842,11 +845,12 @@ def unique_member_ids(member_ids):
     return list(dict.fromkeys(str(member).strip() for member in member_ids if str(member).strip()))
 
 
-def read_duty_row_crews(sheet, row, ex_map, excluded_numbers):
+def read_duty_row_crews(sheet, row, ex_map, excluded_numbers, *, ambulance1_excluded_numbers=None):
     """保留 Excel 原順序，分別讀取救護、備勤救災與同時段指揮官。"""
     ambulance1 = []
+    ambulance1_exclusions = excluded_numbers if ambulance1_excluded_numbers is None else ambulance1_excluded_numbers
     for col in range(ex_map["救護_Excel"], ex_map["備勤_Excel"]):
-        ambulance1.extend(clean_to_list_excluding(get_merged_val(sheet, row, col), excluded_numbers))
+        ambulance1.extend(clean_to_list_excluding(get_merged_val(sheet, row, col), ambulance1_exclusions))
     standby = []
     for col in range(ex_map["備勤_Excel"] + 1, ex_map["指揮官"]):
         standby.extend(clean_to_list_excluding(get_merged_val(sheet, row, col), excluded_numbers))
@@ -927,18 +931,16 @@ def clean_duty_text(text, ordinal):
 
 
 def select_ambulance2_members(standby_ids, out_ids, ambulance1_ids):
-    """救護車 2 優先取備勤，不足時取同時段外勤，且不得與救護車 1 重複。"""
+    """救護2車優先用合格備勤，全靠外勤時優先取隊員，最多一名幹部。"""
     ambulance1 = set(unique_member_ids(ambulance1_ids))
-    standby = unique_member_ids(standby_ids)
-    out_duty = unique_member_ids(out_ids)
-    candidates = standby + out_duty
-    selected = []
-    for member in candidates:
-        if member not in ambulance1 and member not in selected:
-            selected.append(member)
-        if len(selected) == 2:
-            break
-    return selected
+    standby = [member for member in unique_member_ids(standby_ids) if member not in ambulance1]
+    out_duty = [member for member in unique_member_ids(out_ids) if member not in ambulance1]
+    if standby:
+        return unique_member_ids(standby + out_duty)[:2]
+    officer_numbers = {"1", "2", "3", "4", "5"}
+    crew = [member for member in out_duty if normalize_staff_number(member) not in officer_numbers]
+    officers = [member for member in out_duty if normalize_staff_number(member) in officer_numbers]
+    return (crew + officers[:1])[:2]
 
 
 def fire_candidate_pool(med_ids, disaster_ids, out_ids):
@@ -2487,6 +2489,8 @@ def start_automation(
             if "備勤救災" in v: ex_map["備勤_Excel"] = c
             if "指揮官" in v: ex_map["指揮官"] = c
 
+    # 救護1車照每日勤務表的車組登打，輪休基準上的假別可能尚未反映停休。
+    ambulance1_excluded_numbers = set(excluded_numbers)
     normal_on_duty = {normalize_staff_number(number) for number in daily_standby_numbers}
     if normal_on_duty:
         non_working_numbers = {
@@ -2499,7 +2503,7 @@ def start_automation(
         excluded_numbers.update(non_working_numbers)
         if non_working_numbers:
             ordered_non_working = sorted(non_working_numbers, key=lambda number: int(number))
-            log_status(f"ℹ️ 依 Excel 正常上班名單略過非上班番號（含停休）：{', '.join(ordered_non_working)}")
+            log_status(f"ℹ️ 救護1車照每日勤務表，其餘欄位依正常上班名單排除：{', '.join(ordered_non_working)}")
 
     cmd_all = []
     blank_commander_slots = []
@@ -2528,7 +2532,11 @@ def start_automation(
 
     log_status(f"✅ Excel 讀取完成：外勤 {num_out} 項，指揮官為番號 {daily_commander if daily_commander else '無'}")
     report_stage("preflight")
-    preflight_issues = validate_daily_sheet_assignments(wb, sheet, day_int, excluded_numbers)
+    preflight_issues = validate_daily_sheet_assignments(
+        wb, sheet, day_int, excluded_numbers,
+        ambulance1_columns=range(ex_map["救護_Excel"], ex_map["備勤_Excel"]),
+        ambulance1_excluded_numbers=ambulance1_excluded_numbers,
+    )
     if num_out > 5:
         preflight_issues.append(f"{sheet.title}：外勤項目超過 5 項，無法對應勤務設定第 2–6 欄，已停止登打。")
     if not daily_standby_numbers:
@@ -2537,7 +2545,9 @@ def start_automation(
         time_cell = str(sheet.cell(row=row, column=ex_map["時間"]).value or "").strip()
         if "-" not in time_cell:
             continue
-        ambulance1, standby, commanders = read_duty_row_crews(sheet, row, ex_map, excluded_numbers)
+        ambulance1, standby, commanders = read_duty_row_crews(
+            sheet, row, ex_map, excluded_numbers, ambulance1_excluded_numbers=ambulance1_excluded_numbers
+        )
         external = []
         for col in out_excel_cols:
             external.extend(clean_to_list_excluding(get_merged_val(sheet, row, col), excluded_numbers))
@@ -2681,7 +2691,9 @@ def start_automation(
                 for i, col_idx in enumerate(out_excel_cols):
                     duty_map[f"_pln_{hour}_{web_idx['外勤開始'] + i}"] = clean_v_excluding(get_merged_val(sheet, r, col_idx), excluded_numbers)
                 
-                amb1_members, standby_ids, commander_ids = read_duty_row_crews(sheet, r, ex_map, excluded_numbers)
+                amb1_members, standby_ids, commander_ids = read_duty_row_crews(
+                    sheet, r, ex_map, excluded_numbers, ambulance1_excluded_numbers=ambulance1_excluded_numbers
+                )
                 amb2_members = select_duty_ambulance2_members(standby_ids, commander_ids, amb1_members)
                 remaining_standby = [member for member in unique_member_ids(standby_ids + commander_ids)
                     if member not in amb2_members]
@@ -2741,7 +2753,9 @@ def start_automation(
                 if "-" not in time_cell: continue
                 hour = str(int(time_cell.split("-")[0].strip()))
                 
-                amb1_members, standby_ids, commander_ids = read_duty_row_crews(sheet, r, ex_map, excluded_numbers)
+                amb1_members, standby_ids, commander_ids = read_duty_row_crews(
+                    sheet, r, ex_map, excluded_numbers, ambulance1_excluded_numbers=ambulance1_excluded_numbers
+                )
                 disaster_ids = unique_member_ids(standby_ids + commander_ids)
                 row_commander = commander_ids[0] if commander_ids else ""
                 out_ids = []

@@ -2734,6 +2734,13 @@ try {
         self.assertEqual(module.select_ambulance2_members([], ["6", "7", "8", "9"], ["6", "7"]), ["8", "9"])
         self.assertEqual(module.select_ambulance2_members(["6", "7"], ["8", "9"], ["6", "7"]), ["8", "9"])
 
+    def test_all_external_ambulance2_prefers_crew_and_caps_officers_at_one(self) -> None:
+        module = legacy_duty_sheet_module()
+
+        self.assertEqual(module.select_ambulance2_members([], ["1", "2", "6", "12"], ["14", "27"]), ["6", "12"])
+        self.assertEqual(module.select_ambulance2_members([], ["1", "2", "6", "12"], ["14", "6"]), ["12", "1"])
+        self.assertEqual(module.select_ambulance2_members([], ["1", "2"], ["14", "27"]), ["1"])
+
     def test_fire_mission_uses_one_ambulance1_member_when_standby_has_four_people(self) -> None:
         module = legacy_duty_sheet_module()
 
@@ -4965,7 +4972,7 @@ try {
                 self.assertEqual(fire_members, {"10", "11", "12", "99", "3"})
                 build_driver.assert_not_called()
 
-    def test_duty_sheet_only_submits_excel_normal_on_duty_staff(self) -> None:
+    def test_duty_sheet_keeps_explicit_ambulance1_crew_when_absent_from_normal_roster(self) -> None:
         module = legacy_duty_sheet_module()
         normal_staff = ["2", "8", "9", "10", "11", "12", "16", "20", "24", "28", "30", "31"]
         off_duty_staff = {"1", "3", "7", "18", "19", "21", "22"}
@@ -4983,7 +4990,7 @@ try {
                 for row in range(10, 34):
                     hour = (row - 2) % 24
                     for column, value in {2: f"{hour:02d}-{(hour + 1) % 24:02d}", 3: "20,18", 4: "31,19",
-                        5: "30,21", 6: "16,7", 7: "28,24", 11: "8,9,10,11,12", 12: "29", 15: "3,22", 16: "1,2"}.items():
+                        5: "30,21", 6: "16,7,29", 7: "28,24", 11: "8,9,10,11,12", 12: "29", 15: "3,22", 16: "1,2"}.items():
                         sheet.cell(row, column, value)
                 sheet.cell(10, 4).value = "31,19,2"
                 sheet.cell(10, 16).value = None
@@ -5040,13 +5047,13 @@ try {
                     external = "31,2" if hour == 8 else "31"
                     standby = "10,11,12" if hour == 8 else "10,11,12,2"
                     self.assertEqual([duty_map[f"_pln_{hour}_{column}"] for column in range(1, 7)],
-                        ["20", external, "16,28,24", "8,9", standby, "30"])
-                    self.assertEqual(mission_map[f"_pln_{hour}_6"], "16,28,24")
+                        ["20", external, "16,7,28,24", "8,9", standby, "30"])
+                    self.assertEqual(mission_map[f"_pln_{hour}_6"], "16,7,28,24")
                 for payload in (duty_map, mission_map):
                     assigned = {number for key, value in payload.items() if key.startswith("_pln_")
                         for number in value.split(",") if number}
-                    self.assertTrue(assigned.issubset(set(normal_staff)))
-                    self.assertTrue(assigned.isdisjoint(off_duty_staff | {"29"}))
+                    self.assertTrue(assigned.issubset(set(normal_staff) | {"7"}))
+                    self.assertTrue(assigned.isdisjoint((off_duty_staff - {"7"}) | {"29"}))
                 self.assertEqual(sheet.cell(10, 15).value, "3,22")
                 build_driver.assert_not_called()
 
