@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from PySide6.QtCore import QObject, Property, QThread, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QGuiApplication
 
 from app_core.duty_sheet_service import (
     DutySheetExecutionError,
@@ -11,6 +14,7 @@ from app_core.duty_sheet_service import (
     DutySheetService,
     DutySheetValidationError,
 )
+from app_core.schedule_repository import ScheduleRepository, business_roc_date
 from app_core.session import SessionState
 from qt_app.workers.duty_sheet_worker import DutySheetWorker
 
@@ -37,10 +41,15 @@ class DutySheetController(QObject):
         parent: QObject | None = None,
         *,
         read_only_acceptance: bool = False,
+        schedule_repository: ScheduleRepository | None = None,
     ) -> None:
         super().__init__(parent)
         self._session_state = session_state
         self._service = service
+        self._schedule_repository = schedule_repository
+        self._run_target_date = ""
+        self._completed_duty_date = ""
+        self._completion_report = ""
         self._workbook_path = ""
         self._target_date = ""
         self._attack = ""
@@ -136,6 +145,30 @@ class DutySheetController(QObject):
         return self._status_text
 
     @Property(str, notify=stateChanged)
+    def completionReport(self) -> str:
+        return self._completion_report
+
+    @Property(bool, notify=stateChanged)
+    def completionReportPending(self) -> bool:
+        return bool(self._completed_duty_date and not self._completion_report)
+
+    @Slot()
+    def copyCompletionReport(self) -> None:
+        if self._completion_report:
+            QGuiApplication.clipboard().setText(self._completion_report)
+
+    def _refresh_completion_report(self) -> None:
+        if not self.completionReportPending or self._schedule_repository is None:
+            return
+        officer = self._schedule_repository.duty_report_officer(self._completed_duty_date)
+        if officer:
+            date_label = datetime.strptime(self._run_target_date, "%Y/%m/%d").strftime("%m/%d")
+            self._completion_report = (
+                f"新坡分隊\n{date_label}任務編組表，已由{officer}登打完成。\n"
+                f"勤務分配表已由{officer}檢查確認無缺失。"
+            )
+
+    @Property(str, notify=stateChanged)
     def confirmationSummary(self) -> str:
         return self._confirmation_summary
 
@@ -170,6 +203,7 @@ class DutySheetController(QObject):
             self._set_error(str(exc))
             return
         self._status_text = "準備就緒。"
+        self._refresh_completion_report()
         self.stateChanged.emit()
 
     def _load_personnel_deductions(self) -> list[dict]:
@@ -332,6 +366,9 @@ class DutySheetController(QObject):
         self.clear_annotation_report()
         request = self._pending_request
         self._pending_request = None
+        self._run_target_date = request.target_date
+        self._completed_duty_date = ""
+        self._completion_report = ""
         self._confirmation_summary = ""
         self._status_text = "正在執行勤務表登打…"
 
@@ -386,6 +423,8 @@ class DutySheetController(QObject):
             return
         self._capture_annotation_report(request_id)
         self._status_text = message
+        self._completed_duty_date = business_roc_date()
+        self._refresh_completion_report()
         self.stateChanged.emit()
         self.runSucceeded.emit(message)
 

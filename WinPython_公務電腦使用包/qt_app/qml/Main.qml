@@ -335,6 +335,12 @@ ApplicationWindow {
         transientParent: window
     }
 
+    AlarmWindows {
+        id: alarmWindows
+        controller: window.backend.alarmController
+        hostWindow: window
+    }
+
     NoticeHandoffWindow {
         controller: window.backend.noticeCollectionController
         hostWindow: window
@@ -831,6 +837,24 @@ ApplicationWindow {
                              ? Design.warningText : Design.text
                 }
 
+                AppleButton {
+                    id: smallToolsButton
+                    objectName: "smallToolsButton"
+                    text: "小工具"
+                    tone: "menu"
+                    enabled: window.backend.alarmController.canManage
+                    onClicked: smallToolsMenu.popup(smallToolsButton, 0, smallToolsButton.height)
+                }
+
+                Menu {
+                    id: smallToolsMenu
+                    objectName: "smallToolsMenu"
+                    MenuItem {
+                        objectName: "alarmSettingsMenuItem"
+                        text: "鬧鐘提醒"
+                        onTriggered: alarmWindows.openSettings()
+                    }
+                }
             }
         }
 

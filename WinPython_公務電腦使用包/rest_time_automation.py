@@ -11,24 +11,30 @@ import sys
 import threading
 import time
 import traceback
+from calendar import monthrange
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlencode
 from urllib.request import urlopen
 from urllib.error import HTTPError, URLError
+from uuid import uuid4
 
 import openpyxl
 from selenium.common.exceptions import NoAlertPresentException, TimeoutException, UnexpectedAlertPresentException, WebDriverException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
+from urllib3.exceptions import HTTPError as WebDriverTransportError
 
 from duty_rehearsal import (
+    DutySessionExpiredError,
     RETAINED_BROWSER_DRIVERS,
     build_initialized_driver,
+    is_duty_session_expired,
     js_click,
     login,
     open_ap,
@@ -77,6 +83,9 @@ MONTHLY_BASE_SYMBOLS = {
     "喪": "喪",
     "心": "❤",
 }
+MONTHLY_BASE_HOURLY_SYMBOL = re.compile(r"[休公補消喪心❤停△⊙○][0-9０-９]+")
+MONTHLY_BASE_REST_SYMBOL = re.compile(r"休[0-9０-９]+")
+BROWSER_CONNECTION_ERRORS = (WebDriverException, WebDriverTransportError)
 FRONTEND_ERROR_MESSAGES = {
     "login_failed": "登入失敗：帳號或密碼可能已變更，請登出後重新登入系統。",
     "timeout": "網頁等待逾時：勤務系統可能登入失敗、網頁變慢，或頁面結構已變更。",
@@ -129,6 +138,26 @@ class RestEntry:
 
 
 @dataclass(frozen=True)
+class RestPlan:
+    roc_year: int
+    month: int
+    confirmed_days: frozenset[int]
+    entries: tuple[RestEntry, ...]
+
+
+@dataclass(frozen=True)
+class RestPopupRow:
+    entry: RestEntry
+    recorded_hours: int
+    delete_button: object | None
+    calendar_matches: bool = True
+
+    @property
+    def key(self) -> tuple[RestEntry, int, bool]:
+        return self.entry, self.recorded_hours, self.calendar_matches
+
+
+@dataclass(frozen=True)
 class PersonLink:
     name: str
     staff_no: str
@@ -149,6 +178,10 @@ class MonthlyBasePlan:
 
     def filled_days(self) -> int:
         return sum(1 for value in self.day_symbols.values() if value)
+
+
+class DutyBaseReadbackUnavailable(RuntimeError):
+    """The website has not provided a usable saved result."""
 
 
 def format_automation_error(exc: Exception) -> str:
@@ -287,6 +320,41 @@ def retain_driver(driver: object) -> None:
     retain_browser_for_seconds(driver)
 
 
+def close_duty_base_browser(driver):
+    try:
+        quit_driver(driver)
+    except BROWSER_CONNECTION_ERRORS:
+        pass
+
+
+def reopen_duty_base_for_readback(driver, *, headless, user_id, password, status):
+    status("正在重新登入勤務系統，查詢已送出的結果。")
+    close_duty_base_browser(driver)
+
+    def initialize(reopened):
+        login(reopened, user_id, password)
+        open_duty_base_table(reopened)
+
+    return build_initialized_driver(headless=headless, initialize=initialize)
+
+
+def readback_with_recovery(driver, verify, reopen, failure_message):
+    unavailable = (DutyBaseReadbackUnavailable, DutySessionExpiredError, *BROWSER_CONNECTION_ERRORS)
+    try:
+        return verify(driver)
+    except unavailable:
+        if reopen is None:
+            raise
+    try:
+        reopened = reopen()
+    except (RuntimeError, *BROWSER_CONNECTION_ERRORS) as exc:
+        raise DutyBaseReadbackUnavailable(failure_message) from exc
+    try:
+        return verify(reopened)
+    except unavailable as exc:
+        raise DutyBaseReadbackUnavailable(failure_message) from exc
+
+
 def submit_rest_entries(
     user_id: str,
     password: str,
@@ -332,10 +400,16 @@ def submit_rest_entries(
 
     report_stage("browser_start")
     driver = None
-    inserted = 0
-    skipped = 0
-    deleted_duplicates = 0
     success = False
+
+    def reopen_for_readback():
+        nonlocal driver
+        old_driver, driver = driver, None
+        driver = reopen_duty_base_for_readback(
+            old_driver, headless=headless, user_id=user_id, password=password, status=status,
+        )
+        return driver
+
     try:
         driver = build_initialized_driver(headless=headless, initialize=initialize_browser)
         if expected_roc_year is not None and expected_month is not None:
@@ -346,46 +420,38 @@ def submit_rest_entries(
             user_id,
             target_no="" if actor_name else actor_no,
             target_name=target_name,
-            strict_target_name=bool(actor_name),
+            strict_target_name=bool(target_name),
         )
         status(f"找到個人連結：{person.name}（系統儲存列 {person.staff_no}）")
+        report_stage("source_load")
         if entries_future is None:
-            entries = parse_rest_entries(workbook_path, target_name=person.name, target_no=person.staff_no)
+            plan = parse_rest_entries(workbook_path, target_name=person.name)
         else:
-            entries = entries_future.result()
+            plan = entries_future.result()
             if person.name.strip() != target_name.strip():
-                status("系統人員與預解析對象不同，重新依系統人員解析勤務表...")
-                entries = parse_rest_entries(
-                    workbook_path,
-                    target_name=person.name,
-                    target_no=person.staff_no,
-                )
-        if not entries:
-            raise RuntimeError(f"勤務表內找不到 {person.name} 的休息時間。")
-        report_stage("fill")
-        open_person_popup(driver, person)
-        deleted_duplicates = delete_duplicate_rest_rows(driver, status)
-        for entry in entries:
-            status(entry.summary())
-            existing = existing_entry_match(driver, entry)
-            if existing:
-                skipped += 1
-                status(f"已存在略過：{entry.summary()}（{existing}）")
-                continue
-            fill_and_insert_entry(driver, entry)
-            inserted += 1
-        close_current_popup(driver)
-        report_stage("save")
-        click_person_save(driver, person.staff_no)
+                raise RuntimeError("勤務系統與 Excel 所選的人員不一致，已停止變更。")
+        if expected_roc_year is not None and expected_month is not None:
+            validate_selected_year_month("Excel", expected_roc_year, expected_month, plan.roc_year, plan.month)
+        else:
+            select_base_month(driver, plan.roc_year, plan.month, acknowledge_alerts=True)
+            person = find_person_link(driver, "", target_name=person.name, strict_target_name=True)
+        if not plan.confirmed_days:
+            raise RuntimeError("Excel 找不到可確認的休息時間日期，已停止變更。")
+        status(f"已核對 Excel {len(plan.confirmed_days)} 個勤務日，開始比對網頁紀錄。")
+        inserted, kept, deleted = synchronize_person_rest(
+            driver, person, plan.roc_year, plan.month, plan.entries,
+            confirmed_days=plan.confirmed_days, status=status, report_stage=report_stage,
+            reopen=reopen_for_readback,
+        )
         if keep_browser_open:
             retain_driver(driver)
         success = True
-        return f"完成：新增 {inserted} 筆，略過已存在 {skipped} 筆，刪除重複休息 {deleted_duplicates} 筆，已按個人儲存。"
+        return f"完成：保留正確休息 {kept} 筆，刪除不符或重複 {deleted} 筆，新增 {inserted} 筆，已查詢核對。"
     finally:
         if source_executor is not None:
             source_executor.shutdown(wait=True)
         if driver is not None and (not keep_browser_open or not success):
-            quit_driver(driver)
+            close_duty_base_browser(driver)
 
 
 def submit_monthly_base_entries(
@@ -426,6 +492,15 @@ def submit_monthly_base_entries(
     report_stage("browser_start")
     driver = None
     success = False
+
+    def reopen_for_readback():
+        nonlocal driver
+        old_driver, driver = driver, None
+        driver = reopen_duty_base_for_readback(
+            old_driver, headless=headless, user_id=user_id, password=password, status=status,
+        )
+        return driver
+
     try:
         driver = build_initialized_driver(headless=headless, initialize=initialize_browser)
         if expected_roc_year is not None and expected_month is not None:
@@ -436,81 +511,128 @@ def submit_monthly_base_entries(
             status(f"切換到 {plan.roc_year}年{plan.month:02d}月並查詢...")
             select_base_month(driver, plan.roc_year, plan.month, acknowledge_alerts=True)
         status("月份查詢完成，確認輪休基準表來源...")
+        report_stage("source_load")
         plan = plan_future.result()
         if expected_roc_year is not None and expected_month is not None:
             validate_selected_year_month("勤務基準表", expected_roc_year, expected_month, plan.roc_year, plan.month)
+        days = monthrange(plan.roc_year + 1911, plan.month)[1]
+        if set(plan.day_symbols) != set(range(1, days + 1)):
+            raise RuntimeError("輪休基準表缺少當月日期，無法確認全部上班日。")
         wait_for_person_name_row(driver, plan.name)
-        status(f"找到本人列：{plan.name}（{plan.actor_no}番）")
-        report_stage("fill")
-        filled = fill_monthly_base_row(driver, plan.name, plan.day_symbols, plan.days)
-        status(f"已填入 {filled} 格，按個人儲存...")
-        report_stage("save")
-        click_person_row_save(driver, plan.name)
+        status(f"核對本人 {plan.roc_year}年{plan.month:02d}月的輪休及其他假別。")
+        report_stage("monthly_compare")
+        current = read_monthly_base_row(driver, plan.name, days)
+        current_leave = monthly_day_symbols(current)
+        conflicting_days = frozenset(
+            day for day, holiday in plan.day_symbols.items()
+            if holiday and (current_leave[day] != holiday or MONTHLY_BASE_REST_SYMBOL.search(current[day]))
+        )
+        if conflicting_days:
+            status("核對休假日，清除與整日假別衝突的休息紀錄。")
+            person = find_person_link(driver, user_id, target_name=plan.name, strict_target_name=True)
+            _, _, deleted = synchronize_person_rest(
+                driver, person, plan.roc_year, plan.month, (), confirmed_days=conflicting_days,
+                status=status, report_stage=report_stage, reopen=reopen_for_readback,
+            )
+            if deleted or any(MONTHLY_BASE_REST_SYMBOL.search(current[day]) for day in conflicting_days):
+                report_stage("monthly_verify")
+                current = readback_with_recovery(
+                    driver, lambda candidate: read_requeried_monthly_row(candidate, plan), reopen_for_readback,
+                    "已清除休息，但尚未確認勤務基準表回查結果。",
+                )
+                if monthly_day_symbols(current) != current_leave:
+                    raise RuntimeError("清除休息後發現日假已變動，請重新查詢再登打。")
+                if any(MONTHLY_BASE_REST_SYMBOL.search(current[day]) for day in conflicting_days):
+                    raise RuntimeError("勤務基準表仍顯示衝突的休息紀錄，已停止更正日假。")
+                if deleted:
+                    status(f"已回查確認清除 {deleted} 筆衝突休息。")
+        changed = {day: symbol for day, symbol in plan.day_symbols.items() if current_leave[day] != symbol}
+        if changed:
+            report_stage("fill")
+            fill_monthly_base_row(driver, plan.name, changed, days)
+            report_stage("save")
+            try:
+                click_person_row_save(driver, plan.name)
+            except (DutySessionExpiredError, *BROWSER_CONNECTION_ERRORS):
+                status("個人儲存的回應中斷，開始查詢網站結果。")
+            report_stage("monthly_verify")
+            readback_with_recovery(
+                driver, lambda candidate: verify_saved_monthly_base(candidate, plan), reopen_for_readback,
+                "尚未確認勤務基準表是否儲存，請查詢網站的當月紀錄。",
+            )
+        status("輪休及其他假別已核對。")
+
+        workday_rest = tuple(RestEntry(day, day, 8, day, 10)
+                             for day, symbol in sorted(plan.day_symbols.items()) if symbol == "")
+        if workday_rest:
+            status(f"核對 {len(workday_rest)} 個上班日的休息時間，缺少時補登當日 08:00–10:00。")
+            try:
+                report_stage("rest_compare")
+                person = find_person_link(driver, user_id, target_name=plan.name, strict_target_name=True)
+                synchronize_person_rest(
+                    driver, person, plan.roc_year, plan.month, workday_rest,
+                    status=status, report_stage=report_stage, reopen=reopen_for_readback,
+                )
+            except Exception as exc:
+                raise RuntimeError(f"假別已核對，休息時間尚未完成。{format_automation_error(exc)}") from exc
         if keep_browser_open:
             retain_driver(driver)
         success = True
-        return f"完成：{plan.roc_year}年{plan.month:02d}月 {plan.name} 已填入 {filled} 格並個人儲存。"
+        return f"完成：{plan.roc_year}年{plan.month:02d}月 {plan.name} 的假別與上班日休息時間已核對。"
     finally:
         source_executor.shutdown(wait=True)
         if driver is not None and (not keep_browser_open or not success):
-            quit_driver(driver)
+            close_duty_base_browser(driver)
 
 
-def delete_duplicate_rest_rows(driver, status: Callable[[str], None]) -> int:
-    deleted = 0
-    while True:
-        duplicate = mark_duplicate_rest_delete(driver)
-        if not duplicate:
-            break
-        if duplicate.startswith("找不到刪除按鈕"):
-            raise RuntimeError(duplicate)
-        delete_button = driver.find_element(By.CSS_SELECTOR, "[data-rest-duplicate-delete='1']")
-        try:
-            delete_button.click()
-        except UnexpectedAlertPresentException:
-            pass
-        deleted += 1
-        status(f"刪除重複休息：{duplicate}")
-        wait_for_alert_if_any(driver)
-        WebDriverWait(driver, 20).until(EC.presence_of_element_located((By.ID, "_selOFFTYPE")))
-        time.sleep(0.4)
-        if deleted > 50:
-            raise RuntimeError("重複休息刪除超過 50 筆，已停止避免誤刪。")
-    return deleted
-
-
-def parse_rest_entries(workbook_path: Path, target_name: str | None = None, target_no: str | None = None) -> list[RestEntry]:
-    wb = openpyxl.load_workbook(workbook_path, data_only=True, read_only=True)
+def parse_rest_entries(workbook_path: Path, target_name: str | None = None, target_no: str | None = None) -> RestPlan:
+    wb = openpyxl.load_workbook(workbook_path, data_only=True)
     try:
-        _year, _month, days = workbook_date_info(wb)
+        roc_year, month, _days = workbook_date_info(wb)
+        days = monthrange(roc_year + 1911, month)[1]
         person_no = workbook_person_no(wb, target_name)
         if target_name and not person_no:
-            raise RuntimeError(f"勤務表輪休表找不到 {target_name} 的番號，已停止避免用勤務系統列編號誤打。")
-        person_no = person_no or target_no
-        if not person_no:
+            raise RuntimeError(f"勤務表輪休表找不到唯一的 {target_name} 番號，已停止確認休息時間。")
+        person_no = person_no or str(target_no or "").strip()
+        if not person_no.isascii() or not person_no.isdigit() or int(person_no) <= 0:
             raise RuntimeError("無法從勤務表判斷登入者的編號。")
-        hours_by_day: dict[int, list[tuple[int, int]]] = {}
+        person_no = str(int(person_no))
+        confirmed = {}
         for day in range(1, days + 1):
             sheet_name = f"{day}號"
             if sheet_name not in wb.sheetnames:
                 continue
-            sheet = wb[sheet_name]
-            rest_col = find_rest_column(sheet)
-            if not rest_col:
-                continue
-            day_hours: list[tuple[int, int]] = []
-            for row in range(10, 34):
-                slot = str(sheet.cell(row=row, column=2).value or "").strip()
-                rest_value = sheet.cell(row=row, column=rest_col).value
-                if person_no not in split_numbers(rest_value):
-                    continue
-                parsed = parse_slot(slot)
-                if parsed:
-                    day_hours.append(parsed)
-            hours_by_day[day] = day_hours
-        return group_rest_entries(hours_by_day, days)
+            day_hours = read_duty_day_rest(wb[sheet_name], person_no)
+            if day_hours is not None:
+                confirmed[day] = day_hours
+        return RestPlan(roc_year, month, frozenset(confirmed), tuple(group_rest_entries(confirmed, days)))
     finally:
         wb.close()
+
+
+def read_duty_day_rest(sheet, person_no: str) -> list[tuple[int, int]] | None:
+    rest_col = find_rest_column(sheet)
+    if rest_col is None:
+        return None
+    merged = {
+        row: sheet.cell(span.min_row, span.min_col).value
+        for span in sheet.merged_cells.ranges
+        if span.min_col == span.max_col == rest_col
+        for row in range(max(10, span.min_row), min(33, span.max_row) + 1)
+    }
+    claimed_hours = {}
+    for row in range(10, 34):
+        slot = parse_slot(str(sheet.cell(row, 2).value or ""))
+        if slot is None or slot[0] in claimed_hours:
+            return None
+        cell = str(merged.get(row, sheet.cell(row, rest_col).value) or "").strip()
+        if cell and not re.fullmatch(r"[0-9]+(?:[、，,。．·‧.\s]+[0-9]+)*", cell):
+            return None
+        claimed_hours[slot[0]] = slot[1], split_numbers(cell) - {"0"}
+
+    if len(claimed_hours) != 24 or not any(people for _, people in claimed_hours.values()):
+        return None
+    return [(start, end) for start, (end, people) in claimed_hours.items() if person_no in people]
 
 
 def workbook_date_info(wb: openpyxl.Workbook) -> tuple[int, int, int]:
@@ -527,12 +649,12 @@ def workbook_person_no(wb: openpyxl.Workbook, target_name: str | None) -> str | 
     roster = next((sheet for sheet in wb.worksheets if "輪休" in sheet.title), None)
     if roster is None:
         return None
-    for col in range(1, roster.max_column + 1):
-        name = str(roster.cell(row=5, column=col).value or "").strip()
-        if name == target_name.strip():
-            number = roster.cell(row=4, column=col).value
-            return str(int(number)) if isinstance(number, (int, float)) else str(number).strip()
-    return None
+    columns = [col for col in range(1, roster.max_column + 1)
+               if str(roster.cell(row=5, column=col).value or "").strip() == target_name.strip()]
+    if len(columns) != 1:
+        return None
+    number = roster.cell(row=4, column=columns[0]).value
+    return str(int(number)) if isinstance(number, (int, float)) else str(number or "").strip()
 
 
 def workbook_person_name(workbook_path: Path, target_no: str | None) -> str:
@@ -555,11 +677,9 @@ def workbook_person_name(workbook_path: Path, target_no: str | None) -> str:
 
 
 def find_rest_column(sheet: openpyxl.worksheet.worksheet.Worksheet) -> int | None:
-    for row in (5, 6, 7):
-        for col in range(1, sheet.max_column + 1):
-            if "休息" in str(sheet.cell(row=row, column=col).value or ""):
-                return col
-    return None
+    columns = {col for row in (5, 6, 7) for col in range(1, sheet.max_column + 1)
+               if "".join(str(sheet.cell(row=row, column=col).value or "").split()) in {"休息", "休息時間"}}
+    return next(iter(columns)) if len(columns) == 1 else None
 
 
 def split_numbers(value: object) -> set[str]:
@@ -567,10 +687,11 @@ def split_numbers(value: object) -> set[str]:
 
 
 def parse_slot(slot: str) -> tuple[int, int] | None:
-    match = re.search(r"(\d{1,2})\s*[-~～]\s*(\d{1,2})", slot)
+    match = re.fullmatch(r"\s*([0-9]{1,2})\s*[-~～－–]\s*([0-9]{1,2})\s*", slot)
     if not match:
         return None
-    return int(match.group(1)), int(match.group(2))
+    start, end = map(int, match.groups())
+    return (start, end) if 0 <= start <= 23 and end in {(start + 1) % 24, start + 1} else None
 
 
 def group_rest_entries(hours_by_day: dict[int, list[tuple[int, int]]], days: int) -> list[RestEntry]:
@@ -597,8 +718,8 @@ def duty_relative_hour(hour: int) -> int:
 def build_entry(duty_day: int, start_hour: int, end_hour: int, days: int) -> RestEntry:
     next_day = 1 if duty_day == days else duty_day + 1
     start_day = next_day if start_hour < 8 else duty_day
-    end_day = next_day if end_hour <= 8 else duty_day
-    return RestEntry(duty_day, start_day, start_hour, end_day, end_hour)
+    end_day = next_day if end_hour <= 8 or end_hour == 24 else duty_day
+    return RestEntry(duty_day, start_day, start_hour, end_day, end_hour % 24)
 
 
 def fetch_monthly_base_source_month() -> tuple[int, int]:
@@ -657,7 +778,11 @@ def fetch_monthly_base_plan(actor_no: str, *, actor_name: str = "") -> MonthlyBa
         if not day_text.isdigit():
             break
         day = int(day_text)
-        raw_code = str(row[column_index] if column_index < len(row) else "").strip()
+        if not 1 <= day <= monthrange(roc_year + 1911, month)[1]:
+            continue
+        if day in day_symbols or column_index >= len(row):
+            raise RuntimeError(f"輪休基準表 {person_name} 第 {day} 日資料缺少或重複。")
+        raw_code = row[column_index].strip()
         day_symbols[day] = translate_monthly_base_code(raw_code, day, person_name)
     return MonthlyBasePlan(
         roc_year=roc_year,
@@ -753,7 +878,10 @@ def select_base_month(driver, roc_year: int, month: int, *, acknowledge_alerts: 
     def month_ready(candidate):
         if acknowledge_alerts and acknowledge_base_page_alert(candidate):
             return False
-        actual = extract_base_month_from_text(current_page_text(candidate))
+        page_text = current_page_text(candidate)
+        if is_duty_session_expired(page_text):
+            raise DutySessionExpiredError()
+        actual = extract_base_month_from_text(page_text)
         if acknowledge_alerts:
             return actual == (int(roc_year), int(month))
         return actual is not None
@@ -771,195 +899,185 @@ def select_base_month(driver, roc_year: int, month: int, *, acknowledge_alerts: 
     time.sleep(0.8)
 
 
+MONTHLY_BASE_ROW_SCRIPT = r"""
+function monthlyRows(win, personName, matches = new Set()) {
+  try {
+    for (const link of win.document.querySelectorAll('a._name')) {
+      if ((link.innerText || '').trim() !== personName) continue;
+      const row = link.closest('tr');
+      if (row && findDayControl(row, 1, 1)) matches.add(row);
+    }
+    for (let i = 0; i < win.frames.length; i++) monthlyRows(win.frames[i], personName, matches);
+  } catch (_error) {}
+  return matches;
+}
+function dayPlanControls(row, days) {
+  return Array.from(row.querySelectorAll('input:not([type=button]):not([type=hidden]), textarea, select'))
+    .filter(el => {
+      const match = (el.id || el.name || '').match(/^_pln_(\d+)_(\d+)$/);
+      return match && Number(match[2]) >= 1 && Number(match[2]) <= days;
+    });
+}
+function findDayControl(row, day, days) {
+  const controls = dayPlanControls(row, days).filter(el =>
+    Number((el.id || el.name).split('_').pop()) === Number(day));
+  if (controls.length === 1) return controls[0];
+  if (controls.length > 1) return null;
+  const direct = Array.from(row.querySelectorAll('input:not([type=button]):not([type=hidden]), textarea, select'))
+    .filter(el => ['_pln_' + day, '_pln_' + String(day).padStart(2, '0')].includes(el.id || el.name));
+  return direct.length === 1 ? direct[0] : null;
+}
+function dispatchPlanInput(el) {
+  el.dispatchEvent(new Event('input', {bubbles: true}));
+  el.dispatchEvent(new Event('change', {bubbles: true}));
+  el.dispatchEvent(new Event('blur', {bubbles: true}));
+}
+function clearRowValues(row, days, changes) {
+  for (const day of Object.keys(changes)) {
+    const el = findDayControl(row, day, days);
+    if (el.value.trim() === '') continue;
+    el.focus();
+    el.value = '';
+    dispatchPlanInput(el);
+  }
+}
+function setRowValues(row, data, days) {
+  for (const [day, symbol] of Object.entries(data)) {
+    const el = findDayControl(row, day, days);
+    if (el.value.trim() === symbol) continue;
+    el.focus();
+    el.value = symbol;
+    dispatchPlanInput(el);
+  }
+  return {missing: Object.keys(data).filter(day => findDayControl(row, day, days)?.value.trim() !== data[day])};
+}
+const rows = Array.from(monthlyRows(window.top || window, arguments[0]));
+const row = rows.length === 1 ? rows[0] : null;
+"""
+
+
 def fill_monthly_base_row(driver, person_name: str, day_symbols: dict[int, str], days: int) -> int:
-    payload = {str(day): day_symbols.get(day, "") for day in range(1, days + 1)}
+    payload = {str(day): symbol for day, symbol in day_symbols.items()}
     result = driver.execute_script(
-        """
-        function editableControls(row) {
-          return Array.from(row.querySelectorAll('input:not([type=button]):not([type=hidden]), textarea, select'));
-        }
-        function personRows(win, personName) {
-          const rows = Array.from(win.document.querySelectorAll('tr')).filter((row) => {
-            const text = (row.innerText || '').trim();
-            if (!text.includes(personName)) return false;
-            const hasDayCell = Array.from(row.querySelectorAll('input, textarea'))
-              .some((el) => /^_pln_\\d+_1$/.test(el.id || el.name || ''));
-            const hasSave = Array.from(row.querySelectorAll('input[type=button], button'))
-              .some((btn) => ((btn.value || btn.innerText || '').trim() === 'O'));
-            return hasDayCell && hasSave;
-          });
-          rows.sort((a, b) => a.querySelectorAll('input, textarea, select, button').length - b.querySelectorAll('input, textarea, select, button').length);
-          return rows;
-        }
-        function findDayControl(row, day, days) {
-          const controls = editableControls(row);
-          for (const el of controls) {
-            const key = el.id || el.name || '';
-            const match = key.match(/^_pln_(\\d+)_(\\d+)$/);
-            if (match && Number(match[2]) === Number(day)) return el;
-          }
-          const candidates = [
-            `#_pln_${day}`,
-            `#_pln_${String(day).padStart(2, '0')}`,
-          ];
-          for (const selector of candidates) {
-            const el = controls.find((control) => control.matches(selector));
-            if (el) return el;
-          }
-          const planControls = dayPlanControls(row, days);
-          if (planControls.length >= Number(day)) return planControls[Number(day) - 1];
-          return null;
-        }
-        function dayPlanControls(row, days) {
-          return editableControls(row).filter((el) => {
-            const match = (el.id || el.name || '').match(/^_pln_(\\d+)_(\\d+)$/);
-            if (!match) return false;
-            const day = Number(match[2]);
-            return Number(match[2]) >= 1 && day <= Number(days);
-          });
-        }
-        function missingDayControls(row, data) {
-          const missing = [];
-          for (const day in data) {
-            if (!findDayControl(row, day, Object.keys(data).length)) missing.push(day);
-          }
-          return missing;
-        }
-        function dispatchPlanInput(el) {
-          el.dispatchEvent(new Event('input', {bubbles: true}));
-          el.dispatchEvent(new Event('change', {bubbles: true}));
-          el.dispatchEvent(new Event('blur', {bubbles: true}));
-          try { if (typeof el.onchange === 'function') el.onchange({target: el, type: 'change'}); } catch (_error) {}
-        }
-        function clearRowValues(row, days) {
-          const controls = dayPlanControls(row, days);
-          for (const el of controls) {
-            try {
-              el.focus();
-              el.value = '';
-              dispatchPlanInput(el);
-            } catch (_error) {}
-          }
-        }
-        function setRowValues(row, data) {
-          let count = 0;
-          const missing = [];
-          for (const day in data) {
-            const el = findDayControl(row, day, Object.keys(data).length);
-            if (!el) {
-              missing.push(day);
-              continue;
-            }
-            try {
-              el.focus();
-              el.value = data[day];
-              dispatchPlanInput(el);
-              count += 1;
-            } catch (_error) {
-              missing.push(day);
-            }
-          }
-          return {count, missing};
-        }
-        function deepFillByName(win, personName, data) {
-          try {
-            for (const row of personRows(win, personName)) {
-              const missingBeforeClear = missingDayControls(row, data);
-              if (missingBeforeClear.length) return {count: 0, missing: missingBeforeClear};
-              clearRowValues(row, Object.keys(data).length);
-              return setRowValues(row, data);
-            }
-          } catch (_error) {}
-          try {
-            for (let i = 0; i < win.frames.length; i += 1) {
-              const child = deepFillByName(win.frames[i], personName, data);
-              if (child) return child;
-            }
-          } catch (_error) {}
-          return null;
-        }
-        return deepFillByName(window.top || window, arguments[0], arguments[1]);
+        MONTHLY_BASE_ROW_SCRIPT + """
+        if (!row) return null;
+        const data = arguments[1];
+        const days = arguments[2];
+        const missing = Object.keys(data).filter(day => !findDayControl(row, day, days));
+        if (missing.length) return {missing};
+        const changes = Object.fromEntries(Object.entries(data)
+          .filter(([day, value]) => findDayControl(row, day, days).value.trim() !== value));
+        const blocked = Object.keys(changes).filter(day => {
+          const el = findDayControl(row, day, days);
+          return el.disabled || el.readOnly;
+        });
+        if (blocked.length) return {missing: blocked};
+        clearRowValues(row, days, changes);
+        return setRowValues(row, data, days);
         """,
-        person_name,
-        payload,
+        person_name, payload, days,
     )
-    if not result:
-        raise RuntimeError(f"勤務基準表找不到 {person_name} 的姓名列。")
-    missing = [item for item in (result or {}).get("missing", []) if item]
-    if missing:
-        preview = ", ".join(missing[:5])
-        raise RuntimeError(f"勤務基準表找不到 {person_name} 的日期欄位：{preview}")
+    if result is None:
+        raise RuntimeError(f"勤務基準表找不到唯一的 {person_name} 姓名列。")
+    if missing := result.get("missing", []):
+        raise RuntimeError(f"勤務基準表日期欄位無法填寫或讀回不符：{'、'.join(missing[:5])}。")
     return sum(1 for value in day_symbols.values() if value)
 
 
-def wait_for_person_name_row(driver, person_name: str) -> None:
+def read_monthly_base_row(driver, person_name: str, days: int) -> dict[int, str]:
+    result = driver.execute_script(
+        MONTHLY_BASE_ROW_SCRIPT + """
+        if (!row) return null;
+        const days = arguments[1];
+        const values = {};
+        for (let day = 1; day <= days; day++) {
+          const el = findDayControl(row, day, days);
+          if (!el) return null;
+          values[day] = String(el.value).trim();
+        }
+        return values;
+        """,
+        person_name, days,
+    )
+    if not isinstance(result, dict) or result.keys() != {str(day) for day in range(1, days + 1)}:
+        raise RuntimeError(f"勤務基準表無法確認 {person_name} 的完整當月日期欄位。")
+    return {int(day): symbol for day, symbol in result.items()}
+
+
+def monthly_day_symbols(values: dict[int, str]) -> dict[int, str]:
+    return {day: MONTHLY_BASE_HOURLY_SYMBOL.sub("", value).strip() for day, value in values.items()}
+
+
+def wait_for_person_name_row(driver, person_name: str, *, previous_marker: str = "") -> None:
     WebDriverWait(driver, 20).until(
         lambda d: d.execute_script(
-            """
-            function deepHasName(win, personName) {
-              try {
-                const rows = Array.from(win.document.querySelectorAll('tr')).filter((row) => {
-                  const text = (row.innerText || '').trim();
-                  if (!text.includes(personName)) return false;
-                  const hasDayCell = Array.from(row.querySelectorAll('input, textarea'))
-                    .some((el) => /^_pln_\\d+_1$/.test(el.id || el.name || ''));
-                  const hasSave = Array.from(row.querySelectorAll('input[type=button], button'))
-                    .some((btn) => ((btn.value || btn.innerText || '').trim() === 'O'));
-                  return hasDayCell && hasSave;
-                });
-                if (rows.length) return true;
-              } catch (_error) {}
-              try {
-                for (let i = 0; i < win.frames.length; i += 1) {
-                  if (deepHasName(win.frames[i], personName)) return true;
-                }
-              } catch (_error) {}
-              return false;
-            }
-            return deepHasName(window.top || window, arguments[0]);
+            MONTHLY_BASE_ROW_SCRIPT + """
+            return Boolean(row && (!arguments[1] || row.dataset.sinposmartMonthCheck !== arguments[1]));
             """,
-            person_name,
+            person_name, previous_marker,
         )
     )
-    time.sleep(0.6)
+
+
+def mark_monthly_base_row(driver, person_name: str) -> str:
+    marker = uuid4().hex
+    marked = driver.execute_script(
+        MONTHLY_BASE_ROW_SCRIPT + """
+        if (!row) return false;
+        row.dataset.sinposmartMonthCheck = arguments[1];
+        return true;
+        """,
+        person_name, marker,
+    )
+    return marker if marked else ""
 
 
 def click_person_row_save(driver, person_name: str) -> None:
-    clicked = driver.execute_script(
-        """
-        function deepClickSave(win, personName) {
-          try {
-            const rows = Array.from(win.document.querySelectorAll('tr')).filter((row) => {
-              const text = (row.innerText || '').trim();
-              if (!text.includes(personName)) return false;
-              const hasDayCell = Array.from(row.querySelectorAll('input, textarea'))
-                .some((el) => /^_pln_\\d+_1$/.test(el.id || el.name || ''));
-              return hasDayCell;
-            });
-            rows.sort((a, b) => a.querySelectorAll('input, textarea, select, button').length - b.querySelectorAll('input, textarea, select, button').length);
-            for (const row of rows) {
-              const buttons = Array.from(row.querySelectorAll('input[type=button], button'));
-              const target = buttons.find((btn) => ((btn.value || btn.innerText || '').trim() === 'O'));
-              if (!target) return false;
-              target.click();
-              return true;
-            }
-          } catch (_error) {}
-          try {
-            for (let i = 0; i < win.frames.length; i += 1) {
-              if (deepClickSave(win.frames[i], personName)) return true;
-            }
-          } catch (_error) {}
-          return false;
-        }
-        return deepClickSave(window.top || window, arguments[0]);
-        """,
-        person_name,
-    )
-    if not clicked:
-        raise RuntimeError(f"找不到 {person_name} 那一列的個人儲存按鈕 O。")
+    row_marker = mark_monthly_base_row(driver, person_name)
+    if not row_marker:
+        raise RuntimeError(f"無法確認 {person_name} 的個人儲存列。")
+    try:
+        clicked = driver.execute_script(
+            MONTHLY_BASE_ROW_SCRIPT + """
+            if (!row) return false;
+            const buttons = Array.from(row.querySelectorAll('input[type=button], input[type=submit], button'));
+            const personal = buttons.filter(button => /^_btnPersonalSave_[0-9]+$/.test(button.id || ''));
+            const candidates = personal.length ? personal : buttons.filter(button =>
+              (button.value || button.innerText || '').trim() === 'O');
+            if (candidates.length !== 1 || candidates[0].disabled) return false;
+            candidates[0].click();
+            return true;
+            """,
+            person_name,
+        )
+        if clicked is False:
+            raise RuntimeError(f"找不到 {person_name} 那一列的唯一個人儲存按鈕。")
+    except UnexpectedAlertPresentException:
+        pass
     wait_for_alert_if_any(driver)
-    time.sleep(1)
+    wait_for_person_name_row(driver, person_name, previous_marker=row_marker)
+
+
+def read_requeried_monthly_row(driver, plan: MonthlyBasePlan) -> dict[int, str]:
+    try:
+        row_marker = mark_monthly_base_row(driver, plan.name)
+        select_base_month(driver, plan.roc_year, plan.month, acknowledge_alerts=True)
+        wait_for_person_name_row(driver, plan.name, previous_marker=row_marker)
+        return read_monthly_base_row(driver, plan.name, plan.days)
+    except (RuntimeError, *BROWSER_CONNECTION_ERRORS) as exc:
+        raise DutyBaseReadbackUnavailable("無法確認勤務基準表重新查詢的結果。") from exc
+
+
+def verify_saved_monthly_base(driver, plan: MonthlyBasePlan) -> None:
+    observed = read_requeried_monthly_row(driver, plan)
+    day_symbols = monthly_day_symbols(observed)
+    mismatches = [
+        str(day) for day, symbol in plan.day_symbols.items()
+        if day_symbols[day] != symbol or (symbol and MONTHLY_BASE_REST_SYMBOL.search(observed[day]))
+    ]
+    if mismatches:
+        dates = "、".join(mismatches[:5])
+        raise RuntimeError(f"勤務基準表儲存後假別不符（{dates}日），休息時間尚未開始。")
 
 
 def open_duty_base_table(driver) -> None:
@@ -1065,6 +1183,8 @@ def find_person_link(
             person = link_person(matched_links[0])
             if person:
                 return person
+        if strict_target_name:
+            raise RuntimeError(f"勤務基準表找不到唯一的姓名列：{target_name}。")
         row_matches = [
             link
             for link in links
@@ -1074,8 +1194,6 @@ def find_person_link(
             person = link_person(row_matches[0])
             if person:
                 return person
-        if strict_target_name:
-            raise RuntimeError(f"勤務基準表找不到唯一的姓名列：{target_name}。")
     for link in links:
         onclick = link.get("onclick", "")
         if user_id and user_id in onclick:
@@ -1108,174 +1226,324 @@ def open_person_popup(driver, person: PersonLink) -> None:
         """
         const links = Array.from(document.querySelectorAll('a._name'));
         const link = links[arguments[0]];
-        if (!link) return false;
+        if (!link || (link.innerText || '').trim() !== arguments[1]) return false;
+        const matches = Array.from(link.closest('tr')?.querySelectorAll('[id]') || [])
+            .filter(element => element.id === arguments[2]);
+        if (matches.length !== 1) return false;
         link.click();
         return true;
         """,
         person.element_index,
+        person.name,
+        f"_btnPersonalSave_{person.staff_no}",
     )
     if not clicked:
-        raise RuntimeError(f"無法點開 {person.name} 的個人連結。")
-    WebDriverWait(driver, 20).until(lambda d: len(set(d.window_handles) - before) >= 1)
-    popup = list(set(driver.window_handles) - before)[0]
-    driver.switch_to.window(popup)
+        raise RuntimeError(f"無法確認 {person.name} 的個人連結。")
+    windows = WebDriverWait(driver, 20).until(lambda d: set(d.window_handles) - before)
+    if len(windows) != 1:
+        raise RuntimeError("無法唯一辨識本人的休息時間視窗。")
+    driver.switch_to.window(windows.pop())
     WebDriverWait(driver, 20).until(EC.presence_of_element_located((By.ID, "_selOFFTYPE")))
 
 
-def existing_entry_match(driver, entry: RestEntry) -> str | None:
-    return driver.execute_script(
-        """
-        const expected = arguments[0];
-        const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
-        const numericEquals = (token, value) => {
-          const wanted = String(Number(value));
-          return String(token).match(/\\d+/g)?.some(part => String(Number(part)) === wanted) || false;
-        };
-        const textWithoutFormOptions = (node) => {
-          const clone = node.cloneNode(true);
-          clone.querySelectorAll('select, option, input, textarea, button, script, style').forEach(el => el.remove());
-          return normalize(clone.textContent || '');
-        };
-        const controlValues = (node) => {
-          const values = [];
-          node.querySelectorAll('select').forEach((select) => {
-            const option = select.options[select.selectedIndex];
-            values.push(normalize((option && option.text) || select.value || ''));
-          });
-          node.querySelectorAll('input, textarea').forEach((input) => {
-            const type = (input.type || '').toLowerCase();
-            if (['button', 'submit', 'reset', 'hidden'].includes(type)) return;
-            values.push(normalize(input.value || ''));
-          });
-          return values.filter(Boolean);
-        };
-        const cellTokens = (cell) => [textWithoutFormOptions(cell), ...controlValues(cell)].filter(Boolean);
-        const rows = Array.from(document.querySelectorAll('tr'));
-        for (const row of rows) {
-          if (row.querySelector('#_btnInsert')) continue;
-          if (row.querySelector('#_selOFFTYPE, #_selLEAVETYPE, #_selTASKDATE, #_selDATES, #_selTASKHOURS, #_selDATEE, #_selTASKHOURE, #_txtSumHour')) continue;
-          const cells = Array.from(row.children);
-          const cellTexts = cells.map(cell => cellTokens(cell).join(' ')).filter(Boolean);
-          if (cellTexts.length >= 6) {
-            for (let index = 0; index <= cellTexts.length - 6; index += 1) {
-              const [unit, leaveType, day, startHour, endHour, hours] = cellTexts.slice(index, index + 6);
-              const matched =
-                unit.includes('小時假') &&
-                leaveType === expected.leaveType &&
-                numericEquals(day, expected.dutyDay) &&
-                numericEquals(startHour, expected.startHour) &&
-                numericEquals(endHour, expected.endHour) &&
-                numericEquals(hours, expected.hours);
-              if (matched) return cellTexts.slice(index, index + 6).join(' | ');
-            }
-            continue;
-          }
-          const tokens = (cellTexts.length ? cellTexts : [textWithoutFormOptions(row), ...controlValues(row)]).filter(Boolean);
-          const compact = tokens.join(' ');
-          if (!compact || compact.length > 500) continue;
-          const hasRest = tokens.some(token => token === expected.leaveType || token.includes(expected.leaveType));
-          if (!hasRest) continue;
-          const matched =
-            tokens.some(token => numericEquals(token, expected.dutyDay)) &&
-            tokens.some(token => numericEquals(token, expected.startHour)) &&
-            tokens.some(token => numericEquals(token, expected.endHour)) &&
-            tokens.some(token => numericEquals(token, expected.hours));
-          if (matched) return compact.slice(0, 120);
+def read_rest_popup(driver, roc_year: int, month: int) -> list[RestPopupRow] | None:
+    result = driver.execute_script(
+        r"""
+        if (!document.getElementById('_selOFFTYPE') || !document.getElementById('_btnInsert')) return null;
+        const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+        function cellValue(cell) {
+            const clone = cell.cloneNode(true);
+            clone.querySelectorAll('select, option, input, textarea, button, a, script, style')
+                .forEach(el => el.remove());
+            const text = normalize(clone.textContent);
+            if (text) return text;
+            const select = cell.querySelector('select');
+            if (select) return normalize(select.options[select.selectedIndex]?.text || '');
+            const input = cell.querySelector('input:not([type=hidden]):not([type=button]):not([type=submit]), textarea');
+            return normalize(input?.value);
         }
-        return null;
-        """,
-        {
-            "leaveType": "休息",
-            "dutyDay": f"{entry.duty_day:02d}",
-            "startDay": f"{entry.start_day:02d}",
-            "startHour": f"{entry.start_hour:02d}",
-            "endDay": f"{entry.end_day:02d}",
-            "endHour": f"{entry.end_hour:02d}",
-            "hours": str(entry.hours),
-        },
-    )
-
-
-def mark_duplicate_rest_delete(driver) -> str | None:
-    return driver.execute_script(
-        """
-        const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
-        const textWithoutFormOptions = (node) => {
-          const clone = node.cloneNode(true);
-          clone.querySelectorAll('select, option, input, textarea, button, script, style').forEach(el => el.remove());
-          return normalize(clone.textContent || '');
-        };
-        const cellText = (cell) => textWithoutFormOptions(cell);
-        document.querySelectorAll('[data-rest-duplicate-delete]').forEach(el => el.removeAttribute('data-rest-duplicate-delete'));
-        const rows = Array.from(document.querySelectorAll('tr'));
-        const seen = new Set();
-        for (const row of rows) {
-          if (row.querySelector('#_btnInsert')) continue;
-          if (row.querySelector('#_selOFFTYPE, #_selLEAVETYPE, #_selTASKDATE, #_selDATES, #_selTASKHOURS, #_selDATEE, #_selTASKHOURE, #_txtSumHour')) continue;
-          const cells = Array.from(row.children);
-          const cellTexts = cells.map(cellText).filter(Boolean);
-          if (cellTexts.length < 6) continue;
-          for (let index = 0; index <= cellTexts.length - 6; index += 1) {
-            const [unit, leaveType, day, startHour, endHour, hours] = cellTexts.slice(index, index + 6);
-            if (!unit.includes('小時假') || leaveType !== '休息') continue;
-            const key = [Number(day), Number(startHour), Number(endHour), Number(hours)].join('|');
-            if (!seen.has(key)) {
-              seen.add(key);
-              break;
+        const result = [];
+        for (const row of document.querySelectorAll('tr')) {
+            if (row.querySelector('tr, #_btnInsert, #_selOFFTYPE, #_selLEAVETYPE, #_selTASKDATE')) continue;
+            const cells = Array.from(row.children).filter(cell => cell.tagName === 'TD').map(cellValue);
+            const rest = cells.findIndex((cell, index) => cell === '休息' && cells[index - 1] === '小時假');
+            if (rest < 0) {
+                if (cells.includes('休息') && cells.some(cell => cell.includes('小時假'))) {
+                    result.push({fields: []});
+                }
+                continue;
             }
-            const buttons = Array.from(row.querySelectorAll('input[type=button], button'));
-            const deleteButton = buttons.find((button) => normalize(button.value || button.innerText || '').includes('刪除'));
-            if (!deleteButton) return `找不到刪除按鈕：${cellTexts.slice(index, index + 6).join(' | ')}`;
-            deleteButton.setAttribute('data-rest-duplicate-delete', '1');
-            return cellTexts.slice(index, index + 6).join(' | ');
-          }
+            const candidates = Array.from(row.querySelectorAll('input[type=button], input[type=submit], button, a'))
+                .filter(button => !button.disabled && /^刪除(?:本筆|此筆|該筆|紀錄)?$/.test(normalize(button.value || button.innerText || button.title)));
+            result.push({fields: cells.slice(rest + 1).filter(Boolean),
+                         deleteButton: candidates.length === 1 ? candidates[0] : null});
         }
-        return null;
+        return result;
         """
     )
+    if result is None:
+        return None
+    if not isinstance(result, list):
+        raise RuntimeError("網站休息時間清單格式無法確認，已停止變更。")
+    rows = []
+    for row in result:
+        try:
+            entry, hours, calendar_matches = parse_rest_popup_row(row["fields"], roc_year, month)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError("網站休息時間清單格式無法確認，已停止變更。") from exc
+        rows.append(RestPopupRow(entry, hours, row.get("deleteButton"), calendar_matches))
+    return rows
+
+
+REST_DATE_PATTERN = r"(?:(?:(?P<year>[0-9]{2,4})[/.-年])?(?P<month>[0-9]{1,2})[/.-月])?(?P<day>[0-9]{1,2})(?:日|號)?"
+
+
+def parse_rest_popup_row(fields: list[str], roc_year: int, month: int) -> tuple[RestEntry, int, bool]:
+    if len(fields) == 6:
+        duty, start_day, start, end_day, end, hours = fields
+        start, end = f"{start_day} {start}", f"{end_day} {end}"
+    else:
+        duty, start, end, hours = fields
+
+    def matches_month(match, day):
+        year_text, month_text = match["year"], match["month"]
+        if year_text and int(year_text) not in (day.year, day.year - 1911):
+            return False
+        return not month_text or int(month_text) == day.month
+
+    duty_match = re.fullmatch(REST_DATE_PATTERN, duty)
+    if not duty_match:
+        raise ValueError("勤務日")
+    duty_date = date(roc_year + 1911, month, int(duty_match["day"]))
+    if not matches_month(duty_match, duty_date):
+        raise ValueError("勤務月份")
+
+    def endpoint(value):
+        if re.fullmatch(r"[0-9]{1,2}(?::00|時|點)?", value):
+            return None, int(re.match(r"[0-9]{1,2}", value)[0])
+        separated = re.fullmatch(rf"(?:{REST_DATE_PATTERN})(?:(?<=日|號)\s*|\s+)"
+                                 r"(?P<hour>[0-9]{1,2})(?::00|時|點)?", value)
+        if not separated or not 1 <= int(separated["day"]) <= 31:
+            raise ValueError("休息時段")
+        return separated, int(separated["hour"])
+
+    start_match, start_hour = endpoint(start)
+    end_match, end_hour = endpoint(end)
+    hour_match = re.fullmatch(r"([0-9]{1,2})(?:\.0+)?\s*(?:小時|時)?", hours)
+    if not hour_match or not 0 <= start_hour <= 23 or not 0 <= end_hour <= 24:
+        raise ValueError("休息時數")
+
+    next_day = duty_date + timedelta(days=1)
+    start_date = next_day if start_hour < 8 else duty_date
+    end_date = next_day if end_hour <= 8 or end_hour == 24 else duty_date
+    start_day = int(start_match["day"]) if start_match else start_date.day
+    end_day = int(end_match["day"]) if end_match else end_date.day
+    end_label_date = end_date
+    if end_match and end_hour == 24 and end_day == duty_date.day:
+        end_day, end_label_date = end_date.day, duty_date
+    calendar_matches = ((start_match is None or matches_month(start_match, start_date))
+                        and (end_match is None or matches_month(end_match, end_label_date)))
+    entry = RestEntry(duty_date.day, start_day, start_hour, end_day, end_hour % 24)
+    return entry, int(hour_match[1]), calendar_matches
+
+
+def rest_row_counts(rows: list[RestPopupRow]) -> Counter:
+    return Counter(row.key for row in rows)
+
+
+def wait_for_rest_popup(driver, roc_year: int, month: int, expected: Counter | None = None) -> list[RestPopupRow]:
+    def read_confirmed(candidate):
+        rows = read_rest_popup(candidate, roc_year, month)
+        if rows is None and is_duty_session_expired(current_page_text(candidate)):
+            raise DutySessionExpiredError()
+        if rows is not None and (expected is None or rest_row_counts(rows) == expected):
+            return (rows,)
+        return False
+
+    try:
+        return WebDriverWait(driver, 20).until(read_confirmed)[0]
+    except TimeoutException as exc:
+        raise DutyBaseReadbackUnavailable("無法確認網站休息時間清單的內容，已停止登打。") from exc
+
+
+def reconcile_rest_popup(driver, roc_year, month, entries, *, confirmed_days, status, read_after_change=None):
+    rows = wait_for_rest_popup(driver, roc_year, month)
+    expected = rest_row_counts(rows)
+    deleted, pending = [], []
+    if confirmed_days is None:
+        # A monthly run prepares missing rest and preserves earlier Excel corrections.
+        days = monthrange(roc_year + 1911, month)[1]
+        for entry in entries:
+            current = [row for row in rows if row.entry.duty_day == entry.duty_day]
+            if not current:
+                pending.append(entry)
+                continue
+            covered = set()
+            for row in current:
+                canonical = build_entry(row.entry.duty_day, row.entry.start_hour, row.entry.end_hour, days)
+                if row.calendar_matches and canonical == row.entry and row.entry.hours == row.recorded_hours:
+                    start = duty_relative_hour(row.entry.start_hour)
+                    covered.update(range(start, start + row.recorded_hours))
+            if len(covered) < 2:
+                raise RuntimeError(
+                    f"{entry.duty_day:02d} 日既有休息時間不足兩小時，請用「休息時間登打」依 Excel 修正後再登打勤務基準表。"
+                )
+    else:
+        unmatched = {(entry, entry.hours, True) for entry in entries}
+        for row in rows:
+            if row.entry.duty_day not in confirmed_days:
+                continue
+            key = row.key
+            if key in unmatched:
+                unmatched.remove(key)
+            else:
+                deleted.append(key)
+                if row.delete_button is None:
+                    raise RuntimeError(f"{row.entry.duty_day:02d} 日休息紀錄找不到唯一的刪除按鈕，已停止變更。")
+        pending = [entry for entry in entries if (entry, entry.hours, True) in unmatched]
+
+    for key in deleted:
+        button = next((row.delete_button for row in rows
+                       if row.key == key and row.delete_button is not None), None)
+        if button is None:
+            raise RuntimeError("網站休息紀錄的刪除按鈕已變更，已停止登打。")
+        interrupted = False
+        try:
+            try:
+                button.click()
+            except UnexpectedAlertPresentException:
+                pass
+            wait_for_alert_if_any(driver)
+        except BROWSER_CONNECTION_ERRORS:
+            if read_after_change is None:
+                raise
+            interrupted = True
+        expected.subtract({key: 1})
+        expected = +expected
+        if read_after_change is None:
+            rows = wait_for_rest_popup(driver, roc_year, month, expected)
+        else:
+            driver, rows = read_after_change(driver, expected, interrupted)
+        status(f"已刪除不符或重複的休息時間：{key[0].summary()}")
+
+    for entry in pending:
+        interrupted = False
+        try:
+            fill_and_insert_entry(driver, entry)
+        except BROWSER_CONNECTION_ERRORS:
+            if read_after_change is None:
+                raise
+            interrupted = True
+        expected.update({(entry, entry.hours, True): 1})
+        if read_after_change is None:
+            wait_for_rest_popup(driver, roc_year, month, expected)
+        else:
+            driver, _ = read_after_change(driver, expected, interrupted)
+        status(f"已新增休息時間：{entry.summary()}")
+    return len(pending), len(entries) - len(pending), len(deleted), expected
+
+
+def synchronize_person_rest(driver, person, roc_year, month, entries, *, confirmed_days=None, status, report_stage,
+                            reopen=None):
+    parent_window = driver.current_window_handle
+
+    def read_fresh_popup(candidate, expected):
+        nonlocal driver, parent_window
+        try:
+            if candidate is driver:
+                close_current_popup(candidate, parent_window)
+            else:
+                driver = candidate
+                parent_window = candidate.current_window_handle
+            select_base_month(candidate, roc_year, month, acknowledge_alerts=True)
+            refreshed = find_person_link(candidate, "", target_name=person.name, strict_target_name=True)
+            open_person_popup(candidate, refreshed)
+            return wait_for_rest_popup(candidate, roc_year, month, expected)
+        except (RuntimeError, *BROWSER_CONNECTION_ERRORS) as exc:
+            raise DutyBaseReadbackUnavailable("無法重新查詢個人小時假紀錄。") from exc
+
+    def read_after_change(candidate, expected, interrupted):
+        report_stage("rest_verify")
+
+        def verify(observed):
+            if interrupted or observed is not candidate:
+                return observed, read_fresh_popup(observed, expected)
+            return observed, wait_for_rest_popup(observed, roc_year, month, expected)
+
+        return readback_with_recovery(
+            candidate, verify, reopen, "尚未確認休息時間的變更，請查詢網站的個人小時假紀錄。",
+        )
+
+    report_stage("rest_compare")
+    open_person_popup(driver, person)
+    inserted, kept, deleted, expected = reconcile_rest_popup(
+        driver, roc_year, month, entries, confirmed_days=confirmed_days, status=status,
+        read_after_change=read_after_change,
+    )
+    if inserted or deleted:
+        report_stage("rest_verify")
+        readback_with_recovery(
+            driver, lambda candidate: read_fresh_popup(candidate, expected), reopen,
+            "尚未確認休息時間的變更，請查詢網站的個人小時假紀錄。",
+        )
+    close_current_popup(driver, parent_window)
+    return inserted, kept, deleted
 
 
 def fill_and_insert_entry(driver, entry: RestEntry) -> None:
     set_form_values(driver, entry)
-    if not js_click(driver, "_btnInsert"):
+    try:
+        clicked = js_click(driver, "_btnInsert")
+    except UnexpectedAlertPresentException:
+        clicked = True
+    confirmed = wait_for_alert_if_any(driver)
+    if not clicked and not confirmed:
         raise RuntimeError("找不到新增按鈕。")
-    wait_for_alert_if_any(driver)
     WebDriverWait(driver, 20).until(EC.presence_of_element_located((By.ID, "_selOFFTYPE")))
+
+
+REST_FORM_OPTION_SCRIPT = r"""
+function selectOption(id, value) {
+  const select = document.getElementById(id);
+  if (!select || select.disabled || !select.options) return null;
+  const isHour = id === '_selTASKHOURS' || id === '_selTASKHOURE';
+  const pattern = isHour
+    ? /^([0-9]{1,2})(?::00|時|點)?$/
+    : /^(?:(?:[0-9]{2,4}[/.-年])?[0-9]{1,2}[/.-月])?([0-9]{1,2})(?:日|號)?$/;
+  const matches = Array.from(select.options).filter(option => {
+    if (option.disabled) return false;
+    const label = String(option.text || '').replace(/\s+/g, '');
+    const parsed = (label || String(option.value || '').trim()).match(pattern);
+    return Boolean(parsed && Number(parsed[1]) === Number(value));
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+"""
 
 
 def set_form_values(driver, entry: RestEntry) -> None:
     result = driver.execute_script(
-        """
-        function setByTextOrValue(id, value) {
-          const el = document.getElementById(id);
-          if (!el) return false;
-          const want = String(value).padStart(2, '0');
-          for (const option of el.options) {
-            const text = (option.text || '').trim();
-            if (option.value == value || option.value == want || text == value || text == want || text.includes(want)) {
-              el.value = option.value;
-              el.dispatchEvent(new Event('change', {bubbles: true}));
-              return true;
-            }
-          }
-          return false;
-        }
+        REST_FORM_OPTION_SCRIPT + """
         function setByOptionText(id, text) {
           const el = document.getElementById(id);
-          if (!el) return false;
-          for (const option of el.options) {
-            if ((option.text || '').trim() == text) {
-              el.value = option.value;
-              el.dispatchEvent(new Event('change', {bubbles: true}));
-              return true;
-            }
-          }
-          return false;
+          if (!el || el.disabled || !el.options) return false;
+          const options = Array.from(el.options).filter(option => !option.disabled && (option.text || '').trim() === text);
+          if (options.length !== 1) return false;
+          el.selectedIndex = options[0].index;
+          el.dispatchEvent(new Event('change', {bubbles: true}));
+          return true;
         }
         const missing = [];
         if (!setByOptionText('_selOFFTYPE', '小時假')) missing.push('假別單位');
         if (!setByOptionText('_selLEAVETYPE', '休息')) missing.push('項目');
-        if (!setByTextOrValue('_selTASKDATE', arguments[0])) missing.push('勤務日期');
+        const dutyDay = selectOption('_selTASKDATE', arguments[0]);
+        const dutyDate = document.getElementById('_selTASKDATE');
+        if (!dutyDay) {
+          missing.push('勤務日期');
+        } else {
+          dutyDate.selectedIndex = dutyDay.index;
+          dutyDate.dispatchEvent(new Event('change', {bubbles: true}));
+        }
         return missing;
         """,
         f"{entry.duty_day:02d}",
@@ -1283,117 +1551,86 @@ def set_form_values(driver, entry: RestEntry) -> None:
     if result:
         raise RuntimeError(f"小視窗欄位設定失敗：{', '.join(result)}")
 
+    times = (
+        f"{entry.start_day:02d}", f"{entry.start_hour:02d}",
+        f"{entry.end_day:02d}", f"{entry.end_hour:02d}",
+    )
     WebDriverWait(driver, 10).until(
         lambda d: d.execute_script(
-            """
-            function optionMatches(option, value) {
-              const want = String(value).padStart(2, '0');
-              const text = (option.text || '').trim();
-              return option.value == value || option.value == want
-                || text == value || text == want || text.includes(want);
-            }
+            REST_FORM_OPTION_SCRIPT + """
             function hasOption(id, value) {
-              const el = document.getElementById(id);
-              return Boolean(el && !el.disabled && el.options
-                && Array.from(el.options).some((option) => optionMatches(option, value)));
+              return Boolean(selectOption(id, value));
             }
             return hasOption('_selDATES', arguments[0])
               && hasOption('_selTASKHOURS', arguments[1])
               && hasOption('_selDATEE', arguments[2])
               && hasOption('_selTASKHOURE', arguments[3]);
             """,
-            f"{entry.start_day:02d}",
-            f"{entry.start_hour:02d}",
-            f"{entry.end_day:02d}",
-            f"{entry.end_hour:02d}",
+            *times,
         )
     )
 
     result = driver.execute_script(
-        """
-        function optionMatches(option, value) {
-          const want = String(value).padStart(2, '0');
-          const text = (option.text || '').trim();
-          return option.value == value || option.value == want
-            || text == value || text == want || text.includes(want);
-        }
-        function setByTextOrValue(id, value) {
-          const el = document.getElementById(id);
-          if (!el) return false;
-          for (const option of el.options) {
-            if (optionMatches(option, value)) {
-              el.value = option.value;
-              el.dispatchEvent(new Event('change', {bubbles: true}));
-              return true;
-            }
-          }
-          return false;
-        }
+        REST_FORM_OPTION_SCRIPT + """
+        const fields = [
+          ['_selDATES', '起始日期'],
+          ['_selTASKHOURS', '起始小時'],
+          ['_selDATEE', '結束日期'],
+          ['_selTASKHOURE', '結束小時'],
+        ];
         const missing = [];
-        if (!setByTextOrValue('_selDATES', arguments[0])) missing.push('起始日期');
-        if (!setByTextOrValue('_selTASKHOURS', arguments[1])) missing.push('起始小時');
-        if (!setByTextOrValue('_selDATEE', arguments[2])) missing.push('結束日期');
-        if (!setByTextOrValue('_selTASKHOURE', arguments[3])) missing.push('結束小時');
+        for (const [index, [id, label]] of fields.entries()) {
+          const selected = selectOption(id, arguments[index]);
+          if (!selected) {
+            missing.push(label);
+            continue;
+          }
+          const el = document.getElementById(id);
+          el.selectedIndex = selected.index;
+          el.dispatchEvent(new Event('change', {bubbles: true}));
+        }
         const sum = document.getElementById('_txtSumHour');
         if (sum) {
           sum.value = arguments[4];
           sum.dispatchEvent(new Event('change', {bubbles: true}));
-          if (String(sum.value).trim() !== String(arguments[4])) missing.push('時數讀回不符');
-        } else {
-          missing.push('時數');
         }
         function selectedMatches(id, value) {
           const el = document.getElementById(id);
-          return Boolean(el && el.selectedIndex >= 0 && optionMatches(el.options[el.selectedIndex], value));
+          const option = selectOption(id, value);
+          return Boolean(el && option && el.selectedIndex === option.index);
         }
-        if (!selectedMatches('_selDATES', arguments[0])) missing.push('起始日期讀回不符');
-        if (!selectedMatches('_selTASKHOURS', arguments[1])) missing.push('起始小時讀回不符');
-        if (!selectedMatches('_selDATEE', arguments[2])) missing.push('結束日期讀回不符');
-        if (!selectedMatches('_selTASKHOURE', arguments[3])) missing.push('結束小時讀回不符');
+        function selectedLabel(id) {
+          const el = document.getElementById(id);
+          return (el?.options[el.selectedIndex]?.text || '').trim();
+        }
+        if (selectedLabel('_selOFFTYPE') !== '小時假') missing.push('假別單位讀回不符');
+        if (selectedLabel('_selLEAVETYPE') !== '休息') missing.push('項目讀回不符');
+        if (!selectedMatches('_selTASKDATE', arguments[5])) missing.push('勤務日期讀回不符');
+        for (const [index, [id, label]] of fields.entries()) {
+          if (!selectedMatches(id, arguments[index])) missing.push(label + '讀回不符');
+        }
+        if (!sum || String(sum.value).trim() !== String(arguments[4])) missing.push('時數讀回不符');
         return missing;
         """,
-        f"{entry.start_day:02d}",
-        f"{entry.start_hour:02d}",
-        f"{entry.end_day:02d}",
-        f"{entry.end_hour:02d}",
+        *times,
         str(entry.hours),
+        f"{entry.duty_day:02d}",
     )
     if result:
         raise RuntimeError(f"小視窗欄位設定失敗：{', '.join(result)}")
 
 
-def wait_for_alert_if_any(driver) -> None:
+def wait_for_alert_if_any(driver) -> bool:
     try:
         alert = WebDriverWait(driver, 2).until(EC.alert_is_present())
         alert.accept()
+        return True
     except TimeoutException:
-        pass
+        return False
 
 
-def close_current_popup(driver) -> None:
-    popup = driver.current_window_handle
+def close_current_popup(driver, parent_window: str) -> None:
+    if parent_window == driver.current_window_handle or parent_window not in driver.window_handles:
+        raise RuntimeError("找不到休息小視窗原本的勤務基準表。")
     driver.close()
-    for handle in driver.window_handles:
-        if handle != popup:
-            driver.switch_to.window(handle)
-            return
-
-
-def click_person_save(driver, staff_no: str) -> None:
-    wait_for_main_table(driver)
-    save_id = f"_btnPersonalSave_{staff_no}"
-    if not js_click(driver, save_id):
-        clicked = driver.execute_script(
-            """
-            const buttons = Array.from(document.querySelectorAll('input[type=button],button'));
-            const target = buttons.find(btn => (btn.id || '').includes(arguments[0]) || (btn.value || btn.innerText || '').trim() === 'O');
-            if (!target) return false;
-            target.click();
-            return true;
-            """,
-            save_id,
-        )
-        if not clicked:
-            raise RuntimeError("找不到個人儲存按鈕 O。")
-    wait_for_alert_if_any(driver)
-    time.sleep(1)
+    driver.switch_to.window(parent_window)

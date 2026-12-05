@@ -250,9 +250,18 @@ class DutySheetService:
 
     def _personnel_snapshot(self, target_date: str) -> tuple[tuple[tuple[str, ...], str], ...]:
         target = self._personnel_date(target_date)
-        return tuple((tuple(row["people"]), row["reason"])
-                     for row in self.load_personnel_deductions(include_expired=True)
-                     if row["start_date"] <= target <= row["end_date"])
+        records = []
+        for row in self.load_personnel_deductions(include_expired=True):
+            if not row["start_date"] <= target <= row["end_date"]:
+                continue
+            reason = row["reason"]
+            if re.fullmatch(r"請假(?:(?:達)?(?:七|7)[日天]以上)?", reason):
+                start = datetime.strptime(row["start_date"], "%Y/%m/%d")
+                end = datetime.strptime(row["end_date"], "%Y/%m/%d")
+                if (end - start).days >= 6:
+                    reason = f"{start:%m/%d}-{end:%m/%d} 請假達七日以上"
+            records.append((tuple(row["people"]), reason))
+        return tuple(records)
 
     def _record_annotation_request(self, request: DutySheetRequest) -> None:
         path = self.package_root / "runtime_outputs" / "duty_annotation_request.json"

@@ -344,10 +344,12 @@ def create_app_controller(arguments: Sequence[str]) -> AppController:
         or AUDIT_FIXTURE_ACCEPTANCE_ARG in arguments
     )
     if not isolated_startup:
-        return AppController(
+        controller = AppController(
             scheduled_folder_service=ScheduledFolderService(PACKAGE_ROOT),
             automatic_tools_enabled=True,
         )
+        controller.alarmController.start()
+        return controller
 
     temporary = tempfile.TemporaryDirectory(prefix="sinposmart-qml-read-only-")
     temporary_root = Path(temporary.name)
@@ -512,6 +514,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     controller = create_app_controller(arguments)
     controller.nativeTitleBarRequested.connect(schedule_windows_title_bar)
     app.aboutToQuit.connect(controller.shutdown)
+    app.commitDataRequest.connect(lambda _session: controller.alarmController.shutdown())
     attach_read_only_result(controller, app)
     if audit_fixture_acceptance:
         configure_audit_fixture(controller)

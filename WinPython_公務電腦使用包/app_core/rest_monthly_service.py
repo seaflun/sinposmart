@@ -208,9 +208,14 @@ class RestMonthlyService:
     def confirmation_summary(request: RestTimeRequest | MonthlyBaseRequest) -> str:
         action = "休息時間登打" if isinstance(request, RestTimeRequest) else "勤務基準表登打"
         workbook = f"\nExcel：{Path(request.workbook_path).name}" if isinstance(request, RestTimeRequest) else ""
+        details = (
+            "先依 Excel 核對休息時段，刪除不符或重複紀錄，補登後重新查詢確認。"
+            if isinstance(request, RestTimeRequest)
+            else "先清除休假日衝突的休息紀錄，回查確認假別後，再補登上班日缺少的 08:00–10:00。"
+        )
         return (
             f"作業：{action}\n年月：{request.roc_year}年{request.month:02d}月{workbook}\n\n"
-            "確認後將登入正式勤務系統並送出資料。"
+            f"{details}\n確認後將登入正式勤務系統並送出資料。"
         )
 
     def execute_rest(

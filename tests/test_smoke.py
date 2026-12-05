@@ -2989,11 +2989,13 @@ try {
     def test_monthly_base_fill_clears_existing_values_before_rewrite(self) -> None:
         source = (package_dir() / "rest_time_automation.py").read_text(encoding="utf-8-sig")
 
-        self.assertIn("function clearRowValues(row, days)", source)
+        self.assertIn("function clearRowValues(row, days, changes)", source)
         self.assertIn("function dayPlanControls(row, days)", source)
         self.assertIn("Number(match[2]) >= 1", source)
         self.assertIn("el.value = ''", source)
-        self.assertLess(source.index("clearRowValues(row, Object.keys(data).length)"), source.index("return setRowValues(row, data)"))
+        self.assertIn("findDayControl(row, day, days).value.trim() !== value", source)
+        self.assertLess(source.index("clearRowValues(row, days, changes);"),
+                        source.index("return setRowValues(row, data, days);"))
 
     def test_update_logout_command_reports_logout_synchronously(self) -> None:
         source = legacy_tk_path("duty_gui.py").read_text(encoding="utf-8-sig")
@@ -8972,6 +8974,7 @@ process.stdout.write(JSON.stringify({result, state}));
             for column, value in {2: f"{hour:02d}-{(hour + 1) % 24:02d}", 3: "20", 4: "31", 5: "30",
                 6: "16,28,1", 11: "8,9", 14: "2"}.items():
                 sheet.cell(row, column, value)
+        browser_options.setdefault("server_memo", "當日帶隊官：01\n當日扣除人力狀況：20、22 (TP訓)")
         self.postback_driver = self._postback_driver(**browser_options)
         driver = self.postback_driver
         execute = driver.execute_script.side_effect
@@ -9043,7 +9046,7 @@ process.stdout.write(JSON.stringify({result, state}));
                 self.assertEqual(result, success)
                 self.assertEqual([report["verification"] for report in self.annotation_reports], verifications)
                 for report in self.annotation_reports:
-                    self.assertEqual(report, {"text": "02帶隊官，20、22TP訓", "verification": report["verification"],
+                    self.assertEqual(report, {"text": "當日帶隊官：01\n當日扣除人力狀況：20、22 (TP訓)", "verification": report["verification"],
                         "target_date": "2026/10/30", "deduction_count": 1})
 
     def test_annotation_report_failure_stops_before_browser_and_reports_failure(self):
@@ -9531,41 +9534,79 @@ class DutyAnnotationTests(unittest.TestCase):
         sheet.cell(10, 2, "08-09")
         return module, workbook, sheet
 
-    def test_leaders_follow_normal_staff_and_actual_duty_projection(self):
-        module, workbook, sheet = self._sheet()
-        sheet.cell(10, 3, "2")
-        sheet.cell(10, 6, "3,03,29")
-        sheet.cell(10, 11, "4,5,8")
-        sheet.cell(10, 14, "1")
-        for normal, excluded, expected in (
-            (["01", "2", "3", "4", "5", "29"], {"29"}, ["02", "03", "04", "05"]),
-            (["2", "3", "4", "5", "8"], set(), ["02", "03", "04", "05"]),
-            (["2", "3", "4", "5", "8"], {"3", "5"}, ["02", "04"]),
-        ):
-            with self.subTest(normal=normal, excluded=excluded), mock.patch.object(
-                module, "expected_on_duty_numbers", return_value=normal
-            ) as on_duty:
-                self.assertEqual(module.duty_leader_numbers(workbook, sheet, 1, excluded), expected)
-                on_duty.assert_called_once_with(workbook, sheet, 1, excluded)
-        self.assertEqual(sheet.cell(10, 6).value, "3,03,29")
-
-    def test_leaders_ignore_external_and_single_unprojected_ambulance2_candidate(self):
-        module, workbook, sheet = self._sheet()
-        sheet.cell(10, 3, "20")
-        sheet.cell(10, 4, "2,3,4,5")
-        sheet.cell(10, 6, "16,28")
-        sheet.cell(10, 11, "2")
-        for normal, expected in ((["2", "3", "4", "5"], ["04", "05"]), (["2"], ["02"]), ([], [])):
-            with self.subTest(normal=normal), mock.patch.object(module, "expected_on_duty_numbers", return_value=normal):
-                self.assertEqual(module.duty_leader_numbers(workbook, sheet, 1, set()), expected)
-
-    def test_annotation_groups_equal_reasons_and_preserves_distinct_reasons(self):
+    def test_annotation_uses_the_supervisor_or_unambiguous_acting_supervisor(self):
         module = legacy_duty_sheet_module()
-        deductions = ((("22", "20", "020"), "TP訓"), (("05", "4"), "帶隊官"), (("23",), "公假"), (("24",), "TP訓"))
-        self.assertEqual(module.build_duty_annotation(["05", "3", "03"], deductions),
-            "03、04、05帶隊官，20、22、24TP訓，23公假")
-        self.assertEqual(module.build_duty_annotation([], ()), "")
-        self.assertEqual(deductions[0][0], ("22", "20", "020"))
+        for on_duty, commanders, notes, expected in (
+            (["01", "2", "3"], [2, 3], "", "01"),
+            (["2", "3"], [2, 2], "", "02"),
+            (["2", "3"], [2, 3], "", ""),
+            (["2", "3"], [2, 3], "代理主管：03", "03"),
+            (["1", "3"], [1], "當日主管：03", "03"),
+            (["2", "3"], [2, 3], "當日帶隊官：01", ""),
+            (["2", "3"], [2, 3], "代理主管：02\n當日帶隊官：03", ""),
+            (["2"], [], "", ""),
+        ):
+            with self.subTest(on_duty=on_duty, commanders=commanders, notes=notes):
+                self.assertEqual(module.duty_annotation_leader(on_duty, commanders, notes), expected)
+
+    def test_annotation_checks_workbook_leader_across_the_whole_duty_day(self):
+        module, workbook, sheet = self._sheet()
+        self.addCleanup(workbook.close)
+        columns = {"時間": 2, "值班": 3, "休息_Excel": 5, "指揮官": 14}
+        sheet["B33"] = "07-08"
+        sheet["N10"] = 4
+        sheet["AY19"], sheet["BA19"] = "指揮官", 4
+        sheet["AY20"], sheet["BA20"] = "帶隊官", 2
+        sheet["AY21"], sheet["BA21"] = "帶隊官2", 4
+        sheet["K33"] = 2
+
+        def read_leader(notes="本日主管月補，目前無人代理。"):
+            return module.daily_duty_annotation_leader(sheet, columns, ["2", "4"], [4], notes)
+
+        self.assertEqual(read_leader(), "02")
+        self.assertEqual(read_leader("代理主管：04"), "04")
+        sheet["K33"], sheet["E33"] = None, 2
+        self.assertEqual(read_leader(), "")
+        sheet["K33"], sheet["BA20"] = 2, None
+        self.assertEqual(read_leader(), "04")
+        sheet["BA20"] = "02、04"
+        self.assertEqual(read_leader(), "")
+
+    def test_annotation_follows_brigade_template_and_keeps_leave_kinds_separate(self):
+        module = legacy_duty_sheet_module()
+        deductions = (
+            (("27",), "TP訓"),
+            (("15",), "12/05-12/11 請假達七日以上"),
+            (("03",), "輪休公假：事故安全官複訓"),
+            (("07",), "搶演停休：搶救演練"),
+        )
+        annotation = module.build_duty_annotation(
+            "01", deductions,
+            roster_attendance=(("9", "公假"), ("3", "輪休公假"), ("8", "停休")),
+            remarks="原備註\n公假：09 訓練、10 支援\n輪休公假：3 事故安全官複訓",
+        )
+        self.assertEqual(annotation,
+            "當日帶隊官：01\n"
+            "當日扣除人力狀況：27 (TP訓)、15 (12/05-12/11 請假達七日以上)\n"
+            "公假：09 訓練、10 支援\n"
+            "輪休公假：03 事故安全官複訓\n"
+            "搶演停休：07 搶救演練")
+        self.assertEqual(module.build_duty_annotation(""), "當日帶隊官：待確認\n當日扣除人力狀況：無")
+
+    def test_annotation_reads_only_the_requested_roster_day_and_exact_leave_codes(self):
+        module, workbook, _sheet = self._sheet()
+        roster = workbook.create_sheet("輪休基準表")
+        params = workbook.create_sheet("班別參數")
+        for row in (("P", "公假"), ("R", "輪休公假"), ("D", "停休"), ("F", "搶演停休")):
+            params.append(row)
+        roster.append(("", "", "1", "3", "4", "5", "7"))
+        roster.append(("日期", "星期", "人員", "人員", "人員", "人員", "人員"))
+        roster.append(("5", "六", "", "R", "P", "D", "F"))
+        roster.append(("6", "日", "", "P", "", "", ""))
+        attendance = module.roster_attendance_for_date(workbook, 5)
+        self.assertEqual(module.expected_on_duty_numbers_from_roster(workbook, 5, set()), ["1"])
+        self.assertEqual(module.build_duty_annotation("01", roster_attendance=attendance),
+            "當日帶隊官：01\n當日扣除人力狀況：無\n公假：04\n輪休公假：03\n搶演停休：07")
 
     def test_original_remark_and_training_only_lose_their_leading_ordinal(self):
         module = legacy_duty_sheet_module()
@@ -9618,11 +9659,18 @@ process.stdout.write(JSON.stringify(result));
             with self.subTest(rows=rows), self.assertRaisesRegex(RuntimeError, "附記.*未執行登打"):
                 self._resolve_dom(rows)
 
-    def _automation_preflight(self, resolver):
+    def _automation_preflight(self, resolver, *, workbook_leader=False):
         module, workbook, sheet = self._sheet()
         sheet.title = "1號"
         for column, value in {3: "20", 6: "16,28", 11: "8,9", 14: "2"}.items():
             sheet.cell(10, column, value)
+        on_duty = ["2", "8", "9", "16", "20", "28"]
+        if workbook_leader:
+            sheet["AZ19"], sheet["BB19"] = "指揮官", 2
+            sheet["AZ20"], sheet["BB20"] = "帶隊官", 4
+            sheet["B33"], sheet["C33"], sheet["N33"] = "07-08", 4, 2
+            sheet["F33"], sheet["K33"] = "16,28", "8,9"
+            on_duty.append("4")
         driver = mock.Mock()
         driver.execute_script.return_value = False
         error = mock.Mock()
@@ -9630,7 +9678,7 @@ process.stdout.write(JSON.stringify(result));
         with ExitStack() as stack:
             for name, options in {
                 "ThreadPoolExecutor": {}, "log_status": {},
-                "expected_on_duty_numbers": {"return_value": ["2", "8", "9", "16", "20", "28"]},
+                "expected_on_duty_numbers": {"return_value": on_duty},
                 "validate_daily_sheet_assignments": {"return_value": []},
                 "retry_duty_browser_session_open": {"return_value": driver},
                 "step_prepare_content": {"return_value": True}, "super_js_execute": {"return_value": True},
@@ -9671,10 +9719,16 @@ process.stdout.write(JSON.stringify(result));
         calls, error, _driver = self._automation_preflight([field, field])
         error.assert_called_once_with("offline-stop-before-save")
         self.assertEqual([call[0] for call in calls.mock_calls], ["resolve", "delete", "config", "resolve", "fill"])
-        self.assertEqual(calls.fill.call_args.args[1]["_areMEMO"], "02帶隊官，22TP訓")
+        self.assertEqual(calls.fill.call_args.args[1]["_areMEMO"], "當日帶隊官：02\n當日扣除人力狀況：22 (TP訓)")
         calls, error, _driver = self._automation_preflight([field, {"field_id": "_areMEMO", "frame_path": [1]}])
         error.assert_called_once_with("勤務表附記欄位位置已變更，未執行登打。")
         calls.fill.assert_not_called()
+
+    def test_annotation_form_fills_day_leader_from_workbook_instead_of_commander(self):
+        field = {"field_id": "_areMEMO", "frame_path": [0]}
+        calls, error, _driver = self._automation_preflight([field, field], workbook_leader=True)
+        error.assert_called_once_with("offline-stop-before-save")
+        self.assertEqual(calls.fill.call_args.args[1]["_areMEMO"], "當日帶隊官：04\n當日扣除人力狀況：22 (TP訓)")
 
 
 class DutyAmbulanceSplitTests(unittest.TestCase):
@@ -9738,7 +9792,7 @@ class DutyAmbulanceSplitTests(unittest.TestCase):
         duty, mission, sheet = self._payloads(["4", "5", "8"], ["2"], ["31"], ["16", "28", "3"],
             personnel_deductions=((("22", "20"), "TP訓"),),
             remarks=(("C34", "\u3000一、原備註 08-翌08"), ("C35", "\u3000二、08-10訓練，二、保留")))
-        self.assertEqual(duty["_areMEMO"], "03、04、05帶隊官，20、22TP訓")
+        self.assertEqual(duty["_areMEMO"], "當日帶隊官：02\n當日扣除人力狀況：20、22 (TP訓)")
         self.assertEqual(duty["_arePSREMARK"], "原備註 08-翌08")
         self.assertEqual(duty["_areTeamTra"], "08-10訓練，二、保留")
         self.assertNotIn("_areMEMO", mission)

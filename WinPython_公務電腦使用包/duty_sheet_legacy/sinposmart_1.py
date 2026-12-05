@@ -287,8 +287,11 @@ def duty_status_labels_from_workbook(workbook):
             labels[code] = label
     return labels
 
-def expected_on_duty_numbers_from_roster(workbook, day_int, excluded_numbers):
-    """依輪休基準表計算當日應排人員，取代 Excel FILTER/XLOOKUP 結果。"""
+ANNOTATION_LEAVE_TYPES = ("公假", "輪休公假", "搶演停休")
+
+
+def roster_attendance_for_date(workbook, day_int):
+    """從輪休基準表讀出目標日的番號和班別。"""
     roster_sheet = next((sheet for sheet in workbook.worksheets if "輪休" in str(sheet.title)), None)
     if roster_sheet is None:
         return []
@@ -314,8 +317,7 @@ def expected_on_duty_numbers_from_roster(workbook, day_int, excluded_numbers):
         return []
 
     status_labels = duty_status_labels_from_workbook(workbook)
-    excluded = {str(no).strip() for no in excluded_numbers if str(no).strip()}
-    expected = []
+    attendance = []
     for col in range(date_col + 2, roster_sheet.max_column + 1):
         header = normalize_header_text(roster_sheet.cell(row=date_row, column=col).value)
         if header == "最低人數":
@@ -324,10 +326,17 @@ def expected_on_duty_numbers_from_roster(workbook, day_int, excluded_numbers):
         if not header or not numbers:
             continue
         duty_code = normalize_header_text(roster_sheet.cell(row=target_row, column=col).value)
-        status = status_labels.get(duty_code, "" if duty_code else status_labels.get("", "上班"))
-        if status == "上班" and numbers[0] not in excluded:
-            expected.append(numbers[0])
-    return expected
+        status = status_labels.get(duty_code, duty_code if duty_code in ANNOTATION_LEAVE_TYPES else "")
+        attendance.append((numbers[0], status))
+    return attendance
+
+
+def expected_on_duty_numbers_from_roster(workbook, day_int, excluded_numbers):
+    """依輪休基準表計算當日應排人員，取代 Excel FILTER/XLOOKUP 結果。"""
+    excluded = {str(no).strip() for no in excluded_numbers if str(no).strip()}
+    return [number for number, status in roster_attendance_for_date(workbook, day_int)
+            if status == "上班" and number not in excluded]
+
 
 def expected_on_duty_numbers_from_daily_sheet(sheet, excluded_numbers):
     """保留巨集原本讀第 22 列「備勤」右側應排名單的備援路徑。"""
@@ -868,53 +877,108 @@ def select_duty_ambulance2_members(standby_ids, commander_ids, ambulance1_ids):
     return selected if len(selected) == 2 else []
 
 
-def duty_leader_numbers(workbook, sheet, day_int, excluded_numbers):
-    """依正常上班名單及網站實際值班、救護車投影計算帶隊番號。"""
-    excluded = {normalize_staff_number(number) for number in excluded_numbers}
-    on_duty = {normalize_staff_number(number) for number in
-        expected_on_duty_numbers(workbook, sheet, day_int, excluded_numbers)} - excluded
-    candidates = on_duty & {"2", "3", "4", "5"}
-    if "1" in on_duty:
-        selected = candidates
+def duty_annotation_notes(remarks):
+    for line in remarks.splitlines():
+        entry = re.fullmatch(r"\s*([^：:]+)[：:]\s*(.*?)\s*", line)
+        if entry:
+            yield entry[1].strip(), entry[2]
+
+
+def format_annotation_numbers(people):
+    numbers = {
+        int(number) for person in people
+        if (number := normalize_staff_number(person)).isascii() and number.isdigit() and int(number) > 0
+    }
+    return [f"{number:02d}" for number in sorted(numbers)]
+
+
+def duty_annotation_leader(on_duty, commanders, remarks, *, workbook_leaders=()):
+    """主管或代理主管只有一個番號，依目標日名單核對。"""
+    on_duty = set(format_annotation_numbers(on_duty))
+    explicit = {number for title, number in duty_annotation_notes(remarks)
+                if title in {"當日帶隊官", "當日主管", "代理主管", "當日代理主管"}}
+    designated = explicit or workbook_leaders
+    if designated:
+        if any(not re.fullmatch(r"[0-9]{1,3}", number) for number in designated):
+            return ""
+        selected = set(format_annotation_numbers(designated))
+    elif "01" in on_duty:
+        selected = {"01"}
     else:
-        ex_map = {"時間": 2, "值班": 3}
-        for row in (5, 6):
-            for col in range(1, 100):
-                label = str(sheet.cell(row=row, column=col).value or "").strip()
-                if "備勤緊急救護" in label: ex_map["救護_Excel"] = col
-                if "備勤救災" in label: ex_map["備勤_Excel"] = col
-                if "指揮官" in label: ex_map["指揮官"] = col
-        effective_excluded = set(excluded_numbers) | excluded
-        for row in range(10, 34):
-            for col in range(ex_map["值班"], ex_map["指揮官"] + 1):
-                for number in clean_to_list(get_merged_val(sheet, row, col)):
-                    if normalize_staff_number(number) not in on_duty:
-                        effective_excluded.add(number)
-        assigned = set()
-        for row in range(10, 34):
-            if "-" not in str(sheet.cell(row=row, column=ex_map["時間"]).value or ""):
-                continue
-            ambulance1, standby, commanders = read_duty_row_crews(sheet, row, ex_map, effective_excluded)
-            ambulance2 = select_duty_ambulance2_members(standby, commanders, ambulance1)
-            duty = clean_to_list_excluding(get_merged_val(sheet, row, ex_map["值班"]), effective_excluded)
-            assigned.update(normalize_staff_number(number) for number in duty + ambulance1 + ambulance2)
-        selected = candidates & assigned
-        if not selected:
-            selected = sorted(candidates, key=int)[-2:]
-    return [f"{int(number):02d}" for number in sorted(selected, key=int)]
+        selected = set(format_annotation_numbers(commanders)) & on_duty
+    if len(selected) == 1 and selected <= on_duty:
+        return next(iter(selected))
+    return ""
 
 
-def build_duty_annotation(leaders, personnel_deductions=()):
-    """相同原因合併番號，保持原因順序且各組番號升冪去重。"""
-    groups = {}
-    for people, reason in ((leaders, "帶隊官"),) + tuple(personnel_deductions):
+def daily_duty_annotation_leader(sheet, columns, on_duty, commanders, remarks):
+    """依日表角色表及全天勤務欄位確認附記的帶隊官。"""
+    commander_col = columns["指揮官"]
+    workbook_leaders = {
+        number
+        for row in sheet.iter_rows(min_row=9, max_row=33, min_col=commander_col + 1)
+        for cell in row
+        if normalize_header_text(cell.value) == "帶隊官"
+        and normalize_header_text(sheet.cell(cell.row - 1, cell.column).value) == "指揮官"
+        if (number := str(sheet.cell(cell.row, cell.column + 2).value or "").strip()) not in {"", "0"}
+    }
+    scheduled = {
+        number
+        for row in range(10, 34)
+        if "-" in str(sheet.cell(row, columns["時間"]).value or "")
+        for column in range(columns["值班"], commander_col + 1)
+        if column != columns["休息_Excel"]
+        for number in clean_to_list(get_merged_val(sheet, row, column))
+    }
+    eligible = set(format_annotation_numbers(on_duty)) & set(format_annotation_numbers(scheduled))
+    return duty_annotation_leader(eligible, commanders, remarks, workbook_leaders=workbook_leaders)
+
+
+def build_duty_annotation(leader, personnel_deductions=(), *, roster_attendance=(), remarks=""):
+    """依大隊格式列出帶隊官、人力扣除和有資料的專項假別。"""
+    deductions = {}
+    leave = {kind: {} for kind in ANNOTATION_LEAVE_TYPES}
+
+    def add_leave(kind, people, detail):
+        for number in format_annotation_numbers(people):
+            details = leave[kind].setdefault(number, [])
+            if detail and detail not in details:
+                details.append(detail)
+
+    for number, kind in roster_attendance:
+        if kind in leave:
+            add_leave(kind, (number,), "")
+
+    for kind, text in duty_annotation_notes(remarks):
+        if kind not in leave:
+            continue
+        for item in re.split(r"[、；;]\s*(?=[0-9]{1,3}(?:[\s：:]|$))", text):
+            entry = re.fullmatch(r"\s*([0-9]{1,3})(?![0-9])\s*[：:]?\s*(.*)", item)
+            if entry:
+                add_leave(kind, (entry[1],), entry[2].strip())
+
+    for people, reason in personnel_deductions:
         reason = str(reason).strip()
-        numbers = {normalize_staff_number(number) for number in people}
-        numbers.discard("")
-        if reason and numbers:
-            groups.setdefault(reason, set()).update(numbers)
-    return "，".join("、".join(f"{int(number):02d}" for number in sorted(numbers, key=int)) + reason
-        for reason, numbers in groups.items())
+        if not reason:
+            continue
+        typed_leave = re.fullmatch(r"(公假|輪休公假|搶演停休)(?:[\s：:]+(.*))?", reason)
+        if typed_leave:
+            add_leave(typed_leave[1], people, (typed_leave[2] or "").strip())
+        else:
+            deductions.setdefault(reason, []).extend(people)
+
+    reductions = [
+        f"{'、'.join(numbers)} ({reason})"
+        for reason, people in deductions.items()
+        if (numbers := format_annotation_numbers(people))
+    ]
+    lines = [f"當日帶隊官：{leader or '待確認'}", f"當日扣除人力狀況：{'、'.join(reductions) or '無'}"]
+    for kind, people in leave.items():
+        if people:
+            entries = [" ".join([number, "、".join(people[number])]).rstrip()
+                       for number in sorted(people, key=int)]
+            lines.append(f"{kind}：{'、'.join(entries)}")
+    return "\n".join(lines)
 
 
 def clean_duty_text(text, ordinal):
@@ -2568,8 +2632,11 @@ def start_automation(
         slots = "、".join(blank_commander_slots)
         log_status(f"⚠️ 指揮官欄空白或番號已排除的時段為 {slots}，依原班表登打。")
     log_status("✅ 勤務表檢查通過，未發現重複或漏排")
+    remark_val = clean_duty_text(sheet["C34"].value, "一")
+    leader = daily_duty_annotation_leader(sheet, ex_map, daily_standby_numbers, cmd_all, remark_val)
     duty_annotation = build_duty_annotation(
-        duty_leader_numbers(wb, sheet, day_int, excluded_numbers), personnel_deductions
+        leader, personnel_deductions, roster_attendance=roster_attendance_for_date(wb, day_int),
+        remarks=remark_val,
     )
     def report_annotation(verification):
         if callable(annotation_callback):
@@ -2704,7 +2771,6 @@ def start_automation(
 
             duty_map[current_annotation_field["field_id"]] = duty_annotation
             team_tra_val = clean_duty_text(sheet["C35"].value, "二")
-            remark_val = clean_duty_text(sheet["C34"].value, "一")
             if team_tra_val: duty_map["_areTeamTra"] = team_tra_val
             if remark_val: duty_map["_arePSREMARK"] = remark_val
 

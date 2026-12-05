@@ -2889,6 +2889,21 @@ class DutySheetServiceTests(unittest.TestCase):
             self.assertEqual(outside.personnel_deductions, ())
             self.assertIn("扣除人力情形：\n無", service.confirmation_summary(outside))
 
+    def test_long_leave_annotation_uses_recorded_dates_and_the_target_duty_day(self):
+        from app_core.duty_sheet_service import DutySheetService
+
+        with tempfile.TemporaryDirectory() as directory:
+            service = DutySheetService(Path(directory))
+            service.save_personnel_deduction("15", "2026/12/05", "2026/12/11", "請假")
+            service.save_personnel_deduction("16", "2026/12/06", "2026/12/11", "請假")
+            service.save_personnel_deduction("27", "2026/12/05", "2026/12/11", "TP訓")
+            self.assertEqual(service._personnel_snapshot("2026/12/06"), (
+                (("15",), "12/05-12/11 請假達七日以上"),
+                (("16",), "請假"),
+                (("27",), "TP訓"),
+            ))
+            self.assertEqual(service._personnel_snapshot("2026/12/12"), ())
+
     def test_personnel_deductions_validation_and_corruption_never_overwrite_data(self):
         from app_core.duty_sheet_service import DutySheetService, DutySheetValidationError
 
@@ -7438,6 +7453,248 @@ class RestMonthlyServiceTests(unittest.TestCase):
             self.assertNotIn("secret", repr(rest_request))
             self.assertNotIn("secret", repr(monthly_request))
 
+    def test_rest_repair_deletes_wrong_and_duplicate_rows_before_inserting_excel_ranges(self) -> None:
+        import rest_time_automation as module
+
+        correct = module.RestEntry(5, 5, 12, 5, 14)
+        old = module.RestEntry(5, 5, 8, 5, 10)
+        duplicate = module.RestEntry(6, 6, 11, 6, 13)
+        wrong_without_excel_rest = module.RestEntry(7, 7, 8, 7, 10)
+        unknown_day = module.RestEntry(8, 8, 8, 8, 10)
+        events, rows = [], []
+        def add_row(entry):
+            def delete():
+                events.append(("delete", entry))
+                rows.remove(row)
+            row = module.RestPopupRow(entry, entry.hours, SimpleNamespace(click=delete))
+            rows.append(row)
+        for entry in (old, duplicate, duplicate, wrong_without_excel_rest, unknown_day):
+            add_row(entry)
+        def wait_rows(_driver, _year, _month, expected=None):
+            if expected is not None:
+                self.assertEqual(module.rest_row_counts(rows), expected)
+            return list(rows)
+        def insert(_driver, entry):
+            events.append(("insert", entry))
+            add_row(entry)
+
+        with patch.multiple(module, wait_for_rest_popup=Mock(side_effect=wait_rows),
+                            fill_and_insert_entry=Mock(side_effect=insert), wait_for_alert_if_any=Mock()):
+            counts = module.reconcile_rest_popup(object(), 115, 12, (correct, duplicate),
+                                                  confirmed_days=frozenset({5, 6, 7}), status=lambda _msg: None)
+        self.assertEqual(counts[:3], (1, 1, 3))
+        self.assertEqual(events, [("delete", old), ("delete", duplicate), ("delete", wrong_without_excel_rest),
+                                  ("insert", correct)])
+        self.assertCountEqual([row.entry for row in rows], [correct, duplicate, unknown_day])
+
+    @unittest.skipUnless(os.environ.get("SINPOSMART_FORM_TEST_CHROMEDRIVER"), "未設定本機表單測試 ChromeDriver")
+    def test_rest_repair_accepts_chrome_delete_confirmation_and_reads_back_exact_rows(self) -> None:
+        from urllib.parse import quote
+        from selenium import webdriver
+        from selenium.webdriver.chrome.options import Options
+        from selenium.webdriver.chrome.service import Service
+        import rest_time_automation as module
+
+        options = Options()
+        options.add_argument("--headless=new")
+        service = Service(executable_path=os.environ["SINPOSMART_FORM_TEST_CHROMEDRIVER"],
+                          log_output=subprocess.DEVNULL)
+        driver = webdriver.Chrome(service=service, options=options)
+        self.addCleanup(driver.quit)
+        driver.get("data:text/html;charset=utf-8," + quote('''
+            <select id="_selOFFTYPE"><option>小時假</option></select>
+            <button id="_btnInsert">新增</button>
+            <table>
+              <tr id="leave"><td>日假</td><td>補休</td><td>20</td><td>08</td><td>20</td><td>12</td></tr>
+              <tr id="test-rest"><td>小時假</td><td>休息</td><td>20</td><td>08</td><td>10</td><td>2</td>
+                <td><button onclick="if (confirm('確定刪除？')) this.closest('tr').remove()">刪除</button></td></tr>
+              <tr id="other-rest"><td>小時假</td><td>休息</td><td>21</td><td>08</td><td>10</td><td>2</td></tr>
+            </table>
+        '''))
+
+        result = module.reconcile_rest_popup(
+            driver, 115, 12, (), confirmed_days=frozenset({20}), status=lambda _: None,
+        )
+        self.assertEqual(result[:3], (0, 0, 1))
+        self.assertFalse(driver.find_elements("id", "test-rest"))
+        self.assertEqual(driver.find_element("id", "leave").text.split(), ["日假", "補休", "20", "08", "20", "12"])
+        self.assertEqual(result[3], {(module.RestEntry(21, 21, 8, 21, 10), 2, True): 1})
+
+    def test_leave_conflict_cleanup_uses_duty_day_and_keeps_adjacent_overnight_rest(self) -> None:
+        import rest_time_automation as module
+
+        preceding = module.RestPopupRow(module.RestEntry(1, 2, 6, 2, 8), 2, Mock())
+        conflict = module.RestPopupRow(module.RestEntry(2, 2, 8, 2, 10), 2, Mock())
+        subsequent = module.RestPopupRow(module.RestEntry(3, 3, 8, 3, 10), 2, Mock())
+        remaining = [preceding, subsequent]
+        with patch.multiple(
+            module, wait_for_rest_popup=Mock(side_effect=[[preceding, conflict, subsequent], remaining]),
+            fill_and_insert_entry=Mock(), wait_for_alert_if_any=Mock(),
+        ):
+            counts = module.reconcile_rest_popup(
+                object(), 115, 12, (), confirmed_days=frozenset({2}), status=lambda _: None,
+            )
+            self.assertEqual(counts, (0, 0, 1, module.rest_row_counts(remaining)))
+            module.wait_for_rest_popup.assert_called_with(
+                unittest.mock.ANY, 115, 12, module.rest_row_counts(remaining),
+            )
+            module.fill_and_insert_entry.assert_not_called()
+        conflict.delete_button.click.assert_called_once()
+        preceding.delete_button.click.assert_not_called()
+        subsequent.delete_button.click.assert_not_called()
+
+    def test_rest_repair_stops_if_delete_is_unverified_or_has_no_unique_button(self) -> None:
+        import rest_time_automation as module
+
+        old = module.RestEntry(5, 5, 8, 5, 10)
+        correct = module.RestEntry(5, 5, 11, 5, 13)
+        for has_button in (True, False):
+            with self.subTest(has_button=has_button):
+                button = Mock() if has_button else None
+                row = module.RestPopupRow(old, 2, button)
+                with patch.multiple(
+                    module,
+                    wait_for_rest_popup=Mock(side_effect=[[row], RuntimeError("刪除回查不符")]),
+                    fill_and_insert_entry=Mock(),
+                    wait_for_alert_if_any=Mock(),
+                ):
+                    with self.assertRaises(RuntimeError):
+                        module.reconcile_rest_popup(object(), 115, 12, (correct,),
+                                                    confirmed_days=frozenset({5}), status=lambda _msg: None)
+                    module.fill_and_insert_entry.assert_not_called()
+                    if has_button:
+                        button.click.assert_called_once()
+
+    def test_monthly_rest_prefill_preserves_verified_actual_two_hour_rest(self) -> None:
+        import rest_time_automation as module
+
+        actual = module.RestEntry(7, 8, 6, 8, 8)
+        default = module.RestEntry(7, 7, 8, 7, 10)
+        saved = [module.RestPopupRow(actual, 2, Mock())]
+        with patch.multiple(module, wait_for_rest_popup=Mock(return_value=saved), fill_and_insert_entry=Mock()):
+            self.assertEqual(module.reconcile_rest_popup(
+                object(), 115, 12, (default,), confirmed_days=None, status=lambda _msg: None,
+            )[:3], (0, 1, 0))
+            module.fill_and_insert_entry.assert_not_called()
+            saved[0].delete_button.click.assert_not_called()
+
+    def test_rest_excel_validates_each_day_and_reads_the_full_merged_rest_slot(self) -> None:
+        import openpyxl
+        import rest_time_automation as module
+
+        workbook = openpyxl.Workbook()
+        roster = workbook.active
+        roster.title = "輪休基準表"
+        roster["D2"], roster["E2"], roster["G2"] = 115, 12, 31
+        roster["H4"], roster["H5"] = "03", "測試人員"
+        for day in (5, 6, 7, 8):
+            sheet = workbook.create_sheet(f"{day}號")
+            sheet["F5"] = "休息"
+            for row in range(10, 34):
+                hour = (row - 2) % 24
+                sheet.cell(row, 2, f"{hour:02d}-{(hour+1) % 24:02d}")
+            if day in (5, 7):
+                sheet["F10"] = "03"
+                sheet.merge_cells("F10:F11")
+            if day == 6:
+                sheet["F10"] = "08"
+            if day == 7:
+                sheet["F12"] = "#VALUE!"
+            if day == 8:
+                sheet["F10"] = "0"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "勤務表.xlsx"
+            workbook.save(path)
+            workbook.close()
+            plan = module.parse_rest_entries(path, target_name="測試人員")
+        self.assertEqual((plan.roc_year, plan.month), (115, 12))
+        self.assertEqual(plan.confirmed_days, frozenset({5, 6}))
+        self.assertEqual(plan.entries, (module.RestEntry(5, 5, 8, 5, 10),))
+
+    def test_rest_popup_normalizes_dates_and_rejects_ambiguous_hours(self) -> None:
+        import rest_time_automation as module
+
+        driver = Mock()
+        driver.execute_script.return_value = [
+            {"fields": ["31日", "12/31 22:00", "01/01 02:00", "4 小時"], "deleteButton": None},
+            {"fields": ["05", "08", "10", "2"], "deleteButton": None},
+        ]
+        rows = module.read_rest_popup(driver, 115, 12)
+        self.assertEqual([row.entry for row in rows], [
+            module.RestEntry(31, 31, 22, 1, 2), module.RestEntry(5, 5, 8, 5, 10),
+        ])
+        driver.execute_script.return_value[0]["fields"][1] = "11/31 22:00"
+        self.assertFalse(module.read_rest_popup(driver, 115, 12)[0].calendar_matches)
+        driver.execute_script.return_value[1]["fields"][1] = "8 或 10"
+        with self.assertRaisesRegex(RuntimeError, "休息.*格式"):
+            module.read_rest_popup(driver, 115, 12)
+
+    def test_rest_save_requeries_same_month_and_opens_a_fresh_person_popup(self) -> None:
+        import rest_time_automation as module
+
+        driver = SimpleNamespace(current_window_handle="main")
+        person = module.PersonLink("測試人員", "31", 0)
+        refreshed = module.PersonLink(person.name, "22", 2)
+        entry = module.RestEntry(5, 5, 8, 5, 10)
+        expected = module.rest_row_counts([module.RestPopupRow(entry, 2, None)])
+        events = []
+        with patch.multiple(
+            module,
+            open_person_popup=Mock(side_effect=lambda _, person: events.append(("open", person))),
+            reconcile_rest_popup=Mock(return_value=(1, 0, 1, expected)),
+            close_current_popup=Mock(side_effect=lambda _, handle: events.append(("close", handle))),
+            select_base_month=Mock(side_effect=lambda _, year, month, **_kwargs: events.append(("query", year, month))),
+            find_person_link=Mock(return_value=refreshed),
+            wait_for_rest_popup=Mock(side_effect=lambda *args: events.append(("verify", args[3]))),
+        ):
+            self.assertEqual(module.synchronize_person_rest(
+                driver, person, 115, 12, (entry,), confirmed_days=frozenset({5}),
+                status=lambda _: None, report_stage=lambda _: None,
+            ), (1, 0, 1))
+            module.find_person_link.assert_called_once_with(
+                driver, "", target_name=person.name, strict_target_name=True,
+            )
+        self.assertEqual(events, [
+            ("open", person), ("close", "main"), ("query", 115, 12),
+            ("open", refreshed), ("verify", expected), ("close", "main"),
+        ])
+
+    def test_rest_delete_disconnect_reopens_read_only_and_keeps_other_dates(self) -> None:
+        import rest_time_automation as module
+        from urllib3.exceptions import ProtocolError
+
+        initial = SimpleNamespace(current_window_handle="initial")
+        recovered = SimpleNamespace(current_window_handle="recovered")
+        person = module.PersonLink("測試人員", "10", 0)
+        delete = Mock(side_effect=ProtocolError("connection lost after click"))
+        old = module.RestPopupRow(module.RestEntry(20, 20, 8, 20, 10), 2, SimpleNamespace(click=delete))
+        other = module.RestPopupRow(module.RestEntry(21, 21, 8, 21, 10), 2, Mock())
+        remaining = module.rest_row_counts([other])
+
+        def read_popup(driver, _year, _month, expected=None):
+            if expected is None:
+                return [old, other]
+            self.assertEqual(expected, remaining)
+            if driver is initial:
+                raise module.WebDriverException("window no longer available")
+            return [other]
+
+        reopen = Mock(return_value=recovered)
+        with patch.multiple(
+            module, open_person_popup=Mock(), close_current_popup=Mock(),
+            wait_for_rest_popup=Mock(side_effect=read_popup), wait_for_alert_if_any=Mock(),
+            select_base_month=Mock(), find_person_link=Mock(return_value=person), fill_and_insert_entry=Mock(),
+        ):
+            self.assertEqual(module.synchronize_person_rest(
+                initial, person, 115, 12, (), confirmed_days=frozenset({20}),
+                status=lambda _: None, report_stage=lambda _: None, reopen=reopen,
+            ), (0, 0, 1))
+            module.select_base_month.assert_called_with(recovered, 115, 12, acknowledge_alerts=True)
+            module.fill_and_insert_entry.assert_not_called()
+        delete.assert_called_once_with()
+        other.delete_button.click.assert_not_called()
+        reopen.assert_called_once_with()
+
     def test_rest_submission_parses_workbook_while_browser_opens(self) -> None:
         import rest_time_automation as module
 
@@ -7446,14 +7703,14 @@ class RestMonthlyServiceTests(unittest.TestCase):
         browser_started = threading.Event()
         events: list[str] = []
         driver = SimpleNamespace()
-        entries = [module.RestEntry(1, 1, 8, 1, 10)]
+        plan = module.RestPlan(115, 8, frozenset({1}), (module.RestEntry(1, 1, 8, 1, 10),))
 
         def parse_entries(*_args, **_kwargs):
             parse_started.set()
             if not browser_started.wait(timeout=1):
                 raise AssertionError("Excel 解析沒有和瀏覽器初始化重疊執行")
             events.append("parse_done")
-            return entries
+            return plan
 
         def build_driver(*_args, **_kwargs):
             if not parse_started.wait(timeout=1):
@@ -7475,12 +7732,7 @@ class RestMonthlyServiceTests(unittest.TestCase):
                     "find_person_link",
                     return_value=module.PersonLink("測試人員", "10", 0),
                 ), \
-                patch.object(module, "open_person_popup"), \
-                patch.object(module, "delete_duplicate_rest_rows", return_value=0), \
-                patch.object(module, "existing_entry_match", return_value=None), \
-                patch.object(module, "fill_and_insert_entry"), \
-                patch.object(module, "close_current_popup"), \
-                patch.object(module, "click_person_save"), \
+                patch.object(module, "synchronize_person_rest", return_value=(1, 0, 0)) as repair, \
                 patch.object(module, "quit_driver") as quit_browser:
             result = module.submit_rest_entries(
                 "user10",
@@ -7494,7 +7746,8 @@ class RestMonthlyServiceTests(unittest.TestCase):
                 keep_browser_open=True,
             )
 
-        self.assertEqual(result, "完成：新增 1 筆，略過已存在 0 筆，刪除重複休息 0 筆，已按個人儲存。")
+        self.assertEqual(result, "完成：保留正確休息 0 筆，刪除不符或重複 0 筆，新增 1 筆，已查詢核對。")
+        self.assertEqual(repair.call_args.kwargs["confirmed_days"], frozenset({1}))
         self.assertEqual(events, ["browser_started", "parse_done"])
         self.assertTrue(any("同步" in message for message in progress))
         quit_browser.assert_not_called()
@@ -7585,18 +7838,16 @@ class RestMonthlyServiceTests(unittest.TestCase):
                 with patch.multiple(
                     module,
                     validate_workbook_year_month=Mock(),
-                    parse_rest_entries=Mock(return_value=[module.RestEntry(25, 25, 8, 25, 10)]),
+                    parse_rest_entries=Mock(return_value=module.RestPlan(
+                        115, 11, frozenset({25}), (module.RestEntry(25, 25, 8, 25, 10),),
+                    )),
                     build_initialized_driver=Mock(side_effect=build_driver),
                     login=Mock(),
                     open_ap=Mock(side_effect=open_page),
                     WebDriverWait=ImmediateWait,
                     find_person_link=Mock(return_value=module.PersonLink("測試人員", "10", 0)),
-                    open_person_popup=Mock(),
-                    delete_duplicate_rest_rows=Mock(return_value=0),
-                    existing_entry_match=Mock(return_value=None),
-                    fill_and_insert_entry=Mock(side_effect=lambda *_: events.append("fill")),
-                    close_current_popup=Mock(),
-                    click_person_save=Mock(side_effect=lambda *_: events.append("save")),
+                    synchronize_person_rest=Mock(side_effect=lambda *_, **_kwargs:
+                                                 (events.extend(["fill", "save"]) or (1, 0, 0))),
                     quit_driver=Mock(),
                 ), patch.object(module.time, "sleep"):
                     if interruption == "browser_lost":
@@ -7606,7 +7857,7 @@ class RestMonthlyServiceTests(unittest.TestCase):
                         with self.assertRaisesRegex(RuntimeError, "115年11月"):
                             submit()
                     else:
-                        self.assertIn("已按個人儲存", submit())
+                        self.assertIn("已查詢核對", submit())
 
                 if interruption in {"browser_lost", "wrong_month"}:
                     self.assertNotIn("fill", events)
@@ -7617,33 +7868,225 @@ class RestMonthlyServiceTests(unittest.TestCase):
                     self.assertLess(events.index("month_verified"), events.index("fill"))
                     self.assertEqual(events[-2:], ["fill", "save"])
 
-    def test_monthly_base_submission_keeps_browser_after_save(self) -> None:
+    def test_monthly_base_repairs_leave_and_verifies_before_08_to_10_rest(self) -> None:
         import rest_time_automation as module
 
-        module.RETAINED_DRIVERS.clear()
         driver = Mock()
-        plan = module.MonthlyBasePlan(115, 9, "25", "測試人員", {1: "○"})
-        with patch.object(module, "fetch_monthly_base_plan", return_value=plan), \
-                patch.object(module, "build_initialized_driver", return_value=driver), \
-                patch.object(module, "login"), \
-                patch.object(module, "open_ap"), \
-                patch.object(module, "select_base_month"), \
-                patch.object(module, "wait_for_person_name_row"), \
-                patch.object(module, "fill_monthly_base_row", return_value=1), \
-                patch.object(module, "click_person_row_save"), \
-                patch.object(module, "quit_driver") as quit_browser:
-            result = module.submit_monthly_base_entries(
-                "user25", "secret", "25", False,
-                keep_browser_open=True,
-                expected_roc_year=115,
-                expected_month=9,
-                actor_name="測試人員",
-            )
+        person = module.PersonLink("測試人員", "10", 0)
+        day_symbols = {day: "" if day in {1, 30} else "○" for day in range(1, 31)}
+        plan = module.MonthlyBasePlan(115, 9, "25", person.name, day_symbols)
+        row_marker = "old-row"
+        for outcome in ("success", "cleanup_failed", "verify_failed", "rest_failed", "already_matches"):
+            with self.subTest(outcome=outcome):
+                events = []
+                def verify(*_args):
+                    events.append("base_verify")
+                    if outcome == "verify_failed":
+                        raise RuntimeError("假別回查失敗")
 
-        self.assertIn("已填入 1 格並個人儲存", result)
-        quit_browser.assert_not_called()
-        self.assertIn(driver, module.RETAINED_DRIVERS)
-        module.RETAINED_DRIVERS.remove(driver)
+                def save_rest(*args, **kwargs):
+                    if kwargs.get("confirmed_days") is not None:
+                        self.assertEqual(kwargs["confirmed_days"], frozenset({2}))
+                        self.assertEqual(args[4], ())
+                        events.append("leave_rest_removed")
+                        if outcome == "cleanup_failed":
+                            raise RuntimeError("休假日休息清除回查失敗")
+                        return 0, 0, 1
+                    events.append("rest_verified")
+                    if outcome == "rest_failed":
+                        raise RuntimeError("休息時間回查失敗")
+                    return 2, 0, 0
+
+                with patch.multiple(
+                    module, fetch_monthly_base_plan=Mock(return_value=plan),
+                    build_initialized_driver=Mock(return_value=driver), select_base_month=Mock(),
+                    wait_for_person_name_row=Mock(), mark_monthly_base_row=Mock(return_value=row_marker),
+                    read_monthly_base_row=Mock(return_value=(
+                        day_symbols if outcome == "already_matches" else {**day_symbols, 1: "公", 2: "△"}
+                    )),
+                    fill_monthly_base_row=Mock(side_effect=lambda *_: events.append("base_fill")),
+                    click_person_row_save=Mock(side_effect=lambda *_: events.append("base_save")),
+                    verify_saved_monthly_base=Mock(side_effect=verify),
+                    find_person_link=Mock(return_value=person), synchronize_person_rest=Mock(side_effect=save_rest),
+                    retain_driver=Mock(), quit_driver=Mock(),
+                ):
+                    def run():
+                        return module.submit_monthly_base_entries(
+                            "user25", "secret", "25", False, keep_browser_open=True,
+                            expected_roc_year=115, expected_month=9, actor_name=person.name,
+                        )
+
+                    if outcome == "cleanup_failed":
+                        with self.assertRaisesRegex(RuntimeError, "休假日休息清除回查失敗"):
+                            run()
+                        self.assertEqual(events, ["leave_rest_removed"])
+                        module.fill_monthly_base_row.assert_not_called()
+                        module.click_person_row_save.assert_not_called()
+                    elif outcome == "verify_failed":
+                        with self.assertRaisesRegex(RuntimeError, "假別回查失敗"):
+                            run()
+                        self.assertEqual(events, ["leave_rest_removed", "base_fill", "base_save", "base_verify"])
+                        module.synchronize_person_rest.assert_called_once()
+                    else:
+                        if outcome == "rest_failed":
+                            with self.assertRaisesRegex(RuntimeError, "假別已核對，休息時間尚未完成"):
+                                run()
+                        else:
+                            self.assertIn("假別與上班日休息時間已核對", run())
+                            module.retain_driver.assert_called_once_with(driver)
+                        self.assertEqual(events, ["rest_verified"] if outcome == "already_matches"
+                                         else ["leave_rest_removed", "base_fill", "base_save", "base_verify",
+                                               "rest_verified"])
+                        self.assertEqual(module.synchronize_person_rest.call_args.args, (
+                            driver, person, 115, 9,
+                            (module.RestEntry(1, 1, 8, 1, 10), module.RestEntry(30, 30, 8, 30, 10)),
+                        ))
+
+                    if outcome == "already_matches":
+                        module.fill_monthly_base_row.assert_not_called()
+                        module.click_person_row_save.assert_not_called()
+                    elif outcome != "cleanup_failed":
+                        module.fill_monthly_base_row.assert_called_once_with(driver, person.name, {1: "", 2: "○"}, 30)
+                        module.verify_saved_monthly_base.assert_called_once_with(driver, plan)
+
+    def test_monthly_save_disconnect_reads_fresh_month_without_repeating_the_save(self) -> None:
+        import rest_time_automation as module
+
+        initial, recovered = Mock(), Mock()
+        plan = module.MonthlyBasePlan(115, 12, "25", "測試人員", dict.fromkeys(range(1, 32), "○"))
+        original = {**plan.day_symbols, 20: "補"}
+        person = module.PersonLink(plan.name, "10", 0)
+        for result in ("verified", "mismatch", "unavailable"):
+            with self.subTest(result=result):
+                def query(driver, *_args, **_kwargs):
+                    if driver is initial and module.click_person_row_save.called:
+                        raise module.WebDriverException("browser session lost")
+                    if driver is recovered and result == "unavailable":
+                        raise module.WebDriverException("browser session lost again")
+
+                with patch.multiple(
+                    module, fetch_monthly_base_plan=Mock(return_value=plan),
+                    build_initialized_driver=Mock(side_effect=[initial, recovered]),
+                    select_base_month=Mock(side_effect=query), wait_for_person_name_row=Mock(),
+                    mark_monthly_base_row=Mock(return_value="tag"),
+                    read_monthly_base_row=Mock(side_effect=[original, plan.day_symbols if result == "verified" else original]),
+                    fill_monthly_base_row=Mock(), click_person_row_save=Mock(side_effect=module.TimeoutException()),
+                    find_person_link=Mock(return_value=person), synchronize_person_rest=Mock(return_value=(0, 0, 0)),
+                    quit_driver=Mock(side_effect=module.WebDriverException("browser already closed")),
+                ):
+                    def submit():
+                        return module.submit_monthly_base_entries("user", "fixture", "25", False)
+
+                    if result == "verified":
+                        self.assertIn("已核對", submit())
+                    else:
+                        expected = "20日" if result == "mismatch" else "尚未確認勤務基準表是否儲存"
+                        with self.assertRaisesRegex(RuntimeError, expected):
+                            submit()
+                    module.click_person_row_save.assert_called_once_with(initial, plan.name)
+                    module.select_base_month.assert_called_with(recovered, 115, 12, acknowledge_alerts=True)
+
+    def test_monthly_matching_day_leave_still_clears_conflicting_hourly_rest(self) -> None:
+        import rest_time_automation as module
+
+        driver = Mock()
+        plan = module.MonthlyBasePlan(115, 12, "25", "測試人員", dict.fromkeys(range(1, 32), "○"))
+        plan.day_symbols[21] = ""
+        person = module.PersonLink(plan.name, "10", 0)
+        existing = {**plan.day_symbols, 20: "○ 休2", 21: "休2"}
+        confirmed = {**plan.day_symbols, 21: "休2"}
+        with patch.multiple(
+            module, fetch_monthly_base_plan=Mock(return_value=plan),
+            build_initialized_driver=Mock(return_value=driver), select_base_month=Mock(),
+            wait_for_person_name_row=Mock(), mark_monthly_base_row=Mock(return_value="tag"),
+            read_monthly_base_row=Mock(side_effect=[existing, confirmed]),
+            find_person_link=Mock(return_value=person),
+            synchronize_person_rest=Mock(side_effect=[(0, 0, 1), (0, 1, 0)]),
+            fill_monthly_base_row=Mock(), click_person_row_save=Mock(), quit_driver=Mock(),
+        ):
+            self.assertIn("已核對", module.submit_monthly_base_entries("user", "fixture", "25", False))
+            self.assertEqual(module.synchronize_person_rest.call_args_list[0].kwargs["confirmed_days"], {20})
+            self.assertEqual(module.synchronize_person_rest.call_args.args[4], (module.RestEntry(21, 21, 8, 21, 10),))
+            module.fill_monthly_base_row.assert_not_called()
+            module.click_person_row_save.assert_not_called()
+
+    def test_monthly_base_readback_requires_fresh_row_and_exact_day_values(self) -> None:
+        import rest_time_automation as module
+
+        driver = Mock()
+        row_marker = "previous-day-grid"
+        plan = module.MonthlyBasePlan(115, 9, "25", "測試人員", {1: "", 2: "○", 3: "公"})
+        with patch.multiple(
+            module, select_base_month=Mock(),
+            mark_monthly_base_row=Mock(return_value=row_marker),
+            read_monthly_base_row=Mock(), wait_for_person_name_row=Mock(side_effect=module.TimeoutException()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "無法確認勤務基準表重新查詢"):
+                module.verify_saved_monthly_base(driver, plan)
+            module.read_monthly_base_row.assert_not_called()
+
+            module.wait_for_person_name_row.side_effect = None
+            module.read_monthly_base_row.return_value = {1: "○", 2: "○", 3: ""}
+            with self.assertRaisesRegex(RuntimeError, "1、3日"):
+                module.verify_saved_monthly_base(driver, plan)
+            module.read_monthly_base_row.return_value = {**plan.day_symbols, 1: "休2"}
+            module.verify_saved_monthly_base(driver, plan)
+            module.select_base_month.assert_called_with(driver, 115, 9, acknowledge_alerts=True)
+            module.wait_for_person_name_row.assert_called_with(driver, plan.name, previous_marker=row_marker)
+
+    @unittest.skipUnless(os.environ.get("SINPOSMART_FORM_TEST_CHROMEDRIVER"), "未設定本機表單測試 ChromeDriver")
+    def test_monthly_base_chrome_confirms_save_and_queries_persisted_values(self) -> None:
+        from urllib.parse import quote
+        from selenium import webdriver
+        from selenium.webdriver.chrome.options import Options
+        from selenium.webdriver.chrome.service import Service
+        import rest_time_automation as module
+
+        options = Options()
+        options.add_argument("--headless=new")
+        service = Service(executable_path=os.environ["SINPOSMART_FORM_TEST_CHROMEDRIVER"],
+                          log_output=subprocess.DEVNULL)
+        driver = webdriver.Chrome(service=service, options=options)
+        self.addCleanup(driver.quit)
+        driver.get("data:text/html;charset=utf-8," + quote('''
+            <div>目前編輯月份為:115年12月</div>
+            <select name="_selYEAR"><option>115</option></select>
+            <select name="_selMONTH"><option>12</option></select>
+            <input name="_btnQuery" type="button" onclick="queries++; render()">
+            <table><tbody id="rows"></tbody></table>
+            <script>
+              let saved = '補';
+              let saves = 0, queries = 0;
+              function render() {
+                document.getElementById('rows').innerHTML = `<tr>
+                  <td><a class="_name">測試人員</a></td>
+                  <td><input id="_pln_10_01" value="${saved}"></td>
+                  <td><input id="_pln_10_02" value="休2"></td>
+                  <td><input type="button" id="_btnPersonalSave_10" onclick="save()"></td>
+                </tr>`;
+              }
+              function save() {
+                setTimeout(() => {
+                  if (!confirm('確定儲存？')) return;
+                  saved = document.getElementById('_pln_10_01').value;
+                  saves++;
+                  render();
+                }, 0);
+              }
+              render();
+            </script>
+        '''))
+        plan = module.MonthlyBasePlan(115, 12, "25", "測試人員", {1: "○", 2: ""})
+
+        module.fill_monthly_base_row(driver, plan.name, {1: "○"}, plan.days)
+        module.click_person_row_save(driver, plan.name)
+        module.verify_saved_monthly_base(driver, plan)
+        self.assertEqual(module.read_monthly_base_row(driver, plan.name, plan.days), {1: "○", 2: "休2"})
+
+        driver.execute_script("saved = '補';")
+        with self.assertRaisesRegex(RuntimeError, "1日"):
+            module.verify_saved_monthly_base(driver, plan)
+        self.assertEqual(driver.execute_script("return [saves, queries];"), [1, 2])
 
     def test_rest_entry_wraps_from_last_fire_day_to_next_month_first_day(self) -> None:
         import rest_time_automation as module
@@ -7695,6 +8138,21 @@ class RestMonthlyServiceTests(unittest.TestCase):
                 module.set_form_values(driver, entry)
 
         self.assertEqual(driver.readiness_args, ("08", "06", "08", "08"))
+
+    def test_rest_insert_acknowledges_confirmation_during_click(self) -> None:
+        import rest_time_automation as module
+
+        driver = Mock()
+        entry = module.RestEntry(7, 7, 8, 7, 10)
+        for click in (Mock(return_value=False), Mock(side_effect=module.UnexpectedAlertPresentException())):
+            with patch.multiple(
+                module, set_form_values=Mock(), js_click=click,
+                wait_for_alert_if_any=Mock(return_value=True), WebDriverWait=Mock(),
+            ):
+                module.fill_and_insert_entry(driver, entry)
+                click.assert_called_once_with(driver, "_btnInsert")
+                module.wait_for_alert_if_any.assert_called_once_with(driver)
+                module.WebDriverWait.return_value.until.assert_called_once()
 
     def test_last_fire_day_overnight_rest_keeps_duration_after_month_wrap(self) -> None:
         import rest_time_automation as module
@@ -7764,21 +8222,26 @@ class RestMonthlyServiceTests(unittest.TestCase):
                         initialize(driver)
                         return driver
 
-                    plan = module.MonthlyBasePlan(115, 9, "25", "測試人員", {1: "○"})
+                    plan = module.MonthlyBasePlan(115, 9, "25", "測試人員", dict.fromkeys(range(1, 31), "○"))
                     with patch.object(module, "fetch_monthly_base_plan", return_value=plan), \
                             patch.object(module, "build_initialized_driver", side_effect=build_driver), \
                             patch.object(module, "login"), \
                             patch.object(module, "open_ap", side_effect=open_page), \
                             patch.object(module, "select_base_month"), \
                             patch.object(module, "wait_for_person_name_row"), \
+                            patch.object(module, "read_monthly_base_row", return_value={**plan.day_symbols, 9: ""}), \
+                            patch.object(module, "find_person_link", return_value=module.PersonLink(plan.name, "10", 0)), \
+                            patch.object(module, "synchronize_person_rest", return_value=(0, 0, 0)), \
+                            patch.object(module, "mark_monthly_base_row", return_value="old-row"), \
                             patch.object(module, "fill_monthly_base_row", return_value=1) as fill, \
                             patch.object(module, "click_person_row_save") as save, \
+                            patch.object(module, "verify_saved_monthly_base"), \
                             patch.object(module, "quit_driver"):
                         result = module.submit_monthly_base_entries(
                             "test25", "fake", "25", False,
                             expected_roc_year=115, expected_month=9,
                         )
-                    self.assertIn("已填入 1 格並個人儲存", result)
+                    self.assertIn("假別與上班日休息時間已核對", result)
                     self.assertEqual(events.count("browser_created"), 1)
                     self.assertEqual(events.count("accept_notice"), 0 if auto_dismissed else 1)
                     self.assertIn("page_ready", events)
@@ -7879,7 +8342,7 @@ class RestMonthlyServiceTests(unittest.TestCase):
         browser_started = threading.Event()
         events: list[str] = []
         driver = SimpleNamespace()
-        plan = module.MonthlyBasePlan(115, 8, "10", "測試人員", {1: "日"})
+        plan = module.MonthlyBasePlan(115, 8, "10", "測試人員", dict.fromkeys(range(1, 32), "○"))
 
         def fetch_plan(*_args, **_kwargs):
             source_started.set()
@@ -7901,8 +8364,7 @@ class RestMonthlyServiceTests(unittest.TestCase):
                 patch.object(module, "build_initialized_driver", side_effect=build_driver), \
                 patch.object(module, "select_base_month"), \
                 patch.object(module, "wait_for_person_name_row"), \
-                patch.object(module, "fill_monthly_base_row", return_value=1), \
-                patch.object(module, "click_person_row_save"), \
+                patch.object(module, "read_monthly_base_row", return_value=plan.day_symbols), \
                 patch.object(module, "quit_driver"):
             result = module.submit_monthly_base_entries(
                 "user10",
@@ -7915,7 +8377,7 @@ class RestMonthlyServiceTests(unittest.TestCase):
                 expected_month=8,
             )
 
-        self.assertEqual(result, "完成：115年08月 測試人員 已填入 1 格並個人儲存。")
+        self.assertEqual(result, "完成：115年08月 測試人員 的假別與上班日休息時間已核對。")
         self.assertEqual(events, ["browser_started", "source_done"])
         self.assertTrue(any("同步" in message for message in progress))
 
@@ -7983,7 +8445,7 @@ class RestMonthlyServiceTests(unittest.TestCase):
 
         payloads: list[dict[str, str]] = []
         driver = SimpleNamespace(
-            execute_script=lambda _script, _name, payload: payloads.append(payload) or {"missing": []}
+            execute_script=lambda _script, _name, payload, _days: payloads.append(payload) or {"missing": []}
         )
 
         filled = module.fill_monthly_base_row(driver, plan.name, plan.day_symbols, 1)
@@ -9605,6 +10067,35 @@ class ScheduleRepositoryTests(unittest.TestCase):
                 from datetime import timedelta
                 self.assertEqual(identity["shift_start"], f"{base.isoformat()}T22:00:00")
                 self.assertEqual(identity["shift_end"], f"{(base + timedelta(days=1)).isoformat()}T08:00:00")
+
+    def test_duty_report_officer_uses_named_roles_and_attendance_for_the_requested_day(self):
+        from app_core.schedule_repository import ScheduleRepository
+
+        with tempfile.TemporaryDirectory() as directory:
+            repository = ScheduleRepository(Path(directory))
+            day = self.duty_day("1151021")
+            day["staff"] = {
+                "07": {"role": "小隊長", "name": "小隊甲"},
+                "3": {"role": "小隊長", "name": "小隊乙"},
+                "2": {"role": "隊員", "name": "一般隊員"},
+                "9": {"role": "分隊長", "name": "分隊甲"},
+            }
+            day["summary"] = {"在勤": ["2", "7", "3", "9"]}
+            self.write_duty_cache(repository, "1151020", tomorrow=day)
+            self.assertEqual(repository.duty_report_officer("1151021"), "小隊長小隊乙")
+
+            day["summary"] = {"在勤": ["2", "7"]}
+            self.write_duty_cache(repository, "1151021", today=day)
+            self.assertEqual(repository.duty_report_officer("1151021"), "小隊長小隊甲")
+
+            day["summary"] = {"在勤": ["2"]}
+            self.write_duty_cache(repository, "1151021", today=day)
+            self.assertEqual(repository.duty_report_officer("1151021"), "分隊長分隊甲")
+
+            day["summary"] = {"輪休": ["7"]}
+            self.write_duty_cache(repository, "1151021", today=day)
+            self.assertEqual(repository.duty_report_officer("1151021"), "")
+            self.assertEqual(repository.duty_report_officer("1151022"), "")
 
     def test_current_duty_identity_changes_person_at_eight_with_same_number(self):
         from datetime import datetime
@@ -14566,7 +15057,17 @@ class QtShellTests(unittest.TestCase):
             original_config = service.config_path.read_bytes()
             session = SessionState()
             session.session = LoginSession("10", "fixture-user", "fixture-password", verified=True)
-            controller = DutySheetController(session, service)
+            from app_core.schedule_repository import ScheduleRepository
+            repository = ScheduleRepository(root_dir / "runtime_outputs")
+            current_day = repository.schedule_path("1151029")
+            current_day.parent.mkdir(parents=True)
+            current_day.write_text(json.dumps({
+                "target_date": "1151029", "today": {
+                    "roc_date": "1151029", "staff_complete": True, "summary": {"在勤": ["03"]},
+                    "staff": {"3": {"name": "當班隊長", "role": "小隊長"}},
+                },
+            }), encoding="utf-8")
+            controller = DutySheetController(session, service, schedule_repository=repository)
             controller.loadDefaults()
             QQuickStyle.setStyle("Basic")
             engine = QQmlEngine()
@@ -14669,7 +15170,10 @@ ApplicationWindow {
                 entrypoint = project_dir / LEGACY_SCRIPT_NAME
                 original_is_file = Path.is_file
                 # The final legacy entrypoint is a replacement; no Python script is created.
-                with patch.object(Path, "is_file", lambda path: path == entrypoint or original_is_file(path)):
+                with (
+                    patch.object(Path, "is_file", lambda path: path == entrypoint or original_is_file(path)),
+                    patch("qt_app.controllers.duty_sheet_controller.business_roc_date", return_value="1151029"),
+                ):
                     self.assertTrue(QMetaObject.invokeMethod(accept, "clicked", Qt.DirectConnection))
                     for _ in range(100):
                         QTest.qWait(10)
@@ -14683,6 +15187,14 @@ ApplicationWindow {
                 self.assertEqual(set(calls[0]["cars"]), {"attack", "stop", "amb1", "amb2", "workbook_path"})
                 self.assertEqual(saved_cars, [calls[0]["cars"]])
                 self.assertEqual(controller.statusText, "勤務表已登打完成：1151030")
+                expected_report = (
+                    "新坡分隊\n10/30任務編組表，已由小隊長當班隊長登打完成。\n"
+                    "勤務分配表已由小隊長當班隊長檢查確認無缺失。"
+                )
+                self.assertEqual(find("dutySheetCompletionReportText").property("text"), expected_report)
+                with patch("qt_app.controllers.duty_sheet_controller.QGuiApplication") as gui:
+                    click("copyDutySheetCompletionReport")
+                    gui.clipboard.return_value.setText.assert_called_once_with(expected_report)
                 service.save_personnel_deduction("23", "2026/10/30", "2026/10/30", "<b>訓練</b>" * 160)
                 click("dutySheetRunButton")
                 scroll = find("dutySheetConfirmationScroll")
@@ -16337,6 +16849,7 @@ ApplicationWindow {
                 "ErrorDetailDialog 1.0 ErrorDetailDialog.qml",
                 "UpdateProgressWindow 1.0 UpdateProgressWindow.qml",
                 "UpdateHistoryDialog 1.0 UpdateHistoryDialog.qml",
+                "AlarmWindows 1.0 AlarmWindows.qml",
             ],
         )
         self.assertIn('import "dialogs"', qml)
@@ -17696,7 +18209,10 @@ ApplicationWindow {
         ):
             self.assertNotIn(unauthorized, panel)
         self.assertIn("ToolPanelHeader {", panel)
-        self.assertEqual(panel.count("ToolFormCard {"), 3)
+        settings, completion = panel.split('objectName: "dutySheetStatusBar"', 1)
+        self.assertEqual(settings.count("ToolFormCard {"), 3)
+        self.assertEqual(completion.count("ToolFormCard {"), 1)
+        self.assertLess(completion.index('text: "群組回報"'), completion.index('objectName: "dutySheetRunButton"'))
         self.assertLess(panel.index('text: "來源檔案及日期設定"'), panel.index('text: "主力車設定"'))
         self.assertLess(panel.index('text: "主力車設定"'), panel.index('text: "扣除人力情形"'))
         self.assertNotIn('objectName: "dutySheetCloseButton"', panel)
@@ -34031,6 +34547,202 @@ class SavedLoginPersistenceTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), original)
         self.assertEqual(controller.savedAccountsModel.rowCount(), 1)
         self.assertIn("本機帳密未儲存", controller.loginStatus)
+
+
+class SharedAlarmTests(unittest.TestCase):
+    def setUp(self):
+        from datetime import datetime
+        from PySide6.QtWidgets import QApplication
+        from qt_app.controllers.alarm_controller import AlarmController
+
+        self.app = QApplication.instance() or QApplication(["alarm-test"])
+        self.root = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = Path(self.root) / "local_data" / "DutyAutomation" / "alarms.json"
+        self.clock = datetime(2026, 12, 4, 15, 0)
+        self.active_user = "first"
+        self.create = AlarmController
+
+    def controller(self, user):
+        controller = self.create(
+            self.path, Path(self.root) / "test.wav",
+            clock=lambda: self.clock, active_console=lambda: self.active_user == user,
+        )
+        self.addCleanup(controller.shutdown)
+        controller.poll()
+        return controller
+
+    def test_unacknowledged_alarm_follows_active_windows_user_and_survives_restart(self):
+        from datetime import datetime
+
+        first = self.controller("first")
+        second = self.controller("second")
+        self.assertTrue(first.saveAlarm("", "15:01", "交接檢查", []))
+        self.assertEqual(first.pendingAlarm, {})
+        self.clock = datetime(2026, 12, 4, 15, 12)
+        first.poll()
+        second.poll()
+        self.assertEqual(first.pendingAlarm["text"], "交接檢查")
+        self.assertEqual(second.pendingAlarm, {})
+
+        self.active_user = "second"
+        first.poll()
+        second.poll()
+        self.assertEqual(first.pendingAlarm, {})
+        self.assertEqual(second.pendingAlarm["text"], "交接檢查")
+        self.assertFalse(first.acknowledgeAlarm(second.pendingAlarm["id"]))
+        self.assertTrue(second.acknowledgeAlarm(second.pendingAlarm["id"]))
+        restarted = self.controller("second")
+        self.assertEqual(restarted.pendingAlarm, {})
+        self.assertEqual(restarted.alarms, [])
+
+    def test_weekly_alarm_queues_with_one_time_alarm_and_advances_after_ack(self):
+        from datetime import datetime
+
+        controller = self.controller("first")
+        self.assertTrue(controller.saveAlarm("", "15:01", "週五、週一", [4, 0]))
+        self.assertTrue(controller.saveAlarm("", "15:01", "只響一次", []))
+        first_id, second_id = (alarm["id"] for alarm in controller.alarms)
+        self.clock = datetime(2026, 12, 4, 15, 1)
+        controller.poll()
+        self.assertEqual(controller.pendingCount, 2)
+        self.assertFalse(controller.removeAlarm(first_id))
+        self.assertTrue(controller.acknowledgeAlarm(first_id))
+        self.assertEqual(controller.pendingAlarm["id"], second_id)
+        self.assertTrue(controller.acknowledgeAlarm(second_id))
+        self.assertEqual(controller.pendingAlarm, {})
+        self.assertEqual(controller.alarms[0]["nextDue"], "2026/12/07 15:01")
+        self.clock = datetime(2026, 12, 11, 15, 2)
+        controller.poll()
+        self.assertEqual(controller.pendingCount, 1)
+        self.assertTrue(controller.acknowledgeAlarm(first_id))
+        self.assertEqual(controller.alarms[0]["nextDue"], "2026/12/14 15:01")
+
+    def test_edit_delete_validate_and_leave_damaged_shared_file_intact(self):
+        controller = self.controller("first")
+        self.assertFalse(controller.saveAlarm("", "25:00", "無效時間", []))
+        self.assertFalse(controller.saveAlarm("", "15:10", "  ", []))
+        self.assertFalse(controller.saveAlarm("", "15:10", "無效星期", [7]))
+        self.assertTrue(controller.saveAlarm("", "15:10", "新建", []))
+        alarm_id = controller.alarms[0]["id"]
+        self.assertTrue(controller.saveAlarm(alarm_id, "14:10", "更新", []))
+        self.assertEqual(controller.alarms[0]["nextDue"], "2026/12/05 14:10")
+        self.assertTrue(controller.removeAlarm(alarm_id))
+        self.assertEqual(controller.alarms, [])
+
+        self.path.write_bytes(b"damaged")
+        controller.poll()
+        self.assertIn("讀取", controller.storageMessage)
+        self.assertFalse(controller.saveAlarm("", "15:10", "保留原資料", []))
+        self.assertEqual(self.path.read_bytes(), b"damaged")
+
+    def test_alarm_ringtone_loops_and_only_stops_after_acknowledgement(self):
+        from datetime import datetime
+        from PySide6.QtMultimedia import QSoundEffect
+        import wave
+
+        asset = PACKAGE_ROOT / "qt_app" / "assets" / "alarm-soft-electric-bell.wav"
+        with wave.open(str(asset), "rb") as recording:
+            self.assertEqual((recording.getsampwidth(), recording.getframerate()), (2, 44100))
+            self.assertGreater(recording.getnframes(), 5 * recording.getframerate())
+
+        with patch("qt_app.controllers.alarm_controller.QSoundEffect") as effect:
+            effect.Infinite = QSoundEffect.Infinite
+            effect.Status = QSoundEffect.Status
+            sound = effect.return_value
+            sound.status.return_value = QSoundEffect.Status.Ready
+            sound.isPlaying.return_value = False
+            controller = self.create(
+                self.path, asset, clock=lambda: self.clock, active_console=lambda: True,
+            )
+            self.addCleanup(controller.shutdown)
+            self.assertTrue(controller.saveAlarm("", "15:01", "第一則", []))
+            self.assertTrue(controller.saveAlarm("", "15:01", "第二則", []))
+            self.clock = datetime(2026, 12, 4, 15, 1)
+            controller.poll()
+            sound.setLoopCount.assert_called_once_with(QSoundEffect.Infinite.value)
+            self.assertEqual(sound.setSource.call_args.args[0].toLocalFile(), asset.as_posix())
+            sound.play.assert_called_once()
+            sound.isPlaying.return_value = True
+            self.assertTrue(controller.acknowledgeAlarm(controller.pendingAlarm["id"]))
+            sound.play.assert_called_once()
+            sound.stop.assert_not_called()
+            self.assertTrue(controller.acknowledgeAlarm(controller.pendingAlarm["id"]))
+            sound.stop.assert_called_once()
+
+    def test_qml_status_menu_saves_a_weekday_and_opens_topmost_reminder(self):
+        from datetime import datetime
+        from PySide6.QtCore import QMetaObject, QObject, Qt
+        from PySide6.QtTest import QTest
+        from app_core.session import LoginSession
+        from qt_app.main import STARTUP_SMOKE_ARG, cleanup_acceptance_directory, create_app_controller, create_engine
+
+        alarm = self.controller("first")
+        controller = create_app_controller([STARTUP_SMOKE_ARG])
+        controller._alarm_controller = alarm
+        engine = create_engine(controller)
+        root = engine.rootObjects()[0]
+        try:
+            settings = root.findChild(QObject, "alarmSettingsWindow")
+            reminder = root.findChild(QObject, "alarmReminderWindow")
+            attempt = controller._session_state.begin_login()
+            controller._session_state.complete_login(
+                attempt, LoginSession("10", "acceptance-user", "fixture", verified=True)
+            )
+            controller.sessionController.sessionChanged.emit()
+            QTest.qWait(25)
+
+            button = root.findChild(QObject, "smallToolsButton")
+            menu = root.findChild(QObject, "smallToolsMenu")
+            self.assertTrue(button.property("visible"))
+            self.assertTrue(button.property("enabled"))
+            self.assertTrue(QMetaObject.invokeMethod(button, "click"))
+            self.assertTrue(menu.property("visible"))
+            item = root.findChild(QObject, "alarmSettingsMenuItem")
+            self.assertTrue(QMetaObject.invokeMethod(item, "triggered"))
+            QTest.qWait(25)
+            self.assertTrue(settings.property("visible"))
+
+            settings.findChild(QObject, "alarmTimeField").setProperty("text", "15:01")
+            settings.findChild(QObject, "alarmReminderField").setProperty("text", "測試鬧鐘 <第一則>")
+            items = [settings.contentItem()]
+            while items:
+                weekday = items.pop()
+                if weekday.objectName() == "alarmWeekday4":
+                    break
+                items.extend(weekday.childItems())
+            else:
+                self.fail("找不到週五核取方塊")
+            self.assertTrue(QMetaObject.invokeMethod(weekday, "click"))
+            self.assertTrue(QMetaObject.invokeMethod(settings.findChild(QObject, "saveAlarmButton"), "click"))
+            self.assertEqual(alarm.alarms[0]["days"], [4])
+            self.assertEqual(settings.findChild(QObject, "sharedAlarmList").property("count"), 1)
+            settings.hide()
+
+            self.clock = datetime(2026, 12, 4, 15, 1)
+            root.hide()
+            alarm.poll()
+            QTest.qWait(25)
+            self.assertTrue(reminder.isVisible())
+            self.assertTrue(reminder.flags() & Qt.WindowType.WindowStaysOnTopHint)
+            self.assertFalse(reminder.close())
+            self.assertTrue(reminder.isVisible())
+            self.assertEqual(reminder.findChild(QObject, "firingAlarmText").property("text"), "測試鬧鐘 <第一則>")
+            self.assertTrue(QMetaObject.invokeMethod(reminder.findChild(QObject, "acknowledgeAlarmButton"), "click"))
+            self.assertFalse(reminder.isVisible())
+            self.assertEqual(alarm.alarms[0]["nextDue"], "2026/12/11 15:01")
+
+            self.clock = datetime(2026, 12, 11, 15, 1)
+            alarm.poll()
+            old_record = self.path.read_bytes()
+            self.assertTrue(reminder.isVisible())
+            controller.trayController.setStopGuard(lambda: "")
+            controller.trayController.requestQuit()
+            self.assertFalse(reminder.isVisible())
+            self.assertEqual(self.path.read_bytes(), old_record)
+        finally:
+            controller.shutdown()
+            root.close()
+            cleanup_acceptance_directory(controller)
 
 
 if __name__ == "__main__":

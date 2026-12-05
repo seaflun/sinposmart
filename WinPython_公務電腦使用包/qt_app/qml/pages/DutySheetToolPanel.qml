@@ -676,6 +676,47 @@ ToolSidePanel {
                 dutySheetDialog.hostWindow.showErrorDetails("勤務表登打錯誤", message)
             }
         }
+        ToolFormCard {
+            visible: dutySheetDialog.controller.completionReport.length > 0
+                     || dutySheetDialog.controller.completionReportPending
+
+            ColumnLayout {
+                anchors.fill: parent
+
+                ToolSectionTitle {
+                    text: "群組回報"
+                }
+
+                Label {
+                    objectName: "dutySheetCompletionReportText"
+                    Layout.fillWidth: true
+                    text: dutySheetDialog.controller.completionReport
+                    textFormat: Text.PlainText
+                    color: window.ink
+                    font.pixelSize: Design.bodySize
+                    wrapMode: Text.Wrap
+                    visible: text.length > 0
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    text: dutySheetDialog.controller.completionReportPending
+                          ? "無法確認當天幹部。請更新當日勤務資料後重新開啟此面板。"
+                          : "請幹部核對後再貼到值班台群組。"
+                    color: window.muted
+                    font.pixelSize: Design.captionSize
+                    wrapMode: Text.Wrap
+                }
+
+                AppleButton {
+                    objectName: "copyDutySheetCompletionReport"
+                    Layout.alignment: Qt.AlignRight
+                    text: "複製回報"
+                    visible: dutySheetDialog.controller.completionReport.length > 0
+                    onClicked: dutySheetDialog.controller.copyCompletionReport()
+                }
+            }
+        }
         ToolRunButton {
             objectName: "dutySheetRunButton"
             Layout.fillWidth: true

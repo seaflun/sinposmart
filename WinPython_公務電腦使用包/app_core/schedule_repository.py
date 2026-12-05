@@ -160,12 +160,13 @@ class ScheduleRepository:
     def load_current(self, now: datetime | None = None) -> ScheduleSnapshot:
         return self.load_for_date(business_roc_date(now))
 
-    def current_duty_identity(self, now: datetime | None = None) -> dict | None:
-        """Identify one current person from a complete, date-matched saved duty sheet."""
-
-        current = now or datetime.now()
-        target = business_roc_date(current)
-        base = datetime(int(target[:3]) + 1911, int(target[3:5]), int(target[5:]))
+    def _official_duty_day(self, target: str) -> dict | None:
+        if not re.fullmatch(r"[0-9]{7}", target):
+            return None
+        try:
+            base = datetime(int(target[:3]) + 1911, int(target[3:5]), int(target[5:]))
+        except ValueError:
+            return None
         path = self.schedule_path(target)
         try:
             if path.is_file():
@@ -182,6 +183,44 @@ class ScheduleRepository:
         if (not isinstance(day, dict) or day.get("roc_date") != target
                 or day.get("staff_complete") is not True):
             return None
+        return day
+
+    def duty_report_officer(self, target: str) -> str:
+        """Choose an on-duty squad leader, or the station chief, from the formal duty roster."""
+        day = self._official_duty_day(target)
+        if day is None:
+            return ""
+        staff, summary = day.get("staff"), day.get("summary")
+        attendance = summary.get("在勤") if isinstance(summary, dict) else None
+        if not isinstance(staff, dict) or not isinstance(attendance, list):
+            return ""
+        if any(not re.fullmatch(r"[0-9]{1,4}", str(number).strip()) for number in attendance):
+            return ""
+        on_duty = {int(str(number).strip()) for number in attendance}
+        squad_leaders, station_chiefs = [], []
+        for actor, member in staff.items():
+            if not re.fullmatch(r"[0-9]{1,4}", actor) or not isinstance(member, dict):
+                continue
+            name, title = member.get("name"), member.get("role")
+            if not isinstance(name, str) or not name.strip() or not isinstance(title, str):
+                continue
+            number = int(actor)
+            if title.strip() == "小隊長" and number in on_duty:
+                squad_leaders.append((number, f"小隊長{name.strip()}"))
+            elif title.strip() == "分隊長":
+                station_chiefs.append((number, f"分隊長{name.strip()}"))
+        candidates = squad_leaders or station_chiefs
+        return min(candidates)[1] if candidates else ""
+
+    def current_duty_identity(self, now: datetime | None = None) -> dict | None:
+        """Identify one current person from a complete, date-matched saved duty sheet."""
+
+        current = now or datetime.now()
+        target = business_roc_date(current)
+        day = self._official_duty_day(target)
+        if day is None:
+            return None
+        base = datetime(int(target[:3]) + 1911, int(target[3:5]), int(target[5:]))
         staff, rows = day.get("staff"), day.get("rows")
         if not isinstance(staff, dict) or not isinstance(rows, list):
             return None

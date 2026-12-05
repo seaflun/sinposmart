@@ -72,6 +72,7 @@ from qt_app.controllers.tool_controller import ToolController
 from qt_app.controllers.tray_controller import TrayController
 from qt_app.controllers.update_controller import UpdateController
 from qt_app.controllers.work_log_settings_controller import WorkLogSettingsController
+from qt_app.controllers.alarm_controller import AlarmController
 from qt_app.controllers.notice_collection_controller import NoticeCollectionController
 from qt_app.workers.operational_sync_worker import OperationalSyncWorker
 from qt_app.workers.schedule_capture_worker import ScheduleCaptureWorker
@@ -143,6 +144,12 @@ class AppController(QObject):
             parent=self,
         )
         package_root = Path(__file__).resolve().parents[2]
+        self._alarm_controller = AlarmController(
+            package_root.parent / "local_data" / "DutyAutomation" / "alarms.json",
+            package_root / "qt_app" / "assets" / "alarm-soft-electric-bell.wav",
+            enabled=not self._read_only_acceptance,
+            parent=self,
+        )
         self._rescue_desk_controller = RescueDeskController.for_public_pc(
             lambda: (
                 self._session_controller.isLoggedIn
@@ -206,6 +213,7 @@ class AppController(QObject):
             duty_sheet_service or DutySheetService(package_root),
             self,
             read_only_acceptance=self._read_only_acceptance,
+            schedule_repository=self._schedule_repository,
         )
         self._rest_monthly_controller = RestMonthlyController(
             self._session_state,
@@ -467,6 +475,7 @@ class AppController(QObject):
         self._duty_execution_controller.submissionCancelled.connect(self._background_manual_submission_cancelled)
         self._duty_execution_controller.stateChanged.connect(self._finish_pending_logout)
         self._tray_controller.setStopGuard(self._stop_block_reason)
+        self._tray_controller.stateChanged.connect(self._stop_alarms_on_quit)
         self._update_controller.setStopGuard(self._stop_block_reason)
         self._heartbeat_stopped = False
         self._heartbeat_reporter = None
@@ -577,6 +586,10 @@ class AppController(QObject):
     @Property(QObject, constant=True)
     def workLogSettingsController(self) -> WorkLogSettingsController:
         return self._work_log_settings_controller
+
+    @Property(QObject, constant=True)
+    def alarmController(self) -> AlarmController:
+        return self._alarm_controller
 
     @Property(QObject, constant=True)
     def noticeCollectionController(self) -> NoticeCollectionController:
@@ -734,6 +747,7 @@ class AppController(QObject):
         if pending:
             self._update_controller.report_shutdown_wait(pending)
             return "busy"
+        self._alarm_controller.shutdown()
         self._update_shutdown_prepared = True
         return "ready"
 
@@ -3806,8 +3820,13 @@ class AppController(QObject):
         self._background_manual_workers.clear()
         self._sync_background_return_status()
 
+    def _stop_alarms_on_quit(self) -> None:
+        if self._tray_controller.quitRequested:
+            self._alarm_controller.shutdown()
+
     @Slot()
     def shutdown(self) -> None:
+        self._alarm_controller.shutdown()
         self._login_failure_exit_timer.stop()
         if not self._heartbeat_stopped:
             self._heartbeat_timer.stop()
