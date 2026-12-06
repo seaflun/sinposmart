@@ -5788,6 +5788,54 @@ try {
             [("04:00", "出", "休息後退勤", "休息後退勤", 1)],
         )
 
+    def test_cross_fire_day_rest_ending_at_1000_returns_once_on_the_new_date(self) -> None:
+        module = duty_rehearsal_module()
+        previous = module.DutySheet(roc_date="1150627", rows=[
+            module.DutyRow("06-08", {"值班": ["8"], "休息": ["19"]}),
+            module.DutyRow("08-10", {"值班": ["8"], "休息": ["19"]}),
+            module.DutyRow("10-12", {"值班": ["8"], "備勤": ["19"]}),
+            module.DutyRow("22-24", {"值班": ["8"], "備勤": ["19"]}),
+        ])
+        following = module.DutySheet(roc_date="1150628", rows=[
+            module.DutyRow("08-10", {"值班": ["12"], "休息": ["19"]}),
+            module.DutyRow("10-12", {"值班": ["17"], "備勤": ["19"]}),
+        ])
+        first_plan = module.planned_actions(previous, None, [], module.parse_roc_date(previous.roc_date), [], following)
+        next_plan = module.planned_actions(following, previous, [], module.parse_roc_date(following.roc_date))
+        reasons = {"休息", "休息返隊", "休息後退勤", "退勤"}
+
+        def morning_entries(plan, offset):
+            return [
+                action for action in plan
+                if action.target == "19" and action.date_offset == offset
+                and action.fields.get("領用事由及地點") in reasons
+            ]
+
+        departure, preview_return = morning_entries(first_plan, 1)
+        current_return, = morning_entries(next_plan, 0)
+        self.assertEqual(
+            [(action.time, action.fields["領用事由及地點"], action.actor)
+             for action in (departure, preview_return, current_return)],
+            [("06:00", "休息", "8"), ("10:00", "休息返隊", "12"), ("10:00", "休息返隊", "12")],
+        )
+        self.assertEqual(preview_return.duplicate_key, current_return.duplicate_key)
+        self.assertEqual(departure.return_pair_key, preview_return.return_pair_key)
+        self.assertEqual(preview_return.return_pair_key, current_return.return_pair_key)
+
+    def test_rest_ending_before_fire_day_boundary_keeps_separate_0800_checkout(self) -> None:
+        module = duty_rehearsal_module()
+        yesterday = module.DutySheet(roc_date="1150627", rows=[
+            module.DutyRow("06-07", {"值班": ["8"], "休息": ["19"]}),
+            module.DutyRow("07-08", {"值班": ["8"], "備勤": ["19"]}),
+            module.DutyRow("22-24", {"值班": ["8"], "備勤": ["19"]}),
+        ])
+        today = module.DutySheet(roc_date="1150628", rows=[module.DutyRow("08-10", {"值班": ["12"]})])
+        actions = module.planned_actions(today, yesterday, [], module.parse_roc_date(today.roc_date))
+        self.assertEqual(
+            [(action.time, action.fields["領用事由及地點"]) for action in actions if action.target == "19"],
+            [("08:00", "退勤")],
+        )
+
     def test_next_morning_0608_rest_checkout_is_not_duplicated_by_tomorrow_preview(self) -> None:
         module = duty_rehearsal_module()
         duty = "\u503c\u73ed"

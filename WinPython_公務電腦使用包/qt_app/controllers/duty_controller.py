@@ -29,6 +29,7 @@ from app_core.duty_task_projection import (
     is_external_or_rest_entry,
     is_external_or_rest_return,
     next_duty_task_text,
+    parse_roc_date,
     project_audit_tasks,
     project_duty_tasks,
     select_due_existing_task_indices,
@@ -46,6 +47,8 @@ from qt_app.workers.schedule_capture_worker import ScheduleCaptureWorker
 
 ACTUAL_HANDOFF_RETENTION = timedelta(hours=36)
 HANDOFF_BROWSER_PREWARM_WINDOW = timedelta(minutes=1)
+
+QueueActionKey = tuple[str] | tuple[datetime, str, str]
 
 
 class DutyController(QObject):
@@ -607,6 +610,8 @@ class DutyController(QObject):
             "請確認人員已返隊。確認後將以目前時間手動登打下列暫停項目：\n"
             f"{summaries}"
         )
+        if any(self._is_rest_checkout(self._actions[index]) for index in indices):
+            self._external_return_confirmation_summary += "\n已到排定休息結束時間的項目會以「退勤」登打。"
         self.scheduleChanged.emit()
         self.externalReturnManualSubmissionConfirmationRequested.emit()
 
@@ -2172,7 +2177,7 @@ class DutyController(QObject):
             status,
             completion_key=completion_key,
         )
-        action_index = self._queue_component_action_index(queue_id, action, completion_key)
+        action_index = self._queue_component_action_index(queue_id, action, completion_key, record)
         if record is not None and action_index is not None and status in ("submitted", "skipped_duplicate"):
             # Resolving the last component removes the queue before its next refresh.
             self._executed_indices.add(action_index)
@@ -2223,7 +2228,7 @@ class DutyController(QObject):
             )
         else:
             record = self._unreturned_return_queue.defer(queue_id, self._actor_no)
-        action_index = self._queue_component_action_index(queue_id, action, completion_key)
+        action_index = self._queue_component_action_index(queue_id, action, completion_key, record)
         if action_index is not None and message:
             self._task_errors[action_index] = str(message).strip()
         if record is not None:
@@ -2306,12 +2311,16 @@ class DutyController(QObject):
                 if isinstance(comparison, Mapping)
                 else ""
             )
+            action = self._actions[action_index]
+            rest_end = self._queued_rest_checkout_end_at(action, self._target_date_text)
+            if rest_end is not None:
+                action = {**action, "rest_checkout_end_at": rest_end.isoformat(timespec="minutes")}
             record, created = self._unreturned_return_queue.pause(
-                self._actions[action_index],
+                action,
                 self._schedule_data,
                 owner_actor_no=self._actor_no,
                 unreturned_entry_at=unreturned_entry_at,
-                unreturned_actor_no=str(self._actions[action_index].get("target") or ""),
+                unreturned_actor_no=str(action.get("target") or ""),
             )
             self._external_return_queue_ids_by_action_index[action_index] = str(record["queue_id"])
             self._retry_after[action_index] = datetime.now() + timedelta(minutes=5)
@@ -2602,19 +2611,19 @@ class DutyController(QObject):
             self._auto_logout_successor_actor_no = self._successor_actor_no_for_auto_logout(
                 self._auto_logout_handoff_at
             )
-        if target_date_changed:
-            self._manual_departure_pair_keys.clear()
-            self._background_manual_departure_pair_keys.clear()
-            self._completed_return_pair_keys.clear()
-        else:
-            current_pair_keys = {
-                action_return_pair_key(action)
-                for action in self._actions
-                if action_return_pair_key(action)
-            }
-            self._manual_departure_pair_keys.intersection_update(current_pair_keys)
-            self._background_manual_departure_pair_keys.intersection_update(current_pair_keys)
-            self._completed_return_pair_keys.intersection_update(current_pair_keys)
+        # At rollover, preserve an already verified departure only for a rest return carried into the new day.
+        current_pair_keys = {
+            action_return_pair_key(action)
+            for action in self._actions
+            if action_return_pair_key(action)
+            and (
+                not target_date_changed
+                or (action.get("source") == "休息結束" and not action.get("date_offset"))
+            )
+        }
+        self._manual_departure_pair_keys.intersection_update(current_pair_keys)
+        self._background_manual_departure_pair_keys.intersection_update(current_pair_keys)
+        self._completed_return_pair_keys.intersection_update(current_pair_keys)
         self._save_manual_departure_pair_keys()
         if not same_schedule_date:
             self._pending_manual_indices.clear()
@@ -3125,6 +3134,73 @@ class DutyController(QObject):
                     }
                     candidate["_actual_handoff_adjusted"] = True
 
+    def _duty_sheet_for_date(self, roc_date: str) -> Mapping[str, Any]:
+        for key in ("yesterday", "today", "tomorrow"):
+            day = self._schedule_data.get(key)
+            if isinstance(day, Mapping) and str(day.get("roc_date") or "") == roc_date:
+                return day
+        return {}
+
+    def _scheduled_on_duty(self, target: str, roc_date: str) -> bool:
+        from duty_rehearsal import is_active_checkout_column
+
+        day = self._duty_sheet_for_date(roc_date)
+        rows = day.get("rows")
+        if isinstance(rows, list) and rows:
+            for row in rows:
+                columns = row.get("columns") if isinstance(row, Mapping) else None
+                if isinstance(columns, Mapping) and any(
+                    target in values for name, values in columns.items()
+                    if is_active_checkout_column(name) and isinstance(values, list)
+                ):
+                    return True
+            return False
+        summary = day.get("summary")
+        on_duty = summary.get("在勤") if isinstance(summary, Mapping) else None
+        return isinstance(on_duty, list) and target in on_duty
+
+    def _queued_rest_checkout_end_at(self, action: Mapping[str, Any], source_date: str) -> datetime | None:
+        if not self._is_rest_checkout(action):
+            return None
+        try:
+            parse_roc_date(source_date)
+            start_at = action_datetime(action, source_date)
+        except (TypeError, ValueError):
+            return None
+        saved_end = self._parse_actual_handoff_time(action.get("rest_checkout_end_at"))
+        if saved_end is not None and saved_end > start_at:
+            return saved_end
+
+        # Older queue records have no end time. Read the actual dated rest block from the loaded schedule.
+        from duty_rehearsal import slot_end, slot_start
+
+        target = str(action.get("target") or "")
+        if not target:
+            return None
+        at = start_at
+        while True:
+            rows = self._duty_sheet_for_date(business_roc_date(at)).get("rows")
+            if not isinstance(rows, list):
+                return None
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                slot = str(row.get("slot") or "")
+                start, end = slot_start(slot), slot_end(slot)
+                if start is None or end is None or not start <= at.hour < end:
+                    continue
+                columns = row.get("columns", {})
+                rest = columns.get("休息", []) if isinstance(columns, Mapping) else None
+                if not isinstance(rest, list):
+                    return None
+                if target not in rest:
+                    return at if at > start_at else None
+                boundary = min(end, 8) if at.hour < 8 else end
+                at = at.replace(minute=0, second=0, microsecond=0) + timedelta(hours=boundary - at.hour)
+                break
+            else:
+                return None
+
     def _queue_submission_requests(
         self,
         user_id: str,
@@ -3139,11 +3215,26 @@ class DutyController(QObject):
         if record.get("record_type") == "handoff_group":
             record = self._unreturned_return_queue.begin_handoff_attempt(queue_id, submit_at) or record
         attempted_at = self._parse_actual_handoff_time(record.get("handoff_attempt_at"))
+        source_date = str(record.get("source_target_date") or "")
         for original_action in self._unreturned_return_queue.incomplete_actions(record):
             handoff_at = self._parse_actual_handoff_time(original_action.get("_bridge_handoff_at"))
-            action = self._stamped_submission_action(original_action, handoff_at or attempted_at or submit_at)
+            write_at = handoff_at or attempted_at or submit_at
+            action = self._stamped_submission_action(original_action, write_at)
             if action is None:
                 continue
+            if self._is_rest_checkout(original_action) and source_date:
+                cutoff = action_datetime(original_action, source_date).replace(hour=8, minute=0)
+                rest_end = self._queued_rest_checkout_end_at(original_action, source_date)
+                if (rest_end is not None and rest_end != cutoff) or self._scheduled_on_duty(
+                    str(original_action.get("target") or ""), business_roc_date(cutoff),
+                ):
+                    self.handle_external_return_queue_failure(
+                        queue_id, original_action, "班表已不符合休息後退勤，請依排定時間登打。",
+                        trigger_type=trigger_type, error_code="unreturned_evidence_invalid",
+                    )
+                    continue
+                if rest_end is not None and write_at >= rest_end:
+                    action["fields"]["領用事由及地點"] = "退勤"
             schedule_data = dict(record.get("schedule_context", {}))
             schedule_data["target_date"] = action["submit_target_date"]
             schedule_data["actions"] = [action]
@@ -3443,60 +3534,99 @@ class DutyController(QObject):
         queue_id: str,
         action: Mapping[str, Any] | None,
         completion_key: str = "",
+        record: Mapping[str, Any] | None = None,
     ) -> int | None:
         if not action:
             return None
         component_key = str(completion_key or action_completion_key(action))
+        stored_record = record or {}
+        source_date = str(stored_record.get("source_target_date") or "")
+        queue_key = next((
+            self._queue_action_key(item, source_date)
+            for item in self._unreturned_return_queue.record_actions(stored_record)
+            if action_completion_key(item) == component_key
+        ), None)
         for index in self._queue_action_indices(queue_id):
-            if action_completion_key(self._actions[index]) == component_key:
+            current_action = self._actions[index]
+            if action_completion_key(current_action) == component_key or (
+                self._queue_action_key(current_action, self._target_date_text) == queue_key
+            ):
                 return index
         return None
 
+    @staticmethod
+    def _is_checkout(action: Mapping[str, Any]) -> bool:
+        fields = action.get("fields", {})
+        return (
+            action.get("kind") == "entry_log"
+            and isinstance(fields, Mapping)
+            and fields.get("出或入") == "出"
+            and fields.get("領用事由及地點") in ("退勤", "休息後退勤")
+        )
+
+    def _is_rest_checkout(self, action: Mapping[str, Any]) -> bool:
+        return self._is_checkout(action) and action["fields"]["領用事由及地點"] == "休息後退勤"
+
+    def _queue_action_key(self, action: Mapping[str, Any], source_date: str) -> QueueActionKey:
+        # The same checkout can be generated by both sheets with different completion keys.
+        if self._is_checkout(action):
+            return (
+                action_datetime(action, source_date or self._target_date_text),
+                str(action.get("target") or ""),
+                str(action["fields"]["領用事由及地點"]),
+            )
+        return (action_completion_key(action),)
+
     def _append_active_queue_actions(self) -> None:
-        existing_keys = {action_completion_key(action) for action in self._actions}
+        existing_keys = {self._queue_action_key(action, self._target_date_text) for action in self._actions}
         for record in self._unreturned_return_queue.active_records():
             source_target_date = str(record.get("source_target_date") or "")
             if source_target_date and source_target_date > self._target_date_text:
                 continue
             for action in self._unreturned_return_queue.record_actions(record):
-                completion_key = action_completion_key(action)
-                if completion_key in existing_keys:
+                queue_key = self._queue_action_key(action, source_target_date)
+                if queue_key in existing_keys:
                     continue
+                if self._is_checkout(action) and source_target_date != self._target_date_text:
+                    try:
+                        offset = (parse_roc_date(source_target_date) - parse_roc_date(self._target_date_text)).days
+                    except ValueError:
+                        offset = 0
+                    action["date_offset"] = int(action.get("date_offset", 0) or 0) + offset
                 self._actions.append(action)
-                existing_keys.add(completion_key)
+                existing_keys.add(queue_key)
         self._schedule_data["actions"] = self._actions
 
     def _refresh_queue_action_indices(self) -> None:
-        queue_ids_by_completion_key: dict[str, str] = {}
-        completed_statuses: dict[str, str] = {}
-        pending_statuses: dict[str, str] = {}
+        queue_ids_by_key: dict[QueueActionKey, str] = {}
+        completed_statuses: dict[QueueActionKey, str] = {}
+        pending_statuses: dict[QueueActionKey, str] = {}
         for record in self._unreturned_return_queue.active_records():
-            pending_statuses.update(dict(record.get("pending_statuses", {})))
-            record_completed = {
-                str(key): str(value)
-                for key, value in dict(record.get("completed_statuses", {})).items()
-            }
+            source_target_date = str(record.get("source_target_date") or "")
+            record_pending = record.get("pending_statuses", {})
+            record_completed = record.get("completed_statuses", {})
             for action in self._unreturned_return_queue.record_actions(record):
                 completion_key = action_completion_key(action)
+                queue_key = self._queue_action_key(action, source_target_date)
                 if completion_key in record_completed:
-                    completed_statuses[completion_key] = record_completed[completion_key]
+                    completed_statuses[queue_key] = str(record_completed[completion_key])
                 else:
-                    queue_ids_by_completion_key[completion_key] = str(record.get("queue_id") or "")
+                    queue_ids_by_key[queue_key] = str(record.get("queue_id") or "")
+                    pending_statuses[queue_key] = str(record_pending.get(completion_key, ""))
+        action_keys = [self._queue_action_key(action, self._target_date_text) for action in self._actions]
         self._external_return_queue_ids_by_action_index = {
-            index: queue_ids_by_completion_key[action_completion_key(action)]
-            for index, action in enumerate(self._actions)
-            if action_completion_key(action) in queue_ids_by_completion_key
+            index: queue_ids_by_key[key] for index, key in enumerate(action_keys) if key in queue_ids_by_key
         }
         for index in self._external_return_queue_ids_by_action_index:
-            pending_status = pending_statuses.get(action_completion_key(self._actions[index]), "")
+            pending_status = pending_statuses.get(action_keys[index], "")
             self._comparisons[index] = {
                 "compare": "登打待確認" if pending_status == "review_required" else "未返隊，暫停登打",
                 "group": "paused",
                 "matched": [],
                 "recovery_status": pending_status,
             }
-        for index, action in enumerate(self._actions):
-            status = completed_statuses.get(action_completion_key(action))
+        for index, key in enumerate(action_keys):
+            status = completed_statuses.get(key)
             if not status:
                 continue
             self._executed_indices.add(index)
@@ -3563,22 +3693,26 @@ class DutyController(QObject):
                     }
 
         for record in self._unreturned_return_queue.cancelled_records():
-            if str(record.get("source_target_date") or "") != self._target_date_text:
-                continue
-            keys = {action_completion_key(action) for action in self._unreturned_return_queue.incomplete_actions(record)}
-            for index, action in enumerate(self._actions):
-                if action_completion_key(action) in keys:
+            source_target_date = str(record.get("source_target_date") or "")
+            keys = {
+                self._queue_action_key(action, source_target_date)
+                for action in self._unreturned_return_queue.incomplete_actions(record)
+                if source_target_date == self._target_date_text or self._is_checkout(action)
+            }
+            for index, key in enumerate(action_keys):
+                if key in keys:
                     self._blocked_indices.add(index)
                     self._selected_indices.discard(index)
                     self._comparisons[index] = {"compare": "已人工取消，停止重查與補登", "group": "review", "matched": [], "cancelled": True}
 
     def _mark_expired_unreturned_return(self, record: Mapping[str, Any]) -> None:
+        source_target_date = str(record.get("source_target_date") or "")
         expired_keys = {
-            action_completion_key(action)
+            self._queue_action_key(action, source_target_date)
             for action in self._unreturned_return_queue.record_actions(record)
         }
         for index, action in enumerate(self._actions):
-            if action_completion_key(action) not in expired_keys:
+            if self._queue_action_key(action, self._target_date_text) not in expired_keys:
                 continue
             self._blocked_indices.add(index)
             self._comparisons[index] = {

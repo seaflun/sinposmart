@@ -21095,6 +21095,188 @@ if return_code != 0 or loaded:
             finally:
                 controller.shutdown()
 
+    def test_rollover_reuses_paused_rest_checkout_on_its_original_date(self) -> None:
+        from datetime import datetime as RealDateTime
+        from app_core.schedule_repository import ScheduleRepository
+        from app_core.unreturned_return_queue import UnreturnedReturnQueue
+        from qt_app.controllers.duty_controller import DutyController
+
+        class Clock(RealDateTime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 6, 8, 3)
+
+        opening_sheet = "1151205"
+        new_sheet = "1151206"
+        fields = {"出或入": "出", "領用事由及地點": "休息後退勤", "登打時間": "06:00"}
+        old_action = {
+            "kind": "entry_log", "time": "06:00", "date_offset": 1, "actor": "21", "target": "15",
+            "source": "休息後退勤", "duplicate_key": "entry:2026-12-05:6:out:15:休息後退勤", "fields": fields,
+        }
+        same_checkout = {
+            **old_action, "date_offset": 0, "source": "昨日在勤且今日未在勤",
+            "duplicate_key": "entry:2026-12-06:0600:out:15:休息後退勤",
+        }
+        next_checkout = {**old_action, "duplicate_key": "entry:2026-12-06:6:out:15:休息後退勤"}
+        handoff = {
+            "kind": "entry_log", "time": "18:00", "date_offset": 0, "actor": "21", "target": "21",
+            "source": "值班交接", "duplicate_key": "entry:2026-12-06:18:值退:21",
+            "fields": {"出或入": "值退", "領用事由及地點": "值退"},
+        }
+        later_schedule = {"target_date": new_sheet, "actions": [same_checkout, handoff, next_checkout]}
+
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "qt_app.controllers.duty_controller.datetime", Clock,
+        ), patch("app_core.duty_task_projection.datetime", Clock):
+            path = Path(directory)
+            queue = UnreturnedReturnQueue(path, now_factory=Clock.now)
+            record, _created = queue.pause(
+                old_action, {"target_date": opening_sheet}, owner_actor_no="21",
+                unreturned_entry_at="2026-12-06T00:46",
+            )
+            controller = DutyController(repository=ScheduleRepository(path), unreturned_return_queue=queue)
+            self.addCleanup(controller.shutdown)
+            controller.set_actor_no("21")
+            controller.replace_schedule_data({"target_date": opening_sheet, "actions": [old_action]})
+
+            def rows():
+                model = controller.taskModel
+                return [
+                    (model.data(model.index(i, 0), model.TimeTextRole),
+                     model.data(model.index(i, 0), model.StatusTextRole))
+                    for i in range(model.rowCount())
+                ]
+
+            self.assertEqual(rows(), [("6日 06:00", "未返隊暫停")])
+            controller.replace_schedule_data({"target_date": new_sheet, "actions": [handoff, next_checkout]})
+            self.assertEqual(rows(), [("06:00", "未返隊暫停"), ("18:00", "等待"), ("7日 06:00", "等待")])
+            controller.replace_schedule_data(later_schedule)
+            self.assertEqual(rows(), [("06:00", "未返隊暫停"), ("18:00", "等待"), ("7日 06:00", "等待")])
+            self.assertEqual(controller._queue_action_indices(record["queue_id"]), {0})
+            self.assertEqual(queue.record_actions(queue.get(record["queue_id"])), [old_action])
+            request, = controller.recovery_submission_requests("fixture-user", "fixture-password", record, submit_at=Clock.now())
+            submitted = request.schedule_data["actions"][0]
+            self.assertEqual((submitted["submit_target_date"], submitted["time"]), (new_sheet, "08:03"))
+            self.assertTrue(controller.handle_external_return_queue_result(
+                record["queue_id"], submitted, "submitted", request.action_key,
+            ))
+            controller.replace_schedule_data(later_schedule)
+            self.assertEqual(rows(), [("06:00", "已登打"), ("18:00", "等待"), ("7日 06:00", "等待")])
+
+    def test_rest_return_keeps_the_verified_departure_after_fire_day_rollover(self) -> None:
+        from app_core.schedule_repository import ScheduleRepository
+        from qt_app.controllers.duty_controller import DutyController
+
+        pair_key = "return-pair:rest:2026-12-05:15:06:10:1:1"
+        departure = {
+            "kind": "entry_log", "time": "06:00", "date_offset": 1, "actor": "21", "target": "15",
+            "source": "休息簽出", "return_pair_key": pair_key,
+            "duplicate_key": "entry:2026-12-05:6:out:15:休息",
+            "fields": {"出或入": "出", "領用事由及地點": "休息"},
+        }
+        upcoming = {
+            "kind": "entry_log", "time": "10:00", "date_offset": 1, "actor": "12", "target": "15",
+            "source": "休息結束", "return_pair_key": pair_key,
+            "duplicate_key": "entry:2026-12-05:10:in:15:休息返隊",
+            "fields": {"出或入": "入", "領用事由及地點": "休息返隊"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            controller = DutyController(repository=ScheduleRepository(Path(directory)))
+            try:
+                controller.set_actor_no("21")
+                controller.replace_schedule_data({"target_date": "1151205", "actions": [departure, upcoming]})
+                controller.handle_submission_result(
+                    0, "submitted", "已登打", "result.json", trigger_type="manual",
+                )
+                self.assertTrue(controller.has_saved_departure_for_return(upcoming))
+                same_return = {**upcoming, "date_offset": 0}
+                controller.replace_schedule_data({"target_date": "1151206", "actions": [same_return]})
+                self.assertTrue(controller.has_saved_departure_for_return(same_return))
+            finally:
+                controller.shutdown()
+
+    def test_rest_checkout_recovery_uses_off_duty_only_at_the_scheduled_rest_end(self) -> None:
+        from datetime import datetime
+        from app_core.schedule_repository import ScheduleRepository
+        from app_core.unreturned_return_queue import UnreturnedReturnQueue
+        from qt_app.controllers.duty_controller import DutyController
+
+        plan = {
+            "kind": "entry_log", "time": "06:00", "date_offset": 1, "actor": "21", "target": "15",
+            "source": "休息後退勤", "duplicate_key": "entry:2026-12-05:6:out:15:休息後退勤",
+            "fields": {"出或入": "出", "領用事由及地點": "休息後退勤", "是否歸還": "是"},
+        }
+        fifth = {
+            "roc_date": "1151205", "rows": [
+                {"slot": "08-12", "columns": {"休息": ["15"]}},
+                {"slot": "06-08", "columns": {"休息": ["15"]}},
+            ],
+        }
+        sixth = {
+            "roc_date": "1151206", "rows": [
+                {"slot": "08-10", "columns": {"休息": ["15"]}},
+                {"slot": "10-12", "columns": {"備勤": ["15"]}},
+            ],
+        }
+        off_day = {**sixth, "rows": [{"slot": "08-10", "columns": {"值班": ["21"]}}]}
+        returns_at_08 = {**off_day, "rows": [{"slot": "08-10", "columns": {"備勤": ["15"]}}]}
+        for hour, minute, manual, today, from_pause, expected in (
+            (7, 58, False, off_day, False, "休息後退勤"),
+            (8, 3, False, off_day, False, "退勤"),
+            (8, 3, False, returns_at_08, False, None),
+            (10, 0, False, sixth, False, None),
+            (10, 3, True, sixth, False, None),
+            (10, 3, False, {}, False, "休息後退勤"),
+            (10, 3, False, {}, True, None),
+        ):
+            with self.subTest(hour=hour, minute=minute, manual=manual, from_pause=from_pause), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                queue = UnreturnedReturnQueue(path)
+                controller = DutyController(repository=ScheduleRepository(path), unreturned_return_queue=queue)
+                try:
+                    controller.set_actor_no("21")
+                    if from_pause:
+                        controller.replace_schedule_data({
+                            "target_date": "1151205", "today": fifth, "tomorrow": sixth, "actions": [plan],
+                        })
+                        controller.handle_submission_result(0, "paused_external", "等待返隊", "result.json")
+                        record, = UnreturnedReturnQueue(path).active_records()
+                        self.assertEqual(record["action"]["rest_checkout_end_at"], "2026-12-06T10:00")
+                    else:
+                        record, _created = queue.pause(
+                            plan, {"target_date": "1151205"}, owner_actor_no="21",
+                            now=datetime(2026, 12, 6, 6), unreturned_entry_at="2026-12-06T00:46",
+                        )
+                    controller.replace_schedule_data({
+                        "target_date": "1151206", "yesterday": fifth, "today": today, "actions": [],
+                    })
+                    submit_at = datetime(2026, 12, 6, hour, minute)
+                    if manual:
+                        requests = controller.queued_external_return_manual_submission_requests(
+                            "fixture-user", "fixture-password", record["queue_id"], submit_at=submit_at,
+                        )
+                    else:
+                        requests = controller.recovery_submission_requests(
+                            "fixture-user", "fixture-password", record, submit_at=submit_at,
+                        )
+                    if expected is None:
+                        self.assertEqual(requests, [])
+                        self.assertEqual(
+                            queue.get(record["queue_id"])["pending_statuses"][plan["duplicate_key"]],
+                            "review_required",
+                        )
+                        continue
+                    request, = requests
+                    posted = request.schedule_data["actions"][0]
+                    self.assertEqual(posted["fields"]["領用事由及地點"], expected)
+                    self.assertEqual(posted["fields"]["是否歸還"], "是")
+                    self.assertEqual(posted["fields"]["系統寫入時間"], submit_at.strftime("%H:%M"))
+                    self.assertEqual(request.action_key, plan["duplicate_key"])
+                    stored, = queue.record_actions(queue.get(record["queue_id"]))
+                    self.assertEqual(stored["fields"], plan["fields"])
+                finally:
+                    controller.shutdown()
+
     def test_rollover_handoff_preflight_releases_deferred_0805_retirements(self) -> None:
         from datetime import datetime as RealDateTime
         from app_core.schedule_repository import ScheduleRepository
@@ -34669,7 +34851,7 @@ class SharedAlarmTests(unittest.TestCase):
             self.assertTrue(controller.acknowledgeAlarm(controller.pendingAlarm["id"]))
             sound.stop.assert_called_once()
 
-    def test_qml_status_menu_saves_a_weekday_and_opens_topmost_reminder(self):
+    def test_qml_title_menu_saves_a_daily_alarm_and_opens_topmost_reminder(self):
         from datetime import datetime
         from PySide6.QtCore import QMetaObject, QObject, Qt
         from PySide6.QtTest import QTest
@@ -34692,9 +34874,14 @@ class SharedAlarmTests(unittest.TestCase):
             QTest.qWait(25)
 
             button = root.findChild(QObject, "smallToolsButton")
+            window_button = root.findChild(QObject, "windowMenuButton")
+            controls = root.findChild(QObject, "titleWindowControls")
             menu = root.findChild(QObject, "smallToolsMenu")
             self.assertTrue(button.property("visible"))
             self.assertTrue(button.property("enabled"))
+            self.assertEqual(button.parentItem(), window_button.parentItem())
+            self.assertGreaterEqual(button.x(), window_button.x() + window_button.width())
+            self.assertLessEqual(button.mapToScene(button.boundingRect().topRight()).x(), controls.x())
             self.assertTrue(QMetaObject.invokeMethod(button, "click"))
             self.assertTrue(menu.property("visible"))
             item = root.findChild(QObject, "alarmSettingsMenuItem")
@@ -34704,17 +34891,27 @@ class SharedAlarmTests(unittest.TestCase):
 
             settings.findChild(QObject, "alarmTimeField").setProperty("text", "15:01")
             settings.findChild(QObject, "alarmReminderField").setProperty("text", "測試鬧鐘 <第一則>")
+            daily = settings.findChild(QObject, "alarmEveryDayCheckBox")
+            self.assertIsNotNone(daily)
             items = [settings.contentItem()]
+            weekdays = {}
             while items:
-                weekday = items.pop()
-                if weekday.objectName() == "alarmWeekday4":
-                    break
-                items.extend(weekday.childItems())
-            else:
-                self.fail("找不到週五核取方塊")
-            self.assertTrue(QMetaObject.invokeMethod(weekday, "click"))
+                item = items.pop()
+                if item.objectName().startswith("alarmWeekday"):
+                    weekdays[item.objectName()] = item
+                items.extend(item.childItems())
+            self.assertEqual(len(weekdays), 7)
+            self.assertTrue(QMetaObject.invokeMethod(daily, "click"))
+            self.assertTrue(all(item.property("checked") for item in weekdays.values()))
+            self.assertTrue(QMetaObject.invokeMethod(weekdays["alarmWeekday4"], "click"))
+            self.assertFalse(daily.property("checked"))
+            self.assertTrue(weekdays["alarmWeekday3"].property("checked"))
+            self.assertTrue(QMetaObject.invokeMethod(daily, "click"))
+            self.assertTrue(QMetaObject.invokeMethod(daily, "click"))
+            self.assertFalse(any(item.property("checked") for item in weekdays.values()))
+            self.assertTrue(QMetaObject.invokeMethod(daily, "click"))
             self.assertTrue(QMetaObject.invokeMethod(settings.findChild(QObject, "saveAlarmButton"), "click"))
-            self.assertEqual(alarm.alarms[0]["days"], [4])
+            self.assertEqual(alarm.alarms[0]["days"], list(range(7)))
             self.assertEqual(settings.findChild(QObject, "sharedAlarmList").property("count"), 1)
             settings.hide()
 
@@ -34729,9 +34926,9 @@ class SharedAlarmTests(unittest.TestCase):
             self.assertEqual(reminder.findChild(QObject, "firingAlarmText").property("text"), "測試鬧鐘 <第一則>")
             self.assertTrue(QMetaObject.invokeMethod(reminder.findChild(QObject, "acknowledgeAlarmButton"), "click"))
             self.assertFalse(reminder.isVisible())
-            self.assertEqual(alarm.alarms[0]["nextDue"], "2026/12/11 15:01")
+            self.assertEqual(alarm.alarms[0]["nextDue"], "2026/12/05 15:01")
 
-            self.clock = datetime(2026, 12, 11, 15, 1)
+            self.clock = datetime(2026, 12, 5, 15, 1)
             alarm.poll()
             old_record = self.path.read_bytes()
             self.assertTrue(reminder.isVisible())

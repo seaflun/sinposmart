@@ -11,20 +11,23 @@ RowLayout {
     property int modeIndex: 0
     signal modeChangeRequested(int index)
     signal updateHistoryRequested()
+    signal alarmSettingsRequested()
 
     Layout.preferredWidth: implicitWidth
     Layout.preferredHeight: Design.appTitleMenuButtonHeight
     implicitWidth: modeMenuButton.implicitWidth + systemMenuButton.implicitWidth
-                   + windowMenuButton.implicitWidth + (spacing * 2)
+                   + windowMenuButton.implicitWidth + smallToolsButton.implicitWidth + (spacing * 3)
     visible: dutyOperationBar.backend.sessionController.isLoggedIn
     spacing: Design.appTitleMenuSpacing
-    readonly property bool hasOpenMenu: modeMenu.visible || systemMenu.visible || windowMenu.visible
+    readonly property bool hasOpenMenu: modeMenu.visible || systemMenu.visible
+                                        || windowMenu.visible || smallToolsMenu.visible
 
     function closeOpenMenus() {
         const wasOpen = hasOpenMenu
         modeMenu.close()
         systemMenu.close()
         windowMenu.close()
+        smallToolsMenu.close()
         return wasOpen
     }
 
@@ -33,6 +36,7 @@ RowLayout {
             systemMenu.close()
         if (windowMenu.visible)
             windowMenu.close()
+        smallToolsMenu.close()
         modeMenu.popup(modeMenuButton, 0, modeMenuButton.height + 2)
     }
 
@@ -49,6 +53,7 @@ RowLayout {
             modeMenu.close()
         if (windowMenu.visible)
             windowMenu.close()
+        smallToolsMenu.close()
         systemMenu.popup(systemMenuButton, 0, systemMenuButton.height + 2)
     }
 
@@ -65,6 +70,7 @@ RowLayout {
             modeMenu.close()
         if (systemMenu.visible)
             systemMenu.close()
+        smallToolsMenu.close()
         windowMenu.popup(windowMenuButton, 0, windowMenuButton.height + 2)
     }
 
@@ -128,7 +134,7 @@ RowLayout {
             dutyOperationBar.toggleModeMenu()
         }
         onHoveredChanged: {
-            if (hovered && (systemMenu.visible || windowMenu.visible))
+            if (hovered && (systemMenu.visible || windowMenu.visible || smallToolsMenu.visible))
                 dutyOperationBar.openModeMenu()
         }
     }
@@ -157,7 +163,7 @@ RowLayout {
             dutyOperationBar.toggleSystemMenu()
         }
         onHoveredChanged: {
-            if (hovered && (modeMenu.visible || windowMenu.visible))
+            if (hovered && (modeMenu.visible || windowMenu.visible || smallToolsMenu.visible))
                 dutyOperationBar.openSystemMenu()
         }
     }
@@ -186,8 +192,58 @@ RowLayout {
             dutyOperationBar.toggleWindowMenu()
         }
         onHoveredChanged: {
-            if (hovered && (modeMenu.visible || systemMenu.visible))
+            if (hovered && (modeMenu.visible || systemMenu.visible || smallToolsMenu.visible))
                 dutyOperationBar.openWindowMenu()
+        }
+    }
+
+    AppleButton {
+        id: smallToolsButton
+        objectName: "smallToolsButton"
+        property bool closesOpenMenu: false
+        implicitWidth: implicitContentWidth + leftPadding + rightPadding
+        implicitHeight: Design.appTitleMenuButtonHeight
+        leftPadding: 8
+        rightPadding: 8
+        text: "小工具"
+        tone: "menu"
+        enabled: dutyOperationBar.backend.alarmController.canManage
+        instantFeedback: true
+        showFocusRing: true
+        focusPolicy: Qt.TabFocus
+        scale: 1
+        onPressed: closesOpenMenu = smallToolsMenu.visible
+        onClicked: {
+            if (closesOpenMenu || smallToolsMenu.visible) {
+                closesOpenMenu = false
+                smallToolsMenu.close()
+                return
+            }
+            dutyOperationBar.closeOpenMenus()
+            smallToolsMenu.popup(smallToolsButton, 0, smallToolsButton.height + 2)
+        }
+    }
+
+    Menu {
+        id: smallToolsMenu
+        objectName: "smallToolsMenu"
+        parent: dutyOperationBar.hostWindow.contentItem
+        modal: false
+        closePolicy: Popup.CloseOnReleaseOutside | Popup.CloseOnEscape
+        implicitWidth: 180
+        padding: 6
+
+        background: Rectangle {
+            radius: Design.radiusMedium
+            color: Design.panel
+            border.width: Design.borderWidth
+            border.color: Design.border
+        }
+
+        CommandMenuItem {
+            objectName: "alarmSettingsMenuItem"
+            text: "鬧鐘提醒"
+            onTriggered: dutyOperationBar.alarmSettingsRequested()
         }
     }
 

@@ -2945,42 +2945,33 @@ def rest_starting_at(sheet: DutySheet, hour: int, next_sheet: DutySheet | None =
 def rest_blocks(sheet: DutySheet, next_sheet: DutySheet | None = None) -> list[tuple[str, int, int | None]]:
     blocks: list[tuple[str, int, int | None]] = []
     active: dict[str, int] = {}
-    ordered_rows = sorted(sheet.rows, key=lambda item: slot_start(item.slot) if slot_start(item.slot) is not None else -1)
-    for row in ordered_rows:
-        start = slot_start(row.slot)
-        end = slot_end(row.slot)
-        if start is None or end is None:
-            continue
+    ordered_rows = sorted(
+        ((bounds, row) for row in sheet.rows if (bounds := fire_day_slot_bounds(row.slot))),
+        key=lambda item: item[0],
+    )
+
+    def finish(no: str, end: int) -> None:
+        start = active.pop(no)
+        if end == 32 and next_sheet:
+            while row := row_for_hour(next_sheet, end - 24):
+                next_end = slot_end(row.slot)
+                if no not in row.columns.get("休息", []) or next_end is None or next_end + 24 <= end:
+                    break
+                end = next_end + 24
+        blocks.append((no, clock_hour(start), end - (24 if start >= 24 else 0)))
+
+    previous_end = 0
+    for (start, end), row in ordered_rows:
         current = set(row.columns.get("休息", []))
+        for no in tuple(active):
+            if no not in current or start > previous_end:
+                finish(no, min(start, previous_end))
         for no in current:
             active.setdefault(no, start)
-        for no in list(active.keys()):
-            if no in current:
-                continue
-            block_start = active.pop(no)
-            block_end = start
-            if block_end == 8 and next_sheet and no in people_at(next_sheet, 8, "休息"):
-                probe = 8
-                while True:
-                    next_row = row_for_hour(next_sheet, probe)
-                    if not next_row or no not in next_row.columns.get("休息", []):
-                        break
-                    next_end = slot_end(next_row.slot)
-                    if next_end is None or next_end <= probe:
-                        break
-                    block_end = next_end
-                    probe = next_end
-            blocks.append((no, block_start, block_end))
-    final_end = slot_end(ordered_rows[-1].slot) if ordered_rows else None
-    for no, block_start in active.items():
-        blocks.append((no, block_start, final_end))
-    midnight_rest_ends = {no: end for no, start, end in blocks if start == 0 and end is not None}
-    overnight_rest_nos = {no for no, _start, end in blocks if end == 24 and no in midnight_rest_ends}
-    return [
-        (no, start, midnight_rest_ends[no] + 24) if no in overnight_rest_nos and end == 24 else (no, start, end)
-        for no, start, end in blocks
-        if not (no in overnight_rest_nos and start == 0)
-    ]
+        previous_end = end
+    for no in tuple(active):
+        finish(no, previous_end)
+    return blocks
 
 
 def external_columns(row: DutyRow) -> dict[str, list[str]]:
@@ -3002,14 +2993,15 @@ def rest_is_external_route(sheet: DutySheet, no: str, start: int, end: int | Non
 
 
 def rest_checkout_targets(sheet: DutySheet | None, next_sheet: DutySheet | None) -> set[str]:
-    if not sheet or not next_sheet:
+    if not sheet or not sheet_has_duty_data(next_sheet):
         return set()
     targets: set[str] = set()
+    next_day_on = active_assignment_numbers(next_sheet)
     for no, start, end in rest_blocks(sheet, next_sheet):
         if (
             start < 8
-            and not has_active_assignment_at(next_sheet, no, 8)
-            and (end is None or end >= 8)
+            and no not in next_day_on
+            and end == 8
             and not rest_is_external_route(sheet, no, start, end)
         ):
             targets.add(no)
@@ -3320,8 +3312,15 @@ def planned_actions(
     # 08 boundary, including rest-start exceptions.
     today_on = active_assignment_numbers(today)
     yesterday_on = active_assignment_numbers(yesterday)
+    tomorrow_on = active_assignment_numbers(tomorrow)
+    tomorrow_has_duty_data = sheet_has_duty_data(tomorrow)
     today_rest_start_08 = rest_starting_at(today, 8, tomorrow)
-    yesterday_rest_start_06 = rest_starting_at(yesterday, 6, today) if yesterday else {}
+    yesterday_rest_blocks = rest_blocks(yesterday, today) if yesterday else []
+    yesterday_rest_start_06 = {no for no, start, end in yesterday_rest_blocks if start == 6 and end == 8}
+    continuing_rests = {
+        no: (start, end) for no, start, end in yesterday_rest_blocks
+        if end is not None and end > (8 if start < 8 else 32)
+    }
     today_rest_checkouts = rest_checkout_targets(today, tomorrow)
     yesterday_rest_checkouts = rest_checkout_targets(yesterday, today)
 
@@ -3391,47 +3390,59 @@ def planned_actions(
         if start == 8 and no in today_on and not has_active_assignment_at(yesterday, no, 7):
             continue
         start_offset = 1 if start < 8 else 0
-        end_offset = 1 if end is not None and (end <= 8 or end >= 24) else 0
+        end_offset = int(end is not None and (start_offset or end >= 24))
         rest_checkout = (
             start_offset == 1
-            and tomorrow
-            and not has_active_assignment_at(tomorrow, no, 8)
-            and (end is None or end >= 8)
+            and tomorrow_has_duty_data
+            and no not in tomorrow_on
+            and end == 8
         )
+        preceding_rest = continuing_rests.get(no) if start == 8 else None
+        rest_date = target
+        pair_start, pair_end = start, end
+        pair_start_offset, pair_end_offset = start_offset, end_offset
+        if preceding_rest:
+            rest_date = target - timedelta(days=1)
+            pair_start, pair_end = preceding_rest
+            pair_start_offset, pair_end_offset = int(pair_start < 8), 1
         return_pair_key = (
-            f"return-pair:rest:{target.isoformat()}:{no}:{start:02d}:{end}:{start_offset}:{end_offset}"
+            f"return-pair:rest:{rest_date.isoformat()}:{no}:{pair_start:02d}:{pair_end}:{pair_start_offset}:{pair_end_offset}"
             if not rest_checkout and end is not None
             else ""
         )
-        start_actor = next_morning_entry_actor(today, start) if start_offset else entry_actor_at(today, yesterday, start, 0)
-        start_reason = "休息後退勤" if rest_checkout else "休息"
-        actions.append(
-            PlannedAction(
-                kind="entry_log",
-                time=f"{start:02d}:00",
-                actor=start_actor,
-                target=no,
-                fields={
-                    "登打時間": f"{start:02d}:00",
-                    "系統寫入時間": f"{start:02d}:00",
-                    "出或入": "出",
-                    "領用事由及地點": start_reason,
-                    "手提無線電編號": handheld_radio(no) if rest_checkout else "",
-                    "是否歸還": "是" if rest_checkout else "",
-                },
-                source="休息後退勤" if rest_checkout else "休息簽出",
-                duplicate_key=f"entry:{target}:{start}:out:{no}:{start_reason}",
-                date_offset=start_offset,
-                return_pair_key=return_pair_key,
+        if not preceding_rest:
+            start_actor = next_morning_entry_actor(today, start) if start_offset else entry_actor_at(today, yesterday, start, 0)
+            start_reason = "休息後退勤" if rest_checkout else "休息"
+            actions.append(
+                PlannedAction(
+                    kind="entry_log",
+                    time=f"{start:02d}:00",
+                    actor=start_actor,
+                    target=no,
+                    fields={
+                        "登打時間": f"{start:02d}:00",
+                        "系統寫入時間": f"{start:02d}:00",
+                        "出或入": "出",
+                        "領用事由及地點": start_reason,
+                        "手提無線電編號": handheld_radio(no) if rest_checkout else "",
+                        "是否歸還": "是" if rest_checkout else "",
+                    },
+                    source="休息後退勤" if rest_checkout else "休息簽出",
+                    duplicate_key=f"entry:{target}:{start}:out:{no}:{start_reason}",
+                    date_offset=start_offset,
+                    return_pair_key=return_pair_key,
+                )
             )
-        )
         if rest_checkout:
             continue
         if end is None:
             continue
         end_hour = clock_hour(end)
         end_time = f"{end_hour:02d}:00"
-        end_actor = next_morning_entry_actor(today, end_hour) if end_offset else entry_actor_at(today, yesterday, end_hour, 0)
+        if end_offset and end_hour > 8 and tomorrow:
+            end_actor = entry_actor_at(tomorrow, today, end_hour, 0)
+        else:
+            end_actor = next_morning_entry_actor(today, end_hour) if end_offset else entry_actor_at(today, yesterday, end_hour, 0)
         actions.append(
             PlannedAction(
                 kind="entry_log",
@@ -3447,7 +3458,7 @@ def planned_actions(
                     "是否歸還": "",
                 },
                 source="休息結束",
-                duplicate_key=f"entry:{target}:{end_hour}:in:{no}:休息返隊",
+                duplicate_key=f"entry:{rest_date}:{end_hour}:in:{no}:休息返隊",
                 date_offset=end_offset,
                 return_pair_key=return_pair_key,
             )
@@ -3625,7 +3636,7 @@ def planned_actions(
                 )
             )
 
-    if sheet_has_duty_data(tomorrow):
+    if tomorrow_has_duty_data:
         next_target = target + timedelta(days=1)
         next_morning_sources = {"今日在勤且昨日未在勤", "昨日在勤且今日未在勤", "值班交接"}
         existing_entry_keys = {key for action in actions if (key := physical_entry_key(target, action)) is not None}

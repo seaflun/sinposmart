@@ -144,10 +144,22 @@ Item {
                 }
             }
 
-            Label {
-                text: "每週重複（未選星期時只提醒一次）"
-                color: Design.muted
-                font.pixelSize: Design.captionSize
+            RowLayout {
+                Layout.fillWidth: true
+
+                Label {
+                    Layout.fillWidth: true
+                    text: "每週重複（未選星期時只提醒一次）"
+                    color: Design.muted
+                    font.pixelSize: Design.captionSize
+                }
+
+                AppleCheckBox {
+                    objectName: "alarmEveryDayCheckBox"
+                    text: "每日"
+                    checked: settings.selectedDays.length === 7
+                    onToggled: settings.selectedDays = checked ? [0, 1, 2, 3, 4, 5, 6] : []
+                }
             }
 
             RowLayout {
