@@ -892,49 +892,7 @@ def format_annotation_numbers(people):
     return [f"{number:02d}" for number in sorted(numbers)]
 
 
-def duty_annotation_leader(on_duty, commanders, remarks, *, workbook_leaders=()):
-    """主管或代理主管只有一個番號，依目標日名單核對。"""
-    on_duty = set(format_annotation_numbers(on_duty))
-    explicit = {number for title, number in duty_annotation_notes(remarks)
-                if title in {"當日帶隊官", "當日主管", "代理主管", "當日代理主管"}}
-    designated = explicit or workbook_leaders
-    if designated:
-        if any(not re.fullmatch(r"[0-9]{1,3}", number) for number in designated):
-            return ""
-        selected = set(format_annotation_numbers(designated))
-    elif "01" in on_duty:
-        selected = {"01"}
-    else:
-        selected = set(format_annotation_numbers(commanders)) & on_duty
-    if len(selected) == 1 and selected <= on_duty:
-        return next(iter(selected))
-    return ""
-
-
-def daily_duty_annotation_leader(sheet, columns, on_duty, commanders, remarks):
-    """依日表角色表及全天勤務欄位確認附記的帶隊官。"""
-    commander_col = columns["指揮官"]
-    workbook_leaders = {
-        number
-        for row in sheet.iter_rows(min_row=9, max_row=33, min_col=commander_col + 1)
-        for cell in row
-        if normalize_header_text(cell.value) == "帶隊官"
-        and normalize_header_text(sheet.cell(cell.row - 1, cell.column).value) == "指揮官"
-        if (number := str(sheet.cell(cell.row, cell.column + 2).value or "").strip()) not in {"", "0"}
-    }
-    scheduled = {
-        number
-        for row in range(10, 34)
-        if "-" in str(sheet.cell(row, columns["時間"]).value or "")
-        for column in range(columns["值班"], commander_col + 1)
-        if column != columns["休息_Excel"]
-        for number in clean_to_list(get_merged_val(sheet, row, column))
-    }
-    eligible = set(format_annotation_numbers(on_duty)) & set(format_annotation_numbers(scheduled))
-    return duty_annotation_leader(eligible, commanders, remarks, workbook_leaders=workbook_leaders)
-
-
-def build_duty_annotation(leader, personnel_deductions=(), *, roster_attendance=(), remarks=""):
+def build_duty_annotation(commander, personnel_deductions=(), *, roster_attendance=(), remarks=""):
     """依大隊格式列出帶隊官、人力扣除和有資料的專項假別。"""
     deductions = {}
     leave = {kind: {} for kind in ANNOTATION_LEAVE_TYPES}
@@ -972,7 +930,8 @@ def build_duty_annotation(leader, personnel_deductions=(), *, roster_attendance=
         for reason, people in deductions.items()
         if (numbers := format_annotation_numbers(people))
     ]
-    lines = [f"當日帶隊官：{leader or '待確認'}", f"當日扣除人力狀況：{'、'.join(reductions) or '無'}"]
+    commander_no = next(iter(format_annotation_numbers((commander,))), "待確認")
+    lines = [f"當日帶隊官：{commander_no}", f"當日扣除人力狀況：{'、'.join(reductions) or '無'}"]
     for kind, people in leave.items():
         if people:
             entries = [" ".join([number, "、".join(people[number])]).rstrip()
@@ -1101,6 +1060,9 @@ def super_js_execute(driver, element_id, action="click", value=""):
                 return true;
             }
             else if (action == 'exists') { return (el.offsetWidth > 0 || el.offsetHeight > 0); }
+            else if (action == 'editable') {
+                return (el.offsetWidth > 0 || el.offsetHeight > 0) && 'value' in el && !el.disabled && !el.readOnly;
+            }
             return true;
         }
         for (var i = 0; i < win.frames.length; i++) {
@@ -1458,13 +1420,14 @@ def ensure_existing_duty_delete(driver):
 def wait_for_duty_result_grid(driver, wait, *, expected_columns=1):
     log_status("⏳ 等待勤務設定後的表格載入...")
     try:
-        wait.until(lambda candidate: all(
-            super_js_execute(candidate, f"_pln_8_{index}", "exists")
-            for index in range(1, expected_columns + 1)
+        wait.until(lambda candidate: (
+            all(super_js_execute(candidate, f"_pln_8_{index}", "editable")
+                for index in range(1, expected_columns + 1))
+            and not super_js_execute(candidate, f"_pln_8_{expected_columns + 1}", "editable")
         ))
     except TimeoutException as error:
         raise RuntimeError(
-            f"勤務基準表格逾時或欄位不完整（預期 {expected_columns} 欄），尚未開始填寫或儲存。"
+            f"勤務基準表格逾時或欄位不符（預期 {expected_columns} 欄），尚未開始填寫或儲存。"
         ) from error
     return True
 
@@ -1794,9 +1757,8 @@ def step_config_popups(driver, wait, out_duty_names, daily_commander, main_windo
                         inp.send_keys(task_name)
 
                 item_inputs[7].clear()
-                item_inputs[7].send_keys("救護")
                 item_inputs[8].clear()
-                item_inputs[8].send_keys("救護2車")
+                item_inputs[8].send_keys("救護")
 
                 time.sleep(0.5)
                 driver.find_element(By.ID, "_btnSave").click()
@@ -2589,9 +2551,8 @@ def start_automation(
 
     num_out = len(out_names)
     web_idx = {
-        "值班": 1, "外勤開始": 2, 
-        "救護": 2 + num_out, "救護2車": 3 + num_out,
-        "備勤": 4 + num_out, "休息": 5 + num_out
+        "值班": 1, "外勤開始": 2,
+        "救護": 2 + num_out, "備勤": 3 + num_out, "休息": 4 + num_out,
     }
 
     log_status(f"✅ Excel 讀取完成：外勤 {num_out} 項，指揮官為番號 {daily_commander if daily_commander else '無'}")
@@ -2633,9 +2594,8 @@ def start_automation(
         log_status(f"⚠️ 指揮官欄空白或番號已排除的時段為 {slots}，依原班表登打。")
     log_status("✅ 勤務表檢查通過，未發現重複或漏排")
     remark_val = clean_duty_text(sheet["C34"].value, "一")
-    leader = daily_duty_annotation_leader(sheet, ex_map, daily_standby_numbers, cmd_all, remark_val)
     duty_annotation = build_duty_annotation(
-        leader, personnel_deductions, roster_attendance=roster_attendance_for_date(wb, day_int),
+        daily_commander, personnel_deductions, roster_attendance=roster_attendance_for_date(wb, day_int),
         remarks=remark_val,
     )
     def report_annotation(verification):
@@ -2764,8 +2724,7 @@ def start_automation(
                 amb2_members = select_duty_ambulance2_members(standby_ids, commander_ids, amb1_members)
                 remaining_standby = [member for member in unique_member_ids(standby_ids + commander_ids)
                     if member not in amb2_members]
-                duty_map[f"_pln_{hour}_{web_idx['救護']}"] = ",".join(amb1_members)
-                duty_map[f"_pln_{hour}_{web_idx['救護2車']}"] = ",".join(amb2_members)
+                duty_map[f"_pln_{hour}_{web_idx['救護']}"] = ",".join(amb1_members + amb2_members)
                 duty_map[f"_pln_{hour}_{web_idx['備勤']}"] = ",".join(remaining_standby)
                 duty_map[f"_pln_{hour}_{web_idx['休息']}"] = clean_v_excluding(get_merged_val(sheet, r, ex_map["休息_Excel"]), excluded_numbers)
 

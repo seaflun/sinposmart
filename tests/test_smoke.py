@@ -4832,7 +4832,7 @@ try {
 
         driver.find_element.assert_not_called()
 
-    def test_external_popup_sets_two_rescue_items_and_clears_unused_fields(self) -> None:
+    def test_external_popup_restores_the_single_rescue_item_in_the_original_slot(self) -> None:
         module = legacy_duty_sheet_module()
         for names in (["勤務一", "勤務二", "勤務三", "勤務四", "勤務五"], ["勤務一"], []):
             with self.subTest(items=len(names)):
@@ -4859,9 +4859,9 @@ try {
                     fields[f"_txtNAME{index}"].clear.assert_called_once()
                     fields[f"_txtNAME{index}"].send_keys.assert_not_called()
                 fields["_txtNAME7"].clear.assert_called_once()
-                fields["_txtNAME7"].send_keys.assert_called_once_with("救護")
+                fields["_txtNAME7"].send_keys.assert_not_called()
                 fields["_txtNAME8"].clear.assert_called_once()
-                fields["_txtNAME8"].send_keys.assert_called_once_with("救護2車")
+                fields["_txtNAME8"].send_keys.assert_called_once_with("救護")
 
     def test_external_popup_missing_eighth_field_stops_before_any_write(self) -> None:
         from selenium.common.exceptions import NoSuchElementException
@@ -4965,10 +4965,10 @@ try {
                 duty_map = fill_duty.call_args.args[1]
                 self.assertEqual({key: duty_map[key] for key in ("_pln_8_2", "_pln_8_3", "_pln_8_4")},
                     {"_pln_8_2": "17", "_pln_8_3": "18", "_pln_8_4": "19"})
-                self.assertEqual(duty_map["_pln_8_5"], "6,7")
-                self.assertEqual(duty_map["_pln_8_6"], "10,11")
-                self.assertEqual(duty_map["_pln_8_7"], "12,99,3")
-                self.assertEqual(duty_map["_pln_8_8"], "30")
+                self.assertEqual(duty_map["_pln_8_5"], "6,7,10,11")
+                self.assertEqual(duty_map["_pln_8_6"], "12,99,3")
+                self.assertEqual(duty_map["_pln_8_7"], "30")
+                self.assertNotIn("_pln_8_8", duty_map)
                 mission_map = fill_mission.call_args.args[1]
                 fire_members = set((mission_map["_pln_8_1"] + "," + mission_map["_pln_8_2"]).split(","))
                 self.assertEqual(fire_members, {"10", "11", "12", "99", "3"})
@@ -5048,8 +5048,8 @@ try {
                 for hour in range(24):
                     external = "31,2" if hour == 8 else "31"
                     standby = "10,11,12" if hour == 8 else "10,11,12,2"
-                    self.assertEqual([duty_map[f"_pln_{hour}_{column}"] for column in range(1, 7)],
-                        ["20", external, "16,7,28,24", "8,9", standby, "30"])
+                    self.assertEqual([duty_map[f"_pln_{hour}_{column}"] for column in range(1, 6)],
+                        ["20", external, "16,7,28,24,8,9", standby, "30"])
                     self.assertEqual(mission_map[f"_pln_{hour}_6"], "16,7,28,24")
                 for payload in (duty_map, mission_map):
                     assigned = {number for key, value in payload.items() if key.startswith("_pln_")
@@ -5144,12 +5144,12 @@ try {
         duty_map = fill_duty.call_args.args[1]
         mission_map = fill_mission.call_args.args[1]
         for hour in range(24):
-            self.assertEqual(duty_map[f"_pln_{hour}_2"], "16,28,1")
+            self.assertEqual(duty_map[f"_pln_{hour}_2"], "16,28,1,8,9")
             self.assertEqual(mission_map[f"_pln_{hour}_6"], "16,28,1")
             self.assertTrue(set(mission_map[f"_pln_{hour}_7"].split(",")).isdisjoint({"16", "28", "1"}))
         build_driver.assert_not_called()
 
-    def test_duty_result_grid_missing_rescue_column_is_rejected(self) -> None:
+    def test_duty_result_grid_rejects_missing_columns_and_the_old_split_layout(self) -> None:
         from selenium.common.exceptions import TimeoutException
         module = legacy_duty_sheet_module()
         driver = mock.Mock()
@@ -5158,12 +5158,15 @@ try {
                 if not predicate(driver):
                     raise TimeoutException("勤務表少一欄")
                 return True
-        with mock.patch.object(module, "super_js_execute", side_effect=lambda _driver, element_id, action:
-            element_id != "_pln_8_8"):
-            with self.assertRaisesRegex(RuntimeError, "欄位不完整"):
-                module.wait_for_duty_result_grid(driver, WaitOnce(), expected_columns=10)
-        with mock.patch.object(module, "super_js_execute", return_value=True) as exists:
-            self.assertTrue(module.wait_for_duty_result_grid(driver, WaitOnce(), expected_columns=10))
+        expected = {f"_pln_8_{index}" for index in range(1, 10)}
+        for ids in (expected - {"_pln_8_8"}, expected | {"_pln_8_10"}):
+            with self.subTest(ids=ids), mock.patch.object(
+                module, "super_js_execute", side_effect=lambda _driver, element_id, action: element_id in ids,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "欄位"):
+                    module.wait_for_duty_result_grid(driver, WaitOnce(), expected_columns=9)
+        with mock.patch.object(module, "super_js_execute", side_effect=lambda _, field, action: field in expected) as exists:
+            self.assertTrue(module.wait_for_duty_result_grid(driver, WaitOnce(), expected_columns=9))
             self.assertEqual([call.args[1] for call in exists.call_args_list],
                 [f"_pln_8_{index}" for index in range(1, 11)])
 
@@ -9022,7 +9025,7 @@ process.stdout.write(JSON.stringify({result, state}));
             for column, value in {2: f"{hour:02d}-{(hour + 1) % 24:02d}", 3: "20", 4: "31", 5: "30",
                 6: "16,28,1", 11: "8,9", 14: "2"}.items():
                 sheet.cell(row, column, value)
-        browser_options.setdefault("server_memo", "當日帶隊官：01\n當日扣除人力狀況：20、22 (TP訓)")
+        browser_options.setdefault("server_memo", "當日帶隊官：02\n當日扣除人力狀況：20、22 (TP訓)")
         self.postback_driver = self._postback_driver(**browser_options)
         driver = self.postback_driver
         execute = driver.execute_script.side_effect
@@ -9094,7 +9097,7 @@ process.stdout.write(JSON.stringify({result, state}));
                 self.assertEqual(result, success)
                 self.assertEqual([report["verification"] for report in self.annotation_reports], verifications)
                 for report in self.annotation_reports:
-                    self.assertEqual(report, {"text": "當日帶隊官：01\n當日扣除人力狀況：20、22 (TP訓)", "verification": report["verification"],
+                    self.assertEqual(report, {"text": "當日帶隊官：02\n當日扣除人力狀況：20、22 (TP訓)", "verification": report["verification"],
                         "target_date": "2026/10/30", "deduction_count": 1})
 
     def test_annotation_report_failure_stops_before_browser_and_reports_failure(self):
@@ -9582,43 +9585,12 @@ class DutyAnnotationTests(unittest.TestCase):
         sheet.cell(10, 2, "08-09")
         return module, workbook, sheet
 
-    def test_annotation_uses_the_supervisor_or_unambiguous_acting_supervisor(self):
+    def test_annotation_formats_the_daily_commander_and_handles_a_blank_commander(self):
         module = legacy_duty_sheet_module()
-        for on_duty, commanders, notes, expected in (
-            (["01", "2", "3"], [2, 3], "", "01"),
-            (["2", "3"], [2, 2], "", "02"),
-            (["2", "3"], [2, 3], "", ""),
-            (["2", "3"], [2, 3], "代理主管：03", "03"),
-            (["1", "3"], [1], "當日主管：03", "03"),
-            (["2", "3"], [2, 3], "當日帶隊官：01", ""),
-            (["2", "3"], [2, 3], "代理主管：02\n當日帶隊官：03", ""),
-            (["2"], [], "", ""),
-        ):
-            with self.subTest(on_duty=on_duty, commanders=commanders, notes=notes):
-                self.assertEqual(module.duty_annotation_leader(on_duty, commanders, notes), expected)
-
-    def test_annotation_checks_workbook_leader_across_the_whole_duty_day(self):
-        module, workbook, sheet = self._sheet()
-        self.addCleanup(workbook.close)
-        columns = {"時間": 2, "值班": 3, "休息_Excel": 5, "指揮官": 14}
-        sheet["B33"] = "07-08"
-        sheet["N10"] = 4
-        sheet["AY19"], sheet["BA19"] = "指揮官", 4
-        sheet["AY20"], sheet["BA20"] = "帶隊官", 2
-        sheet["AY21"], sheet["BA21"] = "帶隊官2", 4
-        sheet["K33"] = 2
-
-        def read_leader(notes="本日主管月補，目前無人代理。"):
-            return module.daily_duty_annotation_leader(sheet, columns, ["2", "4"], [4], notes)
-
-        self.assertEqual(read_leader(), "02")
-        self.assertEqual(read_leader("代理主管：04"), "04")
-        sheet["K33"], sheet["E33"] = None, 2
-        self.assertEqual(read_leader(), "")
-        sheet["K33"], sheet["BA20"] = 2, None
-        self.assertEqual(read_leader(), "04")
-        sheet["BA20"] = "02、04"
-        self.assertEqual(read_leader(), "")
+        for commander, expected in ((2, "02"), ("03", "03"), ("", "待確認")):
+            with self.subTest(commander=commander):
+                annotation = module.build_duty_annotation(commander, remarks="代理主管：04")
+                self.assertEqual(annotation.splitlines()[0], f"當日帶隊官：{expected}")
 
     def test_annotation_follows_brigade_template_and_keeps_leave_kinds_separate(self):
         module = legacy_duty_sheet_module()
@@ -9716,9 +9688,11 @@ process.stdout.write(JSON.stringify(result));
         if workbook_leader:
             sheet["AZ19"], sheet["BB19"] = "指揮官", 2
             sheet["AZ20"], sheet["BB20"] = "帶隊官", 4
+            sheet["C34"] = "代理主管：04"
+            sheet["N10"] = 5
             sheet["B33"], sheet["C33"], sheet["N33"] = "07-08", 4, 2
             sheet["F33"], sheet["K33"] = "16,28", "8,9"
-            on_duty.append("4")
+            on_duty.extend(("4", "5"))
         driver = mock.Mock()
         driver.execute_script.return_value = False
         error = mock.Mock()
@@ -9772,11 +9746,12 @@ process.stdout.write(JSON.stringify(result));
         error.assert_called_once_with("勤務表附記欄位位置已變更，未執行登打。")
         calls.fill.assert_not_called()
 
-    def test_annotation_form_fills_day_leader_from_workbook_instead_of_commander(self):
+    def test_annotation_form_uses_the_same_daily_commander_as_the_website(self):
         field = {"field_id": "_areMEMO", "frame_path": [0]}
         calls, error, _driver = self._automation_preflight([field, field], workbook_leader=True)
         error.assert_called_once_with("offline-stop-before-save")
-        self.assertEqual(calls.fill.call_args.args[1]["_areMEMO"], "當日帶隊官：04\n當日扣除人力狀況：22 (TP訓)")
+        self.assertEqual(calls.config.call_args.args[3], 2)
+        self.assertEqual(calls.fill.call_args.args[1]["_areMEMO"], "當日帶隊官：02\n當日扣除人力狀況：22 (TP訓)")
 
 
 class DutyAmbulanceSplitTests(unittest.TestCase):
@@ -9847,7 +9822,7 @@ class DutyAmbulanceSplitTests(unittest.TestCase):
         self.assertEqual(sheet["C34"].value, "\u3000一、原備註 08-翌08")
         self.assertEqual(sheet["C35"].value, "\u3000二、08-10訓練，二、保留")
 
-    def test_duty_and_mission_use_distinct_ambulance2_fallbacks(self):
+    def test_daily_sheet_combines_rescue_crews_while_mission_keeps_separate_vehicles(self):
         for standby, commander, external, expected_duty, expected_mission, remaining in (
             (["9", "8"], [], ["31"], "9,8", "9,8", ""),
             (["9", "8", "10"], ["2"], ["31"], "9,8", "9,8", "10,2"),
@@ -9857,13 +9832,13 @@ class DutyAmbulanceSplitTests(unittest.TestCase):
             with self.subTest(standby=standby):
                 duty, mission, sheet = self._payloads(standby, commander, external)
                 for hour in range(24):
-                    self.assertEqual(duty[f"_pln_{hour}_3"], "16,28,1")
-                    self.assertEqual(duty[f"_pln_{hour}_4"], expected_duty)
-                    self.assertEqual(duty[f"_pln_{hour}_5"], remaining)
-                    self.assertEqual(duty[f"_pln_{hour}_6"], "30")
+                    self.assertEqual(duty[f"_pln_{hour}_3"], "16,28,1" + (f",{expected_duty}" if expected_duty else ""))
+                    self.assertEqual(duty[f"_pln_{hour}_4"], remaining)
+                    self.assertEqual(duty[f"_pln_{hour}_5"], "30")
+                    self.assertNotIn(f"_pln_{hour}_6", duty)
                     self.assertEqual(mission[f"_pln_{hour}_6"], "16,28,1")
                     self.assertEqual(mission[f"_pln_{hour}_7"], expected_mission)
-                    all_duty_members = [no for column in range(1, 7)
+                    all_duty_members = [no for column in range(1, 6)
                         for no in duty[f"_pln_{hour}_{column}"].split(",") if no]
                     self.assertEqual(len(all_duty_members), len(set(all_duty_members)))
                     self.assertTrue(set(mission[f"_pln_{hour}_6"].split(",")).isdisjoint(
@@ -9872,6 +9847,8 @@ class DutyAmbulanceSplitTests(unittest.TestCase):
                         mission[f"_pln_{hour}_2"].split(",")))
                 self.assertEqual(sheet.cell(10, 11).value, ",".join(standby))
                 self.assertEqual(sheet.cell(10, 14).value, ",".join(commander))
+                if not commander:
+                    self.assertTrue(duty["_areMEMO"].startswith("當日帶隊官：待確認\n"))
 
     def test_duty_single_candidate_returns_to_standby_without_external_staff(self):
         module = legacy_duty_sheet_module()
