@@ -3,14 +3,33 @@ from __future__ import annotations
 import ctypes
 import json
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta
+from itertools import chain
 from pathlib import Path
 from uuid import uuid4
 
 from PySide6.QtCore import QIODevice, QLockFile, QObject, Property, QSaveFile, QTimer, QUrl, Signal, Slot
-from PySide6.QtMultimedia import QSoundEffect
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+
+
+RINGTONE_SUFFIXES = {".wav", ".mp3", ".m4a"}
+
+
+def _save_file(path: Path, chunks: Iterable[bytes]) -> None:
+    target = QSaveFile(str(path))
+    if not target.open(QIODevice.OpenModeFlag.WriteOnly):
+        raise OSError(target.errorString())
+    try:
+        for chunk in chunks:
+            if target.write(chunk) != len(chunk):
+                raise OSError(target.errorString())
+    except BaseException:
+        target.cancelWriting()
+        raise
+    if not target.commit():
+        raise OSError(target.errorString())
 
 
 def is_active_windows_console() -> bool:
@@ -79,6 +98,7 @@ class AlarmController(QObject):
     changed = Signal()
     storageMessageChanged = Signal()
     soundMessageChanged = Signal()
+    ringtonesChanged = Signal()
 
     def __init__(
         self,
@@ -101,7 +121,13 @@ class AlarmController(QObject):
         self._pending: list[dict] = []
         self._storage_message = ""
         self._sound_message = ""
-        self._sound: QSoundEffect | None = None
+        self._ringtone_dir = path.parent / "alarm_ringtones"
+        self._ringtone_setting = path.parent / "alarm_ringtone.txt"
+        self._ringtone_names: list[str] = []
+        self._ringtone_id = ""
+        self._player: QMediaPlayer | None = None
+        self._audio_mode = ""
+        self._playing_path: Path | None = None
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
         self._timer.timeout.connect(self.poll)
@@ -129,6 +155,20 @@ class AlarmController(QObject):
     @Property(str, notify=soundMessageChanged)
     def soundMessage(self) -> str:
         return self._sound_message
+
+    @Property("QVariantList", notify=ringtonesChanged)
+    def ringtoneChoices(self) -> list[dict]:
+        return [{"id": "", "name": "卡農（預設）"}] + [
+            {"id": name, "name": Path(name).stem} for name in self._ringtone_names
+        ]
+
+    @Property(str, notify=ringtonesChanged)
+    def ringtoneId(self) -> str:
+        return self._ringtone_id
+
+    @Property(bool, notify=ringtonesChanged)
+    def previewingRingtone(self) -> bool:
+        return self._audio_mode == "preview"
 
     def _set_storage_message(self, message: str) -> None:
         if message != self._storage_message:
@@ -165,30 +205,158 @@ class AlarmController(QObject):
     def _publish(self, active: bool, views: list[dict]) -> None:
         if active == self._active and views == self._view:
             return
+        became_active = active and not self._active
         self._active = active
         self._view = views
         self._pending = [alarm for alarm in views if alarm["pending"]]
+        if became_active:
+            self._reload_ringtones()
         self._sync_audio()
         self.changed.emit()
 
-    def _sync_audio(self) -> None:
-        if self._pending and self._sound is None:
-            self._sound = QSoundEffect(self)
-            self._sound.setLoopCount(QSoundEffect.Infinite.value)
-            self._sound.setVolume(1.0)
-            self._sound.statusChanged.connect(self._sync_audio)
-            self._sound.setSource(QUrl.fromLocalFile(str(self._sound_path)))
-        message = ""
-        if self._sound is not None:
-            if not self._pending:
-                self._sound.stop()
-            elif self._sound.status() == QSoundEffect.Status.Error:
-                message = "鈴聲無法播放，請確認音訊輸出和鬧鐘音檔。"
-            elif self._sound.status() == QSoundEffect.Status.Ready and not self._sound.isPlaying():
-                self._sound.play()
+    def _reload_ringtones(self) -> None:
+        try:
+            names = sorted(
+                (path.name for path in self._ringtone_dir.iterdir()
+                 if path.suffix.lower() in RINGTONE_SUFFIXES and path.is_file()),
+                key=str.casefold,
+            )
+        except OSError:
+            names = []
+        try:
+            selected = self._ringtone_setting.read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            selected = ""
+        self._ringtone_names = names
+        self._ringtone_id = selected if selected in names else ""
+        self.ringtonesChanged.emit()
+
+    def _selected_ringtone(self) -> Path:
+        return self._ringtone_dir / self._ringtone_id if self._ringtone_id else self._sound_path
+
+    @Slot(str, result=bool)
+    def selectRingtone(self, ringtone_id: str) -> bool:
+        if not self._enabled or not self._active_console():
+            return False
+        if ringtone_id and (ringtone_id not in self._ringtone_names
+                            or not (self._ringtone_dir / ringtone_id).is_file()):
+            self._reload_ringtones()
+            self._set_storage_message("找不到這個鈴聲，請重新選擇。")
+            return False
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            _save_file(self._ringtone_setting, [ringtone_id.encode("utf-8")])
+        except OSError:
+            self.ringtonesChanged.emit()
+            self._set_storage_message("無法儲存共用鈴聲，請檢查共用資料夾的寫入權限。")
+            return False
+        self.stopRingtonePreview()
+        self._set_storage_message("")
+        self._reload_ringtones()
+        return True
+
+    @Slot(QUrl, result=bool)
+    def importRingtone(self, url: QUrl) -> bool:
+        if not self._enabled or not self._active_console():
+            return False
+        source = Path(url.toLocalFile())
+        suffix = source.suffix.lower()
+        if not url.isLocalFile() or suffix not in RINGTONE_SUFFIXES:
+            self._set_storage_message("請選擇 WAV、MP3 或 M4A 音檔。")
+            return False
+        lock = QLockFile(str(self._ringtone_dir.with_suffix(".lock")))
+        lock.setStaleLockTime(0)
+        try:
+            self._ringtone_dir.mkdir(parents=True, exist_ok=True)
+            if not lock.tryLock(0):
+                if lock.error() == QLockFile.LockError.PermissionError:
+                    raise PermissionError
+                self._set_storage_message("共用鈴聲正在儲存，請稍後再試。")
+                return False
+            stem = source.stem[:80].rstrip(" .") or "鈴聲"
+            destination = self._ringtone_dir / f"{stem}{suffix}"
+            number = 2
+            while destination.exists():
+                destination = self._ringtone_dir / f"{stem} ({number}){suffix}"
+                number += 1
+            with source.open("rb") as recording:
+                first = recording.read(128 * 1024)
+                if not first:
+                    self._set_storage_message("這個音檔沒有內容，請選擇其他檔案。")
+                    return False
+                _save_file(destination, chain((first,), iter(lambda: recording.read(128 * 1024), b"")))
+        except OSError:
+            self._set_storage_message("無法匯入鈴聲，請確認音檔可以讀取，且共用資料夾可以寫入。")
+            return False
+        finally:
+            lock.unlock()
+        self._reload_ringtones()
+        return self.selectRingtone(destination.name)
+
+    def _set_sound_message(self, message: str) -> None:
         if message != self._sound_message:
             self._sound_message = message
             self.soundMessageChanged.emit()
+
+    @Slot()
+    def previewRingtone(self) -> None:
+        if self._active and not self._pending and self._active_console():
+            self._set_sound_message("")
+            self._play_ringtone("preview", self._selected_ringtone())
+
+    @Slot()
+    def stopRingtonePreview(self) -> None:
+        if self._audio_mode == "preview":
+            self._stop_ringtone()
+
+    def _play_ringtone(self, mode: str, path: Path) -> None:
+        if self._player is None:
+            self._player = QMediaPlayer(self)
+            output = QAudioOutput(self._player)
+            output.setVolume(1.0)
+            self._player.setAudioOutput(output)
+            self._player.errorOccurred.connect(self._playback_error)
+            self._player.mediaStatusChanged.connect(self._media_status_changed)
+        self._audio_mode = mode
+        self._playing_path = path
+        loops = QMediaPlayer.Loops.Infinite if mode == "alarm" else QMediaPlayer.Loops.Once
+        self._player.setLoops(loops.value)
+        self._player.setSource(QUrl.fromLocalFile(str(path)))
+        if self._audio_mode == mode and self._playing_path == path:
+            self._player.setPosition(0)
+            self._player.play()
+        self.ringtonesChanged.emit()
+
+    def _stop_ringtone(self) -> None:
+        if self._audio_mode:
+            self._audio_mode = ""
+            self._playing_path = None
+            self._player.stop()
+            self._player.setSource(QUrl())
+            self.ringtonesChanged.emit()
+
+    def _playback_error(self, _error, _message: str) -> None:
+        if self._audio_mode == "alarm" and self._playing_path != self._sound_path:
+            self._set_sound_message("自訂鈴聲無法播放，已切換為卡農。")
+            self._play_ringtone("alarm", self._sound_path)
+        elif self._audio_mode == "alarm":
+            self._set_sound_message("鈴聲無法播放，請確認音訊輸出和鬧鐘音檔。")
+        elif self._audio_mode == "preview":
+            self._stop_ringtone()
+            self._set_sound_message("這個鈴聲無法播放，請選擇可播放的音檔。")
+
+    def _media_status_changed(self, status) -> None:
+        if status == QMediaPlayer.MediaStatus.EndOfMedia:
+            self.stopRingtonePreview()
+
+    def _sync_audio(self) -> None:
+        if self._pending:
+            if self._audio_mode != "alarm":
+                self._set_sound_message("")
+                self._play_ringtone("alarm", self._selected_ringtone())
+        elif self._audio_mode == "alarm" or not self._active:
+            self._stop_ringtone()
+            self._set_sound_message("")
 
     def _read(self) -> list[Alarm]:
         try:
@@ -204,14 +372,7 @@ class AlarmController(QObject):
 
     def _write(self, alarms: list[Alarm]) -> None:
         payload = json.dumps([alarm.record() for alarm in alarms], ensure_ascii=False, indent=2).encode("utf-8")
-        target = QSaveFile(str(self._path))
-        if not target.open(QIODevice.OpenModeFlag.WriteOnly):
-            raise OSError(target.errorString())
-        if target.write(payload) != len(payload):
-            target.cancelWriting()
-            raise OSError(target.errorString())
-        if not target.commit():
-            raise OSError(target.errorString())
+        _save_file(self._path, [payload])
 
     def _change(self, update: Callable[[list[Alarm], datetime], None]) -> bool:
         if not self._enabled or not self._active_console():

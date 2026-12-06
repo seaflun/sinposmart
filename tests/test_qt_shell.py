@@ -34838,43 +34838,88 @@ class SharedAlarmTests(unittest.TestCase):
         self.assertFalse(controller.saveAlarm("", "15:10", "保留原資料", []))
         self.assertEqual(self.path.read_bytes(), b"damaged")
 
-    def test_alarm_ringtone_loops_and_only_stops_after_acknowledgement(self):
-        from datetime import datetime
-        from PySide6.QtMultimedia import QSoundEffect
+    def test_imported_ringtone_is_available_to_the_next_windows_user(self):
+        from PySide6.QtCore import QUrl
         import wave
 
-        asset = PACKAGE_ROOT / "qt_app" / "assets" / "alarm-soft-electric-bell.wav"
+        source = Path(self.root) / "交班提醒.wav"
+        with wave.open(str(source), "wb") as recording:
+            recording.setparams((1, 2, 44100, 0, "NONE", "not compressed"))
+            recording.writeframes(bytes(8820))
+        first = self.controller("first")
+        self.assertEqual(first.ringtoneChoices, [{"id": "", "name": "卡農（預設）"}])
+        self.assertTrue(first.importRingtone(QUrl.fromLocalFile(str(source))))
+        selected = first.ringtoneId
+        imported = self.path.parent / "alarm_ringtones" / selected
+        self.assertEqual(imported.read_bytes(), source.read_bytes())
+        self.assertFalse(first.importRingtone(QUrl("https://example.test/ringtone.wav")))
+        self.assertFalse(first.selectRingtone("../交班提醒.wav"))
+        self.assertEqual(first.ringtoneId, selected)
+
+        self.active_user = "second"
+        first.poll()
+        second = self.controller("second")
+        self.assertEqual(second.ringtoneId, selected)
+        self.assertIn({"id": selected, "name": "交班提醒"}, second.ringtoneChoices)
+        self.assertTrue(second.selectRingtone(""))
+        self.assertEqual(self.controller("second").ringtoneId, "")
+        self.assertTrue(imported.is_file())
+
+    def test_alarm_ringtone_supersedes_preview_and_stops_after_the_last_acknowledgement(self):
+        from datetime import datetime
+        from PySide6.QtCore import QUrl
+        from PySide6.QtMultimedia import QMediaPlayer
+        import wave
+
+        asset = PACKAGE_ROOT / "qt_app" / "assets" / "alarm-canon.wav"
         with wave.open(str(asset), "rb") as recording:
             self.assertEqual((recording.getsampwidth(), recording.getframerate()), (2, 44100))
             self.assertGreater(recording.getnframes(), 5 * recording.getframerate())
 
-        with patch("qt_app.controllers.alarm_controller.QSoundEffect") as effect:
-            effect.Infinite = QSoundEffect.Infinite
-            effect.Status = QSoundEffect.Status
-            sound = effect.return_value
-            sound.status.return_value = QSoundEffect.Status.Ready
-            sound.isPlaying.return_value = False
+        with patch("qt_app.controllers.alarm_controller.QMediaPlayer") as media, patch(
+            "qt_app.controllers.alarm_controller.QAudioOutput"
+        ):
+            media.Loops = QMediaPlayer.Loops
+            media.MediaStatus = QMediaPlayer.MediaStatus
+            player = media.return_value
             controller = self.create(
                 self.path, asset, clock=lambda: self.clock, active_console=lambda: True,
             )
             self.addCleanup(controller.shutdown)
+            controller.poll()
             self.assertTrue(controller.saveAlarm("", "15:01", "第一則", []))
             self.assertTrue(controller.saveAlarm("", "15:01", "第二則", []))
+            self.assertTrue(controller.importRingtone(QUrl.fromLocalFile(str(asset))))
+            selected = self.path.parent / "alarm_ringtones" / controller.ringtoneId
+            controller.previewRingtone()
+            self.assertTrue(controller.previewingRingtone)
+            self.assertEqual(player.setLoops.call_args.args, (QMediaPlayer.Loops.Once.value,))
+            self.assertEqual(player.setSource.call_args.args[0].toLocalFile(), selected.as_posix())
+            self.assertEqual(controller.pendingCount, 0)
+            player.mediaStatusChanged.connect.call_args.args[0](QMediaPlayer.MediaStatus.EndOfMedia)
+            self.assertFalse(controller.previewingRingtone)
+            controller.previewRingtone()
+
             self.clock = datetime(2026, 12, 4, 15, 1)
             controller.poll()
-            sound.setLoopCount.assert_called_once_with(QSoundEffect.Infinite.value)
-            self.assertEqual(sound.setSource.call_args.args[0].toLocalFile(), asset.as_posix())
-            sound.play.assert_called_once()
-            sound.isPlaying.return_value = True
+            self.assertFalse(controller.previewingRingtone)
+            self.assertEqual(player.setLoops.call_args.args, (QMediaPlayer.Loops.Infinite.value,))
+            self.assertEqual(player.setSource.call_args.args[0].toLocalFile(), selected.as_posix())
+
+            player.errorOccurred.connect.call_args.args[0](QMediaPlayer.Error.FormatError, "")
+            self.assertEqual(player.setSource.call_args.args[0].toLocalFile(), asset.as_posix())
+            self.assertIn("卡農", controller.soundMessage)
+            player.play.reset_mock()
+            player.stop.reset_mock()
             self.assertTrue(controller.acknowledgeAlarm(controller.pendingAlarm["id"]))
-            sound.play.assert_called_once()
-            sound.stop.assert_not_called()
+            player.play.assert_not_called()
+            player.stop.assert_not_called()
             self.assertTrue(controller.acknowledgeAlarm(controller.pendingAlarm["id"]))
-            sound.stop.assert_called_once()
+            player.stop.assert_called_once()
 
     def test_qml_title_menu_saves_a_daily_alarm_and_opens_topmost_reminder(self):
         from datetime import datetime
-        from PySide6.QtCore import QMetaObject, QObject, Qt
+        from PySide6.QtCore import Q_ARG, QMetaObject, QObject, Qt, QUrl
         from PySide6.QtTest import QTest
         from app_core.session import LoginSession
         from qt_app.main import STARTUP_SMOKE_ARG, cleanup_acceptance_directory, create_app_controller, create_engine
@@ -34909,6 +34954,16 @@ class SharedAlarmTests(unittest.TestCase):
             self.assertTrue(QMetaObject.invokeMethod(item, "triggered"))
             QTest.qWait(25)
             self.assertTrue(settings.property("visible"))
+            ringtone = settings.findChild(QObject, "alarmRingtoneCombo")
+            self.assertEqual(ringtone.property("currentText"), "卡農（預設）")
+            self.assertTrue(settings.findChild(QObject, "alarmPreviewRingtoneButton").property("enabled"))
+            self.assertTrue(settings.findChild(QObject, "alarmImportRingtoneButton").property("enabled"))
+            canon = PACKAGE_ROOT / "qt_app" / "assets" / "alarm-canon.wav"
+            self.assertTrue(alarm.importRingtone(QUrl.fromLocalFile(str(canon))))
+            self.assertEqual(ringtone.property("currentText"), "alarm-canon")
+            self.assertTrue(QMetaObject.invokeMethod(ringtone, "activated", Q_ARG(int, 0)))
+            self.assertEqual(alarm.ringtoneId, "")
+            self.assertEqual(ringtone.property("currentText"), "卡農（預設）")
 
             settings.findChild(QObject, "alarmTimeField").setProperty("text", "15:01")
             settings.findChild(QObject, "alarmReminderField").setProperty("text", "測試鬧鐘 <第一則>")

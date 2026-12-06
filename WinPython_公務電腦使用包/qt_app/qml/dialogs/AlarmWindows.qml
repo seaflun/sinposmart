@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs
 import QtQuick.Layouts
 import "../components"
 import "../styles"
@@ -35,12 +36,22 @@ Item {
         title: "鬧鐘提醒"
         transientParent: alarmWindows.hostWindow
         width: 478
-        height: 468
+        height: 508
         minimumWidth: 440
-        minimumHeight: 420
+        minimumHeight: 458
         color: Design.background
         property string editingId: ""
         property var selectedDays: []
+
+        onVisibleChanged: if (!visible) alarmWindows.controller.stopRingtonePreview()
+
+        FileDialog {
+            id: ringtoneFile
+            title: "選擇鬧鐘鈴聲"
+            fileMode: FileDialog.OpenFile
+            nameFilters: ["音檔 (*.wav *.mp3 *.m4a)"]
+            onAccepted: alarmWindows.controller.importRingtone(selectedFile)
+        }
 
         function resetForm() {
             editingId = ""
@@ -66,6 +77,50 @@ Item {
                 font.pixelSize: Design.panelTitleSize
                 font.bold: true
                 color: Design.text
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    text: "共用鈴聲"
+                    color: Design.text
+                    font.pixelSize: Design.bodySize
+                }
+                AppleComboBox {
+                    objectName: "alarmRingtoneCombo"
+                    Layout.fillWidth: true
+                    Accessible.name: "共用鈴聲"
+                    model: alarmWindows.controller.ringtoneChoices
+                    textRole: "name"
+                    valueRole: "id"
+                    currentIndex: alarmWindows.controller.ringtoneChoices.findIndex(
+                                      choice => choice.id === alarmWindows.controller.ringtoneId)
+                    onActivated: index => alarmWindows.controller.selectRingtone(valueAt(index))
+                }
+                AppleButton {
+                    objectName: "alarmPreviewRingtoneButton"
+                    text: alarmWindows.controller.previewingRingtone ? "停止試播" : "試播"
+                    enabled: alarmWindows.controller.pendingCount === 0
+                    onClicked: {
+                        if (alarmWindows.controller.previewingRingtone)
+                            alarmWindows.controller.stopRingtonePreview()
+                        else
+                            alarmWindows.controller.previewRingtone()
+                    }
+                }
+                AppleButton {
+                    objectName: "alarmImportRingtoneButton"
+                    text: "新增鈴聲"
+                    onClicked: ringtoneFile.open()
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                visible: text.length > 0 && alarmWindows.controller.pendingCount === 0
+                text: alarmWindows.controller.soundMessage
+                wrapMode: Text.Wrap
+                color: Design.dangerStrong
             }
 
             ListView {

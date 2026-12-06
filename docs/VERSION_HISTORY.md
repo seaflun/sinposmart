@@ -10,6 +10,7 @@
 
 | 版本 | 更新時間 | 更新摘要 | 完整說明 |
 | --- | --- | --- | --- |
+| `2026.12.06.1601` | 2026-12-06 16:01（台北時間） | 鬧鐘預設改為卡農，新增共用鈴聲的匯入、切換與試播。 | [Release](https://github.com/seaflun/sinposmart/releases/tag/public-package-2026.12.06.1601) |
 | `2026.12.06.1457` | 2026-12-06 14:57（台北時間） | 每日勤務表合併救護車組，附記帶隊官採用當日指揮官番號。 | [Release](https://github.com/seaflun/sinposmart/releases/tag/public-package-2026.12.06.1457) |
 | `2026.12.06.0933` | 2026-12-06 09:33（台北時間） | 休息時間登打保留 Excel 未排日期的網站資料，修正跨消防日返隊及退勤顯示，新增每日鬧鐘。 | [Release](https://github.com/seaflun/sinposmart/releases/tag/public-package-2026.12.06.0933) |
 | `2026.10.30.1001` | 2026-10-30 10:01（台北時間） | 通報依成功或實際交接切換收取人；公務帳密錯誤安全登出；精簡截圖設定並增加扣除人力確認。 | [Release](https://github.com/seaflun/sinposmart/releases/tag/public-package-2026.10.30.1001) |

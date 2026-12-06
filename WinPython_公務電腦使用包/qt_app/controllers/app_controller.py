@@ -146,7 +146,7 @@ class AppController(QObject):
         package_root = Path(__file__).resolve().parents[2]
         self._alarm_controller = AlarmController(
             package_root.parent / "local_data" / "DutyAutomation" / "alarms.json",
-            package_root / "qt_app" / "assets" / "alarm-soft-electric-bell.wav",
+            package_root / "qt_app" / "assets" / "alarm-canon.wav",
             enabled=not self._read_only_acceptance,
             parent=self,
         )
