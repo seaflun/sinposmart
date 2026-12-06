@@ -10,7 +10,7 @@
 
 | 版本 | 更新時間 | 更新摘要 | 完整說明 |
 | --- | --- | --- | --- |
-| `2026.12.06.0928` | 2026-12-06 09:28（台北時間） | 修正跨消防日休息返隊與未返隊退勤列，將小工具移到標題列並新增每日鬧鐘。 | [Release](https://github.com/seaflun/sinposmart/releases/tag/public-package-2026.12.06.0928) |
+| `2026.12.06.0933` | 2026-12-06 09:33（台北時間） | 休息時間登打保留 Excel 未排日期的網站資料，修正跨消防日返隊及退勤顯示，新增每日鬧鐘。 | [Release](https://github.com/seaflun/sinposmart/releases/tag/public-package-2026.12.06.0933) |
 | `2026.10.30.1001` | 2026-10-30 10:01（台北時間） | 通報依成功或實際交接切換收取人；公務帳密錯誤安全登出；精簡截圖設定並增加扣除人力確認。 | [Release](https://github.com/seaflun/sinposmart/releases/tag/public-package-2026.10.30.1001) |
 | `2026.10.29.2018` | 2026-10-29 20:18（台北時間） | 校正通報補查已讀狀態與待確認數量，精準顯示試算表比對逾時及Chrome啟動錯誤，補安全列表與標讀診斷。 | [Release](https://github.com/seaflun/sinposmart/releases/tag/public-package-2026.10.29.2018) |
 | `2026.10.29.1919` | 2026-10-29 19:19（台北時間） | 勤務附記儲存後重新查詢比對，漏存不再回報成功；後台顯示當次附記及驗證狀態，問題包保留扣除快照。 | [Release](https://github.com/seaflun/sinposmart/releases/tag/public-package-2026.10.29.1919) |

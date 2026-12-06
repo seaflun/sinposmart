@@ -437,10 +437,13 @@ def submit_rest_entries(
             person = find_person_link(driver, "", target_name=person.name, strict_target_name=True)
         if not plan.confirmed_days:
             raise RuntimeError("Excel 找不到可確認的休息時間日期，已停止變更。")
-        status(f"已核對 Excel {len(plan.confirmed_days)} 個勤務日，開始比對網頁紀錄。")
+        scheduled_days = frozenset(entry.duty_day for entry in plan.entries)
+        if not scheduled_days:
+            return "Excel 未排定本人的休息時段，保留網站原有紀錄。"
+        status(f"Excel 有排定本人休息的勤務日共 {len(scheduled_days)} 天，開始比對網頁紀錄。")
         inserted, kept, deleted = synchronize_person_rest(
             driver, person, plan.roc_year, plan.month, plan.entries,
-            confirmed_days=plan.confirmed_days, status=status, report_stage=report_stage,
+            confirmed_days=scheduled_days, status=status, report_stage=report_stage,
             reopen=reopen_for_readback,
         )
         if keep_browser_open:

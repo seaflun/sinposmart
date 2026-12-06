@@ -7703,7 +7703,7 @@ class RestMonthlyServiceTests(unittest.TestCase):
         browser_started = threading.Event()
         events: list[str] = []
         driver = SimpleNamespace()
-        plan = module.RestPlan(115, 8, frozenset({1}), (module.RestEntry(1, 1, 8, 1, 10),))
+        plan = module.RestPlan(115, 8, frozenset({1, 2}), (module.RestEntry(1, 1, 8, 1, 10),))
 
         def parse_entries(*_args, **_kwargs):
             parse_started.set()
@@ -7753,6 +7753,27 @@ class RestMonthlyServiceTests(unittest.TestCase):
         quit_browser.assert_not_called()
         self.assertIn(driver, module.RETAINED_DRIVERS)
         module.RETAINED_DRIVERS.remove(driver)
+
+    def test_rest_submission_keeps_website_rest_when_excel_only_lists_other_people(self) -> None:
+        import rest_time_automation as module
+
+        plan = module.RestPlan(115, 12, frozenset({5, 6}), ())
+        with patch.multiple(
+            module,
+            validate_workbook_year_month=Mock(),
+            parse_rest_entries=Mock(return_value=plan),
+            build_initialized_driver=Mock(return_value=object()),
+            select_base_month=Mock(),
+            find_person_link=Mock(return_value=module.PersonLink("測試人員", "10", 0)),
+            synchronize_person_rest=Mock(return_value=(0, 0, 2)),
+            close_duty_base_browser=Mock(),
+        ):
+            result = module.submit_rest_entries(
+                "fixture-user", "fixture-password", Path("fixture.xlsx"), False,
+                actor_name="測試人員", expected_roc_year=115, expected_month=12,
+            )
+            module.synchronize_person_rest.assert_not_called()
+        self.assertIn("保留網站原有紀錄", result)
 
     def test_rest_submission_verifies_table_and_month_after_notices(self) -> None:
         import rest_time_automation as module
