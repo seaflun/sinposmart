@@ -4593,16 +4593,15 @@ try {
                         return True
                 raise AssertionError("勤務設定完成後的表格未在測試期間就緒")
 
-        with mock.patch.object(module, "super_js_execute", side_effect=[False, False, True]) as execute:
+        with mock.patch.object(module, "super_js_execute", side_effect=[False, False, True, False]) as execute:
             self.assertTrue(module.wait_for_duty_result_grid(driver, DutyGridWait()))
 
-        self.assertEqual(execute.call_count, 3)
-        self.assertTrue(
-            all(
-                call.args == (driver, "_pln_8_1", "exists")
-                for call in execute.call_args_list
-            )
-        )
+        self.assertEqual(execute.call_args_list, [
+            mock.call(driver, "_pln_8_1", "editable"),
+            mock.call(driver, "_pln_8_1", "editable"),
+            mock.call(driver, "_pln_8_1", "editable"),
+            mock.call(driver, "_pln_8_2", "editable"),
+        ])
 
     def test_duty_query_waits_for_current_date_frame_before_popup_preflight(self) -> None:
         source = (package_dir() / "duty_sheet_legacy" / "sinposmart_1.py").read_text(
