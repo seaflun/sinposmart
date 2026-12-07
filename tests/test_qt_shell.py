@@ -14824,7 +14824,7 @@ class QtShellTests(unittest.TestCase):
         self.assertEqual(duty_shift_label({"today": {"rows": rows}}, "10"), "08 - 10")
 
     def test_qml_login_status_keeps_both_cached_and_live_duty_spans(self):
-        from PySide6.QtCore import QObject
+        from PySide6.QtCore import QObject, QPointF
         from PySide6.QtTest import QTest
         from app_core.credential_repository import CredentialRepository
         from app_core.schedule_repository import business_roc_date
@@ -14836,7 +14836,6 @@ class QtShellTests(unittest.TestCase):
             controller = AppController(
                 repository=CredentialRepository(Path(directory) / "saved.json", "test", None),
                 read_only_acceptance=True,
-                offline_fixture_acceptance=True,
             )
             engine = create_engine(controller)
             root = engine.rootObjects()[0]
@@ -14858,7 +14857,46 @@ class QtShellTests(unittest.TestCase):
                             QTest.qWait(25)
                             expected = f"已登入：隊員 測試員，今日值班時段：{label}。"
                             self.assertEqual(controller.sessionController.loginStatus, expected)
-                            self.assertEqual(root.findChild(QObject, "loggedInStatusLabel").property("text"), expected)
+                            self.assertEqual(root.findChild(QObject, "loggedInStatusLabel").property("text"),
+                                             expected.replace(" - ", "\u00a0-\u00a0"))
+
+                root.setWidth(root.minimumWidth())
+                short_status = "已登入：隊員 測試員，今日值班時段：22 - 08。"
+                controller.sessionController._set_status(short_status)
+                QTest.qWait(33)
+                status = root.findChild(QObject, "loggedInStatusLabel")
+                logout = root.findChild(QObject, "logoutButton")
+                self.assertTrue(logout.isVisible())
+                self.assertEqual(status.property("lineCount"), 1)
+                panel = status.parentItem().parentItem().parentItem()
+                single_line_height = panel.height()
+                spans = "、".join(f"{hour:02d} - {hour + 1:02d}" for hour in range(0, 24, 2))
+                message = f"已登入：隊員 測試員，今日值班時段：{spans}。"
+
+                for suffix in ("", "；NAS 帳密同步失敗，稍後重試。"):
+                    with self.subTest(has_warning=bool(suffix)):
+                        controller.sessionController._set_status(message + suffix)
+                        QTest.qWait(33)
+                        if suffix:
+                            error_bar = root.findChild(QObject, "loggedInErrorStatusBar")
+                            self.assertTrue(error_bar.isVisible())
+                            label = next(child for child in error_bar.findChildren(QObject)
+                                         if child.property("text") == message + suffix)
+                        else:
+                            label = status
+                        self.assertTrue(label.isVisible())
+                        self.assertGreater(label.property("lineCount"), 1)
+                        self.assertFalse(label.property("truncated"))
+                        self.assertGreaterEqual(label.height(), label.property("contentHeight"))
+                        self.assertGreater(panel.height(), single_line_height)
+                        bottom_right = label.mapToItem(panel, QPointF(label.width(), label.height()))
+                        self.assertLessEqual(bottom_right.y(), panel.height())
+                        self.assertLessEqual(bottom_right.x(), logout.mapToItem(panel, QPointF()).x())
+
+                controller.sessionController._set_status(short_status)
+                QTest.qWait(33)
+                self.assertEqual(status.property("lineCount"), 1)
+                self.assertEqual(panel.height(), single_line_height)
             finally:
                 root.close()
                 controller.shutdown()
@@ -15871,7 +15909,7 @@ ApplicationWindow {
             QTest.qWait(30)
             received_color = indicator.property("color")
             self.assertNotIn(received_color, (idle_color, running_color))
-            self.assertIn("最近確認的班次有通報", indicator.property("statusDescription"))
+            self.assertIn("本班已收到通報", indicator.property("statusDescription"))
             self.assertEqual(card.property("height"), original_height)
             notice._job = None
             notice.stateChanged.emit()
@@ -21252,7 +21290,8 @@ if return_code != 0 or loaded:
         ):
             with self.subTest(hour=hour, minute=minute, manual=manual, from_pause=from_pause), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory)
-                queue = UnreturnedReturnQueue(path)
+                submit_at = datetime(2026, 12, 6, hour, minute)
+                queue = UnreturnedReturnQueue(path, now_factory=lambda: submit_at)
                 controller = DutyController(repository=ScheduleRepository(path), unreturned_return_queue=queue)
                 try:
                     controller.set_actor_no("21")
@@ -21261,7 +21300,7 @@ if return_code != 0 or loaded:
                             "target_date": "1151205", "today": fifth, "tomorrow": sixth, "actions": [plan],
                         })
                         controller.handle_submission_result(0, "paused_external", "等待返隊", "result.json")
-                        record, = UnreturnedReturnQueue(path).active_records()
+                        record, = UnreturnedReturnQueue(path, now_factory=lambda: submit_at).active_records()
                         self.assertEqual(record["action"]["rest_checkout_end_at"], "2026-12-06T10:00")
                     else:
                         record, _created = queue.pause(
@@ -21271,7 +21310,6 @@ if return_code != 0 or loaded:
                     controller.replace_schedule_data({
                         "target_date": "1151206", "yesterday": fifth, "today": today, "actions": [],
                     })
-                    submit_at = datetime(2026, 12, 6, hour, minute)
                     if manual:
                         requests = controller.queued_external_return_manual_submission_requests(
                             "fixture-user", "fixture-password", record["queue_id"], submit_at=submit_at,

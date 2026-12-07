@@ -743,7 +743,7 @@ class NoticeCollectionTests(unittest.TestCase):
                 self.assertEqual(confirmed_notice_responsibility(context, {}, set(), now,
                     live=True, previous=previous)["status"], "unknown")
 
-    def test_shift_reminder_uses_confirmed_receipts_and_survives_restart(self):
+    def test_actual_shift_count_uses_confirmed_receipts_and_survives_restart(self):
         from app_core.notice_collection_service import NoticeCollectionError, NoticeCollectionService
         proof = {"schema_version": 1, "status": "confirmed", "actorNo": "1", "name": "持續值班甲",
                  "role": "隊員", "capturedAt": "2026-10-21T09:00:00+08:00",
@@ -752,17 +752,49 @@ class NoticeCollectionTests(unittest.TestCase):
             service = NoticeCollectionService(Path(directory), browser=FakeBrowser([notice(1)]),
                 poster=lambda payload: ({"status": "success", "existingKeys": [], "retryKeys": []}
                     if payload["action"] == "checkExisting" else write_response(payload, ["1"])))
-            self.assertFalse(service.has_notices_for_responsibility(proof))
+            self.assertEqual(service.counts(datetime(2026, 10, 21, 9), responsibility=proof)[0], 0)
             service.collect("synthetic", datetime(2026, 10, 21, 9), responsibility=proof)
             restarted = NoticeCollectionService(Path(directory), browser=FakeBrowser())
-            self.assertTrue(restarted.has_notices_for_responsibility(proof))
-            self.assertFalse(restarted.has_notices_for_responsibility({**proof, "evidenceKey": "b" * 64}))
-            self.assertFalse(restarted.has_notices_for_responsibility({**proof, "status": "unknown"}))
+            self.assertEqual(restarted.counts(datetime(2026, 10, 21, 9), responsibility=proof)[0], 1)
+            self.assertEqual(restarted.counts(datetime(2026, 10, 21, 9), responsibility={**proof, "evidenceKey": "b" * 64})[0], 1)
+            self.assertEqual(restarted.counts(datetime(2026, 10, 21, 9), responsibility={**proof, "actorNo": "2"})[0], 0)
+            following = {**proof, "capturedAt": "2026-10-21T10:10:00+08:00",
+                         "handoffSlotAt": "2026-10-21T10:05:00+08:00"}
+            self.assertEqual(restarted.counts(datetime(2026, 10, 21, 10, 10), responsibility=following)[0], 0)
+            self.assertEqual(restarted.counts(datetime(2026, 10, 21, 9), responsibility={"status": "unknown"}), (0, 1))
             restarted._state_error = True
             with self.assertRaises(NoticeCollectionError):
-                restarted.has_notices_for_responsibility(proof)
+                restarted.counts(datetime(2026, 10, 21, 9), responsibility=proof)[0]
 
-    def test_manual_reminder_belongs_to_first_observed_duty_and_excludes_older_publications(self):
+    def test_verified_handoff_can_count_an_unsigned_receipt_by_its_original_time(self):
+        from app_core.notice_collection_service import NoticeCollectionService
+
+        proof = {"schema_version": 1, "status": "confirmed", "actorNo": "1", "name": "接班人員",
+                 "role": "隊員", "capturedAt": "2026-10-21T10:05:00+08:00",
+                 "handoffSlotAt": "2026-10-21T10:00:00+08:00", "evidenceKey": "a" * 64}
+        with tempfile.TemporaryDirectory() as directory:
+            browser = FakeBrowser()
+            service = NoticeCollectionService(Path(directory), browser=browser,
+                poster=lambda payload: ({"status": "success", "existingKeys": [], "retryKeys": []}
+                    if payload["action"] == "checkExisting" else write_response(
+                        payload, [row["key"] for row in payload["records"]])))
+            for key, minute, second in ((1, 0, 59), (2, 1, 20), (3, 2, 0)):
+                browser.rows = [notice(key)]
+                service.collect("synthetic", datetime(2026, 10, 21, 10, minute, second))
+            browser.rows = [notice(4)]
+            service.collect("synthetic", datetime(2026, 10, 21, 10, 3), responsibility={
+                **proof, "actorNo": "2", "name": "前班人員",
+                "handoffSlotAt": "2026-10-21T08:00:00+08:00",
+                "capturedAt": "2026-10-21T10:03:00+08:00",
+            })
+            reopened = NoticeCollectionService(Path(directory), browser=FakeBrowser())
+            now = datetime(2026, 10, 21, 10, 5)
+            self.assertEqual(reopened.counts(now, responsibility=proof), (0, 4))
+            self.assertEqual(reopened.counts(now, responsibility={
+                **proof, "verifiedReceiptFrom": "2026-10-21T10:02:00+08:00",
+            }), (1, 4))
+
+    def test_read_publication_backfill_only_counts_toward_daily_total(self):
         from app_core.notice_collection_service import NoticeCollectionService
         proof = {"schema_version": 1, "status": "confirmed", "actorNo": "1", "name": "持續值班甲",
                  "role": "隊員", "capturedAt": "2026-10-21T09:00:00+08:00",
@@ -773,15 +805,17 @@ class NoticeCollectionTests(unittest.TestCase):
             service = NoticeCollectionService(Path(directory), browser=browser,
                 poster=lambda _payload: self.fail("manual observation must not write to Sheets"))
             service.collect("synthetic", datetime(2026, 10, 21, 9), responsibility=proof)
-            self.assertTrue(service.has_notices_for_responsibility(proof))
-            following = {**proof, "capturedAt": "2026-10-21T10:00:00+08:00", "evidenceKey": "b" * 64}
+            self.assertEqual(service.counts(datetime(2026, 10, 21, 9), responsibility=proof)[0], 0)
+            following = {**proof, "capturedAt": "2026-10-21T10:00:00+08:00",
+                         "handoffSlotAt": "2026-10-21T10:00:00+08:00", "evidenceKey": "b" * 64}
             service.collect("synthetic", datetime(2026, 10, 21, 10), responsibility=following)
             restarted = NoticeCollectionService(Path(directory), browser=browser)
-            self.assertTrue(restarted.has_notices_for_responsibility(proof))
-            self.assertFalse(restarted.has_notices_for_responsibility(following))
+            self.assertEqual(restarted.counts(datetime(2026, 10, 21, 9), responsibility=proof)[0], 0)
+            self.assertEqual(restarted.counts(datetime(2026, 10, 21, 10)), (0, 1))
+            self.assertEqual(restarted.counts(datetime(2026, 10, 21, 10, 10), responsibility=following)[0], 0)
             browser.recent_rows = [{**notice(2), "isUnread": False, "publishedAt": "2026-10-21T07:00:00+08:00"}]
             restarted.collect("synthetic", datetime(2026, 10, 21, 10), responsibility=following)
-            self.assertFalse(restarted.has_notices_for_responsibility(following))
+            self.assertEqual(restarted.counts(datetime(2026, 10, 21, 10, 10), responsibility=following)[0], 0)
             report = restarted.report_parts("reminder-fixture", "success", datetime(2026, 10, 21, 10),
                                             next_check=datetime(2026, 10, 21, 10, 3))[0]
             self.assertNotIn("observed_duty_key", str(report))
@@ -810,6 +844,7 @@ class NoticeCollectionTests(unittest.TestCase):
         login = datetime(2026, 10, 27, 10, 5)
         window = confirmed_notice_signing_backfill(data, official, login, "25", proof)
         self.assertEqual(window["backfillFrom"], "2026-10-27T10:02:00+08:00")
+        self.assertEqual(proof["verifiedReceiptFrom"], window["backfillFrom"])
         self.assertEqual(window["capturedAt"], "2026-10-27T10:05:00+08:00")
         self.assertEqual(window["handoffSlotAt"], proof["handoffSlotAt"])
         self.assertIsNone(confirmed_notice_signing_backfill(data, official, login, "4", proof))

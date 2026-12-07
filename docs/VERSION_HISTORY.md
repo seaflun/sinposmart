@@ -10,6 +10,7 @@
 
 | 版本 | 更新時間 | 更新摘要 | 完整說明 |
 | --- | --- | --- | --- |
+| `2026.12.07.1922` | 2026-12-07 19:22（台北時間） | 依正式交班與收取時間確認當班通報，調整紅點和長值班時段的顯示。 | [Release](https://github.com/seaflun/sinposmart/releases/tag/public-package-2026.12.07.1922) |
 | `2026.12.06.1601` | 2026-12-06 16:01（台北時間） | 鬧鐘預設改為卡農，新增共用鈴聲的匯入、切換與試播。 | [Release](https://github.com/seaflun/sinposmart/releases/tag/public-package-2026.12.06.1601) |
 | `2026.12.06.1457` | 2026-12-06 14:57（台北時間） | 每日勤務表合併救護車組，附記帶隊官採用當日指揮官番號。 | [Release](https://github.com/seaflun/sinposmart/releases/tag/public-package-2026.12.06.1457) |
 | `2026.12.06.0933` | 2026-12-06 09:33（台北時間） | 休息時間登打保留 Excel 未排日期的網站資料，修正跨消防日返隊及退勤顯示，新增每日鬧鐘。 | [Release](https://github.com/seaflun/sinposmart/releases/tag/public-package-2026.12.06.0933) |

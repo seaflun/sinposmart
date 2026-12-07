@@ -165,7 +165,6 @@ class NoticeCollectionController(QObject):
         self._login_expired = False
         self._protection_text = ""
         self._shift_text = "值班時段待取得"
-        self._reminder_duty_key = ""
         self._has_shift_notices = False
         self._notice = ""
         self._verification_status = "尚未驗證通報帳號。"
@@ -417,26 +416,21 @@ class NoticeCollectionController(QObject):
             responsibility = self._responsibility_provider(now) if self._responsibility_provider else None
         except Exception:
             responsibility = None
-        duty_key = notice_responsibility_key(responsibility)
-        if duty_key:
-            if duty_key != self._reminder_duty_key:
-                self._reminder_duty_key = duty_key
-                self._has_shift_notices = False
-            try:
-                if self._service.has_notices_for_responsibility(responsibility) is True:
-                    self._has_shift_notices = True
-            except NoticeCollectionError:
-                pass  # A read failure cannot clear a reminder within the same confirmed duty.
+        verified_duty = bool(notice_responsibility_key(responsibility))
         shift = current_shift(self._schedule_data, now)
         shift_text = shift.label if shift is not None else "值班時段待取得"
+        self._has_shift_notices = False
         try:
-            shift_count, today_count = self._service.counts(now, shift=shift)
-            if shift is not None:
-                text = f"排班時段已自動收取 {shift_count} 則通報，今日累積 {today_count} 則。"
-                if shift_count == 0 and self._has_shift_notices:
-                    text += " 紅點為最近確認班次的通報提醒。"
+            if verified_duty:
+                shift_count, today_count = self._service.counts(now, responsibility=responsibility)
+                self._has_shift_notices = shift_count > 0
+                text = f"當班已自動收取 {shift_count} 則通報，今日累積 {today_count} 則。"
             else:
-                text = f"排班時段待取得，今日累積 {today_count} 則。"
+                shift_count, today_count = self._service.counts(now, shift=shift)
+                if shift is not None:
+                    text = f"排班時段已自動收取 {shift_count} 則通報，今日累積 {today_count} 則。"
+                else:
+                    text = f"排班時段待取得，今日累積 {today_count} 則。"
         except NoticeCollectionError:
             text = "當班時段通報收取紀錄暫時無法讀取。"
         if self._reminder_journal_error:

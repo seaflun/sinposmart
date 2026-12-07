@@ -10,6 +10,7 @@ Control {
     property bool onlyShowErrors: false
     property bool errorState: false
     property bool compact: false
+    property bool wrapText: false
     signal detailsRequested(string message)
     readonly property string statusCategory: {
         const normalized = text.replace(/^\s*狀態\s*[：:]\s*/, "").trim()
@@ -26,7 +27,8 @@ Control {
     visible: !toolStatusBar.dismissed
              && (!toolStatusBar.onlyShowErrors || toolStatusBar.statusCategory === "error")
     Layout.fillWidth: true
-    implicitHeight: toolStatusBar.compact ? 24 : Design.toolStatusHeight
+    implicitHeight: Math.max(toolStatusBar.compact ? 24 : Design.toolStatusHeight,
+                             wrapText ? implicitContentHeight + topPadding + bottomPadding : 0)
     leftPadding: 12
     rightPadding: 12
     background: Rectangle {
@@ -59,8 +61,8 @@ Control {
                  : Design.sideStatusReadyText
             font.pixelSize: toolStatusBar.compact ? Design.captionSize : Design.bodySize
             verticalAlignment: Text.AlignVCenter
-            elide: Text.ElideRight
-            wrapMode: Text.NoWrap
+            elide: toolStatusBar.wrapText ? Text.ElideNone : Text.ElideRight
+            wrapMode: toolStatusBar.wrapText ? Text.Wrap : Text.NoWrap
         }
 
         AppleButton {

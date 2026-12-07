@@ -396,42 +396,38 @@ class NoticeCollectionControllerTests(unittest.TestCase):
             engine.deleteLater()
             self.app.processEvents()
 
-    def test_shift_reminder_clears_only_after_a_confirmed_handoff(self):
+    def test_red_dot_and_count_follow_the_verified_duty_instead_of_the_schedule(self):
         self.controller.shutdown()
         proof = {"schema_version": 1, "status": "confirmed", "actorNo": "1", "name": "持續值班甲",
                  "role": "隊員", "capturedAt": self.now.isoformat(),
                  "handoffSlotAt": "2026-10-21T08:00:00+08:00", "evidenceKey": "a" * 64}
         provider = Mock(return_value=proof)
-        self.service.has_notices_for_responsibility.return_value = False
+        self.service.counts.side_effect = lambda now, shift=None, responsibility=None: (
+            (int(responsibility["actorNo"] == "1"), 3) if responsibility is not None else (0, 3)
+        )
         self.controller = NoticeCollectionController(self.service, self.lookup, self.busy,
             responsibility_provider=provider, now_factory=lambda: self.now, timer_start=False)
         self.controller.set_schedule_data(self.schedule())
-        self.assertFalse(self.controller.hasShiftNotices)
-        self.service.has_notices_for_responsibility.return_value = True
-        self.service.counts.return_value = (1, 1)
-        self.controller.check_due()
         self.assertTrue(self.controller.hasShiftNotices)
-        self.assertIn("已自動收取 1 則通報", self.controller.statusText)
-        self.assertNotIn("紅點為最近確認班次的通報提醒", self.controller.statusText)
+        self.assertEqual(self.controller.statusText, "當班已自動收取 1 則通報，今日累積 3 則。")
+
         self.now = self.now.replace(hour=10, minute=5)
         provider.return_value = {**proof, "capturedAt": self.now.isoformat()}
-        self.service.has_notices_for_responsibility.return_value = False
-        self.service.counts.return_value = (0, 1)
-        self.controller._set_notice("檢查失敗", "error")
+        self.controller.refreshReminder()
         self.assertTrue(self.controller.hasShiftNotices)
-        self.assertIn("紅點為最近確認班次的通報提醒", self.controller.statusText)
-        self.assertIn("排班時段已自動收取 0 則通報", self.controller.statusText)
-        provider.side_effect = RuntimeError("暫時無法比對")
-        self.controller.check_due()
-        self.assertTrue(self.controller.hasShiftNotices)
-        provider.side_effect = None
-        provider.return_value = {**proof, "status": "unknown"}
-        self.controller.check_due()
-        self.assertTrue(self.controller.hasShiftNotices)
-        provider.return_value = {**proof, "capturedAt": self.now.isoformat(), "actorNo": "2", "evidenceKey": "b" * 64}
-        self.controller.check_due()
+        self.assertEqual(self.controller.statusText, "當班已自動收取 1 則通報，今日累積 3 則。")
+
+        provider.return_value = {"status": "unknown"}
+        self.controller.refreshReminder()
         self.assertFalse(self.controller.hasShiftNotices)
-        self.assertNotIn("紅點為最近確認班次的通報提醒", self.controller.statusText)
+        self.assertEqual(self.controller.statusText, "排班時段已自動收取 0 則通報，今日累積 3 則。")
+
+        provider.return_value = {**proof, "capturedAt": self.now.isoformat(), "actorNo": "2",
+                                 "handoffSlotAt": self.now.isoformat(), "evidenceKey": "b" * 64}
+        self.controller.refreshReminder()
+        self.assertFalse(self.controller.hasShiftNotices)
+        self.assertEqual(self.controller.statusText, "當班已自動收取 0 則通報，今日累積 3 則。")
+
 
     def test_activity_capsule_tracks_waiting_running_failure_and_shutdown(self):
         self.assertEqual(self.controller.activityLabel, "等待排程")

@@ -241,7 +241,7 @@ def confirmed_notice_responsibility(data: dict, comparisons: dict, executed: set
         actual_handoff_times=actual_handoff_times, verified_handoff_keys=verified_handoff_keys)
     if not live or not isinstance(official_comparison_data, dict) or not isinstance(data, dict) or not data:
         return planned
-    official, at, _written_at = _official_notice_responsibility(data, official_comparison_data, now)
+    official, at, written_at = _official_notice_responsibility(data, official_comparison_data, now)
     planned_at = datetime.fromisoformat(planned["handoffSlotAt"]) if planned.get("status") == "confirmed" else None
     if at is None or planned_at is not None and planned_at > at:
         return planned
@@ -254,10 +254,10 @@ def confirmed_notice_responsibility(data: dict, comparisons: dict, executed: set
                     return {"schema_version": 1, "status": "unknown", "capturedAt": _local_time(now).isoformat()}
             except (ValueError, TypeError, KeyError):
                 return planned
-    if (official.get("status") == "confirmed" and planned_at == at
-            and official.get("actorNo") == planned.get("actorNo")):
-        return planned
-    return official
+    if official.get("status") != "confirmed":
+        return official
+    proof = planned if planned_at == at and official.get("actorNo") == planned.get("actorNo") else official
+    return {**proof, "verifiedReceiptFrom": _verified_handoff_receipt_start(at, written_at).isoformat()}
 
 
 def _official_notice_responsibility(data: dict, official_data: dict, now: datetime) -> tuple[dict, datetime | None, datetime | None]:
@@ -326,6 +326,11 @@ def _official_notice_responsibility(data: dict, official_data: dict, now: dateti
     return proof, at, max(entry[2] for entry in entries)
 
 
+def _verified_handoff_receipt_start(handoff_at: datetime, written_at: datetime) -> datetime:
+    # Entries report write times to the minute, so event order within that minute is unknown.
+    return max(handoff_at, written_at.replace(second=0, microsecond=0) + timedelta(minutes=1))
+
+
 def confirmed_notice_signing_backfill(data: dict, official_data: dict, logged_at: datetime, actor_no: str,
                                       current_proof: dict) -> dict | None:
     """Use the actual write time of a verified handoff pair as the lower bound."""
@@ -336,8 +341,7 @@ def confirmed_notice_signing_backfill(data: dict, official_data: dict, logged_at
             or proof.get("actorNo") != actor_no or current_proof.get("actorNo") != actor_no
             or proof.get("handoffSlotAt") != current_proof.get("handoffSlotAt")):
         return None
-    # The official write timestamp has minute precision. The order within that minute is unknown.
-    verified_from = max(handoff_at, written_at.replace(second=0, microsecond=0) + timedelta(minutes=1))
+    verified_from = _verified_handoff_receipt_start(handoff_at, written_at)
     return {**proof, "backfillFrom": verified_from.isoformat()} if verified_from < logged_at else None
 
 
@@ -534,16 +538,17 @@ def _frozen_responsibility(value, received_at: datetime) -> dict:
     return {key: value[key] for key in NOTICE_RESPONSIBILITY_FIELDS}
 
 
-def notice_responsibility_key(value) -> str:
-    """Stable identity for a display reminder; it never authorizes signing."""
+def notice_responsibility_key(value, *, include_evidence: bool = True) -> str:
+    """Validate frozen responsibility and identify the handoff or its exact proof."""
     try:
         proof = _frozen_responsibility(value, datetime.fromisoformat(value["capturedAt"]))
     except (KeyError, TypeError, ValueError):
         return ""
     if proof["status"] != "confirmed":
         return ""
-    return "|".join((proof["actorNo"], _local_time(datetime.fromisoformat(proof["handoffSlotAt"])).isoformat(),
-                     proof["evidenceKey"]))
+    handoff_at = _local_time(datetime.fromisoformat(proof["handoffSlotAt"])).isoformat()
+    fields = (proof["actorNo"], handoff_at)
+    return "|".join((*fields, proof["evidenceKey"]) if include_evidence else fields)
 
 
 def next_check_at(now: datetime) -> datetime:
@@ -819,12 +824,6 @@ class NoticeCollectionService:
             manual[key] = {"subject": str(row.get("subject", ""))[:240], "published_at": published_at,
                 "published_date": published.astimezone(TAIPEI).date().isoformat(),
                 "observed_at": old.get("observed_at") or now.isoformat(timespec="seconds"), "read_state": "confirmed"}
-            duty_key = old.get("observed_duty_key", "")
-            if not old and notice_responsibility_key(self._responsibility):
-                if published >= datetime.fromisoformat(self._responsibility["handoffSlotAt"]):
-                    duty_key = notice_responsibility_key(self._responsibility)
-            if duty_key:
-                manual[key]["observed_duty_key"] = duty_key
         if state != self._state:
             self._persist(state)
         if signing_backfill:
@@ -1421,16 +1420,42 @@ class NoticeCollectionService:
     def pause_expired_login(self, now: datetime) -> None:
         self.login_guard.latch_expiry(now)
 
-    def counts(self, now: datetime, shift: NoticeShift | None = None) -> tuple[int, int]:
+    def counts(self, now: datetime, shift: NoticeShift | None = None, *,
+               responsibility: dict | None = None) -> tuple[int, int]:
+        """Count verified receipts for an actual handoff, or receipts in a scheduled period."""
         if self._state_error:
             raise NoticeCollectionError("通報收取紀錄無法讀取，統計暫時無法確認。")
         local = _local_time(now)
-        timestamps = [_local_time(datetime.fromisoformat(value)) for value in self._state["collected"].values()]
-        today = sum(value.date() == local.date() for value in timestamps)
+        state = self._state
+        collected = state["collected"]
+        timestamps = {key: _local_time(datetime.fromisoformat(value)) for key, value in collected.items()}
+        today = sum(value.date() == local.date() for value in timestamps.values())
         today += sum(record["published_date"] == local.date().isoformat()
-                     for key, record in self._state.get("manual", {}).items() if key not in self._state["collected"])
-        shift_count = (sum(_local_time(shift.start) <= value < _local_time(shift.end) for value in timestamps)
-                       if shift is not None else 0)
+                     for key, record in state.get("manual", {}).items() if key not in collected)
+        duty_key = notice_responsibility_key(responsibility, include_evidence=False)
+        if duty_key:
+            handoff_at = _local_time(datetime.fromisoformat(responsibility["handoffSlotAt"]))
+            try:
+                receipt_from = datetime.fromisoformat(responsibility.get("verifiedReceiptFrom", ""))
+                if receipt_from.utcoffset() is None or receipt_from < handoff_at:
+                    receipt_from = None
+            except (TypeError, ValueError):
+                receipt_from = None
+            confirmed = state.get("confirmed", {})
+            shift_count = 0
+            for key, received_at in timestamps.items():
+                if not handoff_at <= received_at <= local:
+                    continue
+                # Evidence may be refreshed for the same person and handoff.
+                receipt_duty = notice_responsibility_key(
+                    confirmed.get(key, {}).get("responsibility"), include_evidence=False,
+                )
+                if receipt_duty == duty_key or (not receipt_duty and receipt_from is not None
+                                                and received_at >= receipt_from):
+                    shift_count += 1
+        else:
+            shift_count = (sum(_local_time(shift.start) <= value < _local_time(shift.end)
+                               for value in timestamps.values()) if shift is not None else 0)
         return shift_count, today
 
     @staticmethod
@@ -1478,19 +1503,6 @@ class NoticeCollectionService:
                 or response.get("spreadsheetUrl") != url):
             raise NoticeCollectionError("當月通報試算表連結尚未確認，請稍後重試。")
         return url
-
-    def has_notices_for_responsibility(self, responsibility) -> bool:
-        if self._state_error:
-            raise NoticeCollectionError("通報收取紀錄無法讀取，提醒暫時無法確認。")
-        duty_key = notice_responsibility_key(responsibility)
-        if not duty_key:
-            return False
-        return (any(key in self._state["collected"] and
-                    notice_responsibility_key(record.get("responsibility")) == duty_key
-                    for key, record in self._state.get("confirmed", {}).items())
-                or any(record.get("observed_duty_key") == duty_key
-                       for key, record in self._state.get("manual", {}).items()
-                       if key not in self._state["collected"]))
 
     @property
     def has_browser_session(self) -> bool:

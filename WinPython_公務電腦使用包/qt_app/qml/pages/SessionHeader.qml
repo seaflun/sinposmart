@@ -48,7 +48,10 @@ ColumnLayout {
     Rectangle {
         Layout.fillWidth: true
         visible: sessionHeader.backend.sessionController.isLoggedIn
-        Layout.preferredHeight: visible ? 86 : 0
+        Layout.preferredHeight: visible
+                                ? Math.max(86, loggedInBody.implicitHeight + loggedInBody.anchors.topMargin
+                                               + loggedInBody.anchors.bottomMargin)
+                                : 0
         Layout.minimumHeight: Layout.preferredHeight
         Layout.maximumHeight: Layout.preferredHeight
         radius: Design.radius
@@ -56,6 +59,7 @@ ColumnLayout {
         border.color: Design.border
 
         ColumnLayout {
+            id: loggedInBody
             anchors.fill: parent
             anchors.leftMargin: 14
             anchors.rightMargin: 14
@@ -88,30 +92,20 @@ ColumnLayout {
             RowLayout {
                 Layout.fillWidth: true
                 Label {
-                    id: loggedInStatusLabel
                     objectName: "loggedInStatusLabel"
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 24
+                    Layout.minimumWidth: 0
+                    Layout.preferredHeight: Math.max(24, implicitHeight)
                     visible: !loggedInErrorStatusBar.visible
-                    text: sessionHeader.backend.sessionController.loginStatus
+                    text: sessionHeader.backend.sessionController.loginStatus.replace(
+                                  /\b(\d{2}) - (\d{2})\b/g, "$1\u00a0-\u00a0$2")
                     color: sessionHeader.backend.sessionController.loginStatusTone === "error" ? Design.dangerStrong : sessionHeader.backend.sessionController.loginStatusTone === "warning" ? Design.warningStrong : sessionHeader.backend.sessionController.loginStatusTone === "info" ? Design.infoText : sessionHeader.backend.sessionController.loginStatusTone === "neutral" ? Design.muted : Design.successText
                     font.pixelSize: Design.controlSize
                     font.bold: true
-                    elide: Text.ElideRight
-                    wrapMode: Text.NoWrap
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
                     verticalAlignment: Text.AlignVCenter
-                    activeFocusOnTab: truncated
                     Accessible.name: text
-
-                    HoverHandler {
-                        id: loggedInStatusHover
-                    }
-
-                    ToolTip.visible: loggedInStatusLabel.truncated
-                                         && (loggedInStatusHover.hovered || loggedInStatusLabel.activeFocus)
-                    ToolTip.text: loggedInStatusLabel.text
-                    ToolTip.delay: 400
-                    ToolTip.timeout: 10000
                 }
                 ToolStatusBar {
                     id: loggedInErrorStatusBar
@@ -119,6 +113,7 @@ ColumnLayout {
                     Layout.fillWidth: true
                     Layout.minimumWidth: 0
                     compact: true
+                    wrapText: true
                     onlyShowErrors: true
                     text: sessionHeader.backend.sessionController.loginStatus
                     onDetailsRequested: function(message) {
@@ -127,6 +122,7 @@ ColumnLayout {
                 }
                 DangerButton {
                     objectName: "logoutButton"
+                    Layout.alignment: Qt.AlignTop
                     implicitHeight: 30
                     implicitWidth: 104
                     visible: !sessionHeader.backend.offlineFixtureAcceptance
