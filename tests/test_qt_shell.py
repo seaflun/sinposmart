@@ -458,6 +458,36 @@ class DailyAutomaticAdmissionTests(unittest.TestCase):
             finally:
                 app._background_manual_chains.clear()
 
+    def test_automatic_vehicle_reports_which_preflight_check_failed(self) -> None:
+        from dataclasses import replace
+        from app_core.daily_vehicle_service import DailyVehicleValidationError
+
+        app = self.controller
+        day = self.now.date().isoformat()
+        self.login()
+        app._automatic_verified_context = app._daily_identity_context(self.now)
+        vehicle = app._daily_vehicle_controller
+        vehicle._read_only_acceptance = False
+        with patch.object(vehicle._service, "validate", side_effect=lambda request: replace(request, target_date=day)), \
+             patch.object(vehicle, "_accounts_for_date",
+                          side_effect=DailyVehicleValidationError("尚無當日正式勤務表，車輛清點待處理。")), \
+             patch.object(app._diagnostics_service, "export") as export, \
+             patch.object(app, "_queue_diagnostic_package", return_value=False), \
+             patch("qt_app.controllers.daily_vehicle_controller.DailyVehicleWorker") as worker:
+            app._check_daily_automatic_tools(self.now)
+        worker.assert_not_called()
+        finished = [call.kwargs for call in app._send_operational_event.call_args_list
+                    if call.args[0] == "tool_action_finished"]
+        self.assertEqual(len(finished), 1)
+        result = finished[0]
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error"], "尚無當日正式勤務表，車輛清點待處理。")
+        self.assertEqual(result["snapshot"]["failure_stage"], "preflight_roster")
+        self.assertEqual(result["snapshot"]["target_date"], day)
+        self.assertEqual(result["snapshot"]["execution_mode"], "automatic")
+        self.assertEqual(result["snapshot"]["daily_vehicle_report"]["items"], [])
+        self.assertEqual(export.call_args.args[0].error_code, "preflight_roster")
+
     def test_read_only_and_restart_do_not_launch_again(self) -> None:
         app = self.controller
         self.login()
@@ -5706,6 +5736,34 @@ process.stdout.write(JSON.stringify({result,state:controls.map(c=>({id:c.id,tagN
             "category": category, "detail_present": True, "detail_status": "present", "reason": reason,
             "structure_valid": True, "record_time_valid": True, "system_written_valid": True}
         return row, metadata
+
+    def test_confirmed_patrol_with_empty_reason_does_not_block_incident_return_check(self) -> None:
+        from app_core.duty_submission_service import DutySubmissionExecutionError
+
+        for scenario, expected in (("confirmed", "handoff_preflight_ready"),
+                                   ("known_departure", "paused_external"),
+                                   ("incident_reason", "paused_external"),
+                                   ("invalid", "unreturned_evidence_invalid"),
+                                   ("arrival_direction", "unreturned_evidence_invalid")):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                direction = {"incident_reason": "出", "arrival_direction": "到勤"}.get(scenario, "入")
+                reason = "緊急救護" if scenario == "incident_reason" else ""
+                row, metadata = self._necessary_work_entry(direction=direction, reason=reason, category="車巡")
+                if scenario == "invalid":
+                    metadata["structure_valid"] = False
+                known = {"16": "2026-11-01T08:15"} if scenario == "known_departure" else None
+                service, request, fill = self._entry_evidence_fixture(directory, [row], metadata=[metadata], known=known)
+                if expected == "unreturned_evidence_invalid":
+                    with self.assertRaises(DutySubmissionExecutionError) as raised:
+                        service.execute(request)
+                    self.assertEqual(raised.exception.error_code, expected)
+                else:
+                    result = service.execute(request)
+                    self.assertEqual(result.status, expected)
+                    if scenario == "known_departure":
+                        self.assertEqual(result.comparison["unreturned_entry_at"], known["16"])
+                        self.assertNotEqual(result.comparison.get("evidence_state"), "incomplete")
+                fill.assert_not_called()
 
     def test_necessary_work_start_and_end_are_neutral_for_one_or_multiple_people(self) -> None:
         from dataclasses import replace

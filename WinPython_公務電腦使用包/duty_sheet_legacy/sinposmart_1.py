@@ -25,6 +25,7 @@ PACKAGE_DIR = Path(__file__).resolve().parents[1]
 if str(PACKAGE_DIR) not in sys.path:
     sys.path.insert(0, str(PACKAGE_DIR))
 
+from app_core.diagnostics_service import sanitize_diagnostic_value
 from duty_rehearsal import (
     build_driver,
     login as shared_duty_login,
@@ -2217,11 +2218,19 @@ if (mode === 'read') {
 }
 if (mode === 'fill') {
     if (!ready) return blocked(writeBlockCode());
-    let activeId = '', failureCode = 'field_assignment_failed';
+    let activeId = '', activeEvent = 'assign', failureCode = 'field_assignment_failed';
+    let dialog = null;
+    const originalAlert = current.win.alert, originalConfirm = current.win.confirm;
+    function captureDialog(kind, text) {
+        if (!dialog) dialog = {kind, text: String(text ?? '').slice(0, 1000), field_id: activeId, event: activeEvent};
+    }
     try {
+        current.win.alert = text => captureDialog('alert', text);
+        current.win.confirm = text => { captureDialog('confirm', text); return false; };
         for (const id of fieldIds) {
             activeId = id;
             targets[id].value = String(data[id]);
+            if (dialog) return blocked('field_dialog', {dialog});
         }
         activeId = '';
         failureCode = 'field_event_failed';
@@ -2229,11 +2238,17 @@ if (mode === 'fill') {
         for (const id of fieldIds) {
             activeId = id;
             for (const type of ['input', 'change', 'blur']) {
+                activeEvent = type;
                 targets[id].dispatchEvent(new FieldEvent(type, {bubbles: true}));
+                if (dialog) return blocked('field_dialog', {dialog});
             }
         }
     } catch {
+        if (dialog) return blocked('field_dialog', {dialog});
         return blocked(failureCode, {failed_ids: activeId ? [activeId] : []});
+    } finally {
+        current.win.alert = originalAlert;
+        current.win.confirm = originalConfirm;
     }
     const mismatched = mismatchedFields();
     if (mismatched.length) return blocked('field_value_mismatch', {mismatched_ids: mismatched});
@@ -2266,6 +2281,9 @@ def _mission_failure(reason, target_date, state=None, *, save_attempted=False, s
         "navigation": "救災任務編組表導覽尚未確認，已停止後續登打。",
         "not_ready": "救災任務編組表尚未確認正確日期與完整欄位，未執行填寫或儲存。",
         "fill_failed": "救災任務編組表欄位填寫未完整確認，未執行儲存。",
+        "field_dialog": "救災任務編組表欄位驗證出現網站提示，未執行儲存。",
+        "browser_dialog": "網站提示視窗阻擋救災任務編組表檢查，未執行儲存。",
+        "invalid_browser_reply": "救災任務編組表未收到完整的填寫回覆，未執行儲存。",
         "vehicle_options_unconfirmed": "救災任務編組表車輛設定選項未確認，未送出。",
         "vehicle_retry_options_unconfirmed": "救災任務編組表車輛設定重試前無法核對原選項，已停止後續登打。",
         "save_unknown": "救災任務編組表已嘗試儲存，但重新載入尚未確認，請勿重複送出。",
@@ -2291,7 +2309,7 @@ def _mission_failure(reason, target_date, state=None, *, save_attempted=False, s
             "vehicle_button_not_unique", "vehicle_button_unavailable", "vehicle_popup_options_unconfirmed", "document_not_ready",
             "date_mismatch", "fields_missing", "fields_not_writable", "save_unavailable",
             "query_unavailable", "fill_document_changed", "field_value_mismatch", "field_assignment_failed",
-            "field_event_failed", "browser_script_error", "invalid_browser_reply"}:
+            "field_event_failed", "browser_script_error", "invalid_browser_reply", "field_dialog", "browser_dialog"}:
         payload["rejection_code"] = code
     if state.get("navigation_phase") in {"menu_frame", "menu_click", "query_ready",
             "initial_query_start", "initial_query_readback", "vehicle_popup"}:
@@ -2299,7 +2317,7 @@ def _mission_failure(reason, target_date, state=None, *, save_attempted=False, s
     operation = state.get("operation")
     if operation in ("inspect", "fill", "save", "query", "read"):
         payload["operation"] = operation
-    if code == "browser_script_error":
+    if code in {"browser_script_error", "browser_dialog"}:
         exception_type = state.get("exception_type")
         safe_types = ("RuntimeError", "JavascriptException", "WebDriverException", "NoSuchWindowException",
                       "StaleElementReferenceException", "TimeoutException", "UnexpectedAlertPresentException")
@@ -2309,6 +2327,28 @@ def _mission_failure(reason, target_date, state=None, *, save_attempted=False, s
         if key == "missing_ids" or isinstance(ids, list):
             payload[key] = [value for value in (ids[:200] if isinstance(ids, list) else [])
                             if isinstance(value, str) and re.fullmatch(r"_pln_\d{1,2}_\d{1,2}|_selCALL_TYPE[ABFG]", value)]
+    message = messages.get(reason, messages["not_ready"])
+    dialog = state.get("dialog")
+    if code in {"field_dialog", "browser_dialog"} and isinstance(dialog, dict):
+        details = {}
+        kind, event = dialog.get("kind"), dialog.get("event")
+        if kind in ("alert", "confirm", "native"):
+            details["kind"] = kind
+        if event in ("assign", "input", "change", "blur"):
+            details["event"] = event
+        field_id = dialog.get("field_id", "")
+        field = re.fullmatch(r"_pln_(\d{1,2})_(\d{1,2})", field_id) if isinstance(field_id, str) else None
+        if field:
+            details["field_id"] = field_id
+            hour, column = map(int, field.groups())
+            message += f" 觸發欄位 {hour:02d}:00 第 {column} 欄（{field_id}）。"
+        text = dialog.get("text", "")
+        if isinstance(text, str):
+            text = " ".join(sanitize_diagnostic_value(text).split())[:240]
+            if text:
+                details["text"] = text
+                message += f" 網站提示「{text}」。"
+        payload["dialog"] = details
     temporary = None
     try:
         folder = PACKAGE_DIR / "runtime_outputs" / "browser"
@@ -2321,7 +2361,7 @@ def _mission_failure(reason, target_date, state=None, *, save_attempted=False, s
         os.replace(temporary, folder / "duty_sheet_failure.json")
     except OSError:
         pass  # Diagnostic storage cannot turn an unconfirmed save into success.
-    return RuntimeError(messages.get(reason, messages["not_ready"]))
+    return RuntimeError(message)
 
 
 def step_fill_mission_cells(driver, mission_map, target_date="", *, wait=None, stage_callback=None):
@@ -2342,6 +2382,11 @@ def step_fill_mission_cells(driver, mission_map, target_date="", *, wait=None, s
         try:
             driver.switch_to.default_content()
             observed = driver.execute_script(_MISSION_FORM_JS, target_date, fields, mode, token, mission_map)
+        except UnexpectedAlertPresentException as exc:
+            state.update(rejection_code="browser_script_error", exception_type=type(exc).__name__)
+            if mode in ("inspect", "fill"):
+                state.update(rejection_code="browser_dialog", dialog={"kind": "native", "text": exc.alert_text or ""})
+            raise
         except Exception as exc:
             state.update(rejection_code="browser_script_error", exception_type=type(exc).__name__)
             raise
@@ -2412,6 +2457,9 @@ def step_fill_mission_cells(driver, mission_map, target_date="", *, wait=None, s
     except Exception:
         verified = False
     if not verified:
+        code = state.get("rejection_code")
+        if not save_attempted and code in {"field_dialog", "browser_dialog", "invalid_browser_reply"}:
+            reason = code
         raise _mission_failure(reason, target_date, state, save_attempted=save_attempted, stage=stage) from None
     return {"status": "saved", "verified": True, "found_ids": fields, "save_found": True}
 

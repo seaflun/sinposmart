@@ -1024,6 +1024,14 @@ class DutySubmissionService:
                 # Neutral work activity is never evidence of a physical return.
             elif direction not in ("出", "入", "簽出", "外出", "簽入", "返隊", "到勤"):
                 code = "entry_direction_unknown"
+            elif (
+                clean(fields["category"]) == "車巡" and fields["reason_state"] == "empty"
+                and direction in ("出", "入", "簽出", "外出", "簽入", "返隊")
+                and metadata is not None and metadata.get("schema") == "entry-log-v1"
+                and metadata.get("structure_valid") is True and metadata.get("detail_present") is True
+            ):
+                # An unambiguous patrol row cannot establish or clear an incident assignment.
+                continue
             elif fields["reason_state"] != "present" and not (
                 direction in ("入", "簽入", "到勤") and fields["category"] == "到勤"
             ):

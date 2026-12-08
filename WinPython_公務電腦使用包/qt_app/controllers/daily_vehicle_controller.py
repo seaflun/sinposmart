@@ -47,6 +47,7 @@ class DailyVehicleController(QObject):
         self._request_id = 0
         self._failure_stage = "unknown"
         self._execution_mode = "manual"
+        self.automatic_start_failure: tuple[str, str] | None = None
         self._completion_report: dict = {}
         self._workers: dict[int, tuple[QThread, DailyVehicleWorker]] = {}
         self._shutdown_admission = False
@@ -133,13 +134,18 @@ class DailyVehicleController(QObject):
         if self._shutdown_admission or self._pending_request is None or self._workers:
             return
         self._reset_completion_report()
+        stage = "preflight_request"
         try:
             request = self._service.validate(self._pending_request)
             if self._accounts_for_date is not None:
+                stage = "preflight_roster"
                 request = replace(request, accounts=self._accounts_for_date(request.target_date))
         except DailyVehicleValidationError as exc:
             self._pending_request = None
-            self._set_error(str(exc))
+            message = str(exc)
+            if self._execution_mode == "automatic":
+                self.automatic_start_failure = (stage, message)
+            self._set_error(message)
             return
         self._request_id += 1
         request_id = self._request_id
@@ -171,9 +177,15 @@ class DailyVehicleController(QObject):
         self.stateChanged.emit()
 
     def start_automatic(self, target_date: str) -> bool:
+        self.automatic_start_failure = None
         session = self._session_state.session
-        if (self._read_only_acceptance or self._shutdown_admission or self._workers or self._pending_request
-                or session is None or not session.verified or not session.actor_no):
+        if self._read_only_acceptance or self._shutdown_admission:
+            self.automatic_start_failure = ("preflight_admission", "目前值班台不接受新的車輛清點作業。")
+        elif self._workers or self._pending_request:
+            self.automatic_start_failure = ("preflight_busy", "已有車輛清點執行中或等待確認。")
+        elif session is None or not session.verified or not session.actor_no:
+            self.automatic_start_failure = ("preflight_session", "勤務系統尚未登入或登入人員番號尚未確認。")
+        if self.automatic_start_failure is not None:
             return False
         self._pending_request = DailyVehicleRequest(session.user_id, session.password, target_date=target_date)
         self._execution_mode = "automatic"

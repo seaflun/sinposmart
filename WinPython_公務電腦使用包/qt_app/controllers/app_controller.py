@@ -936,14 +936,17 @@ class AppController(QObject):
                 return
         self._automatic_tool_started = True
         if record["tool_id"] == "daily_vehicle":
-            started = self._daily_vehicle_controller.start_automatic(record["target_date"])
-        else:
-            session = self._session_state.session
-            request = replace(self._automatic_prepared_request, user_id=session.user_id, password=session.password)
-            self._automatic_prepared_request = None
-            self._duty_sheet_controller.set_automatic_preparing(False)
-            started = self._duty_sheet_controller.start_automatic(request)
-        if not started:
+            controller = self._daily_vehicle_controller
+            if not controller.start_automatic(record["target_date"]):
+                stage, message = controller.automatic_start_failure or ("preflight", "車輛清點未能啟動。")
+                self._automatic_preflight_failed(0, message, failure_stage=stage)
+            return
+
+        session = self._session_state.session
+        request = replace(self._automatic_prepared_request, user_id=session.user_id, password=session.password)
+        self._automatic_prepared_request = None
+        self._duty_sheet_controller.set_automatic_preparing(False)
+        if not self._duty_sheet_controller.start_automatic(request):
             self._automatic_preflight_failed(0, "工具未能啟動，請人工確認。")
 
     def _prepare_automatic_duty_sheet(self, record: dict) -> None:
@@ -972,7 +975,7 @@ class AppController(QObject):
             self._automatic_prepared_request = replace(request, user_id="", password="")
 
     @Slot(int, str)
-    def _automatic_preflight_failed(self, request_id: int, message: str) -> None:
+    def _automatic_preflight_failed(self, request_id: int, message: str, *, failure_stage: str = "") -> None:
         record = self._automatic_tool_record
         if record is None or (request_id and request_id != self._automatic_prepare_id):
             return
@@ -980,7 +983,10 @@ class AppController(QObject):
         self._automatic_tool_started = True
         if tool_id not in self._active_tool_runs:
             self._tool_run_started(tool_id, label)
-        self._tool_run_failed(tool_id, label, message, notify=False)
+        self._tool_run_failed(
+            tool_id, label, message, notify=False,
+            failure_stage=failure_stage or ("preflight" if tool_id == "daily_vehicle" else ""),
+        )
 
     @Slot(int)
     def _automatic_prepare_finished(self, request_id: int) -> None:
@@ -2931,6 +2937,13 @@ class AppController(QObject):
             }
         elif tool_name == "daily_vehicle":
             run_context = self._daily_vehicle_controller.run_context
+            automatic_record = self._automatic_tool_record
+            if (automatic_record and automatic_record["tool_id"] == tool_name
+                    and not self._daily_vehicle_controller.isRunning):
+                run_context = {
+                    "target_date": parse_roc_date(automatic_record["target_date"]).isoformat(),
+                    "execution_mode": "automatic",
+                }
         elif tool_name == "civilpower":
             run_context = dict(getattr(self._civilpower_controller, "run_context", {}))
         self._tool_run_contexts[tool_name] = run_context
@@ -3012,6 +3025,7 @@ class AppController(QObject):
         force: bool = False,
         allow_during_shutdown: bool = False,
         snapshot_extra: Mapping[str, object] | None = None,
+        failure_stage: str = "",
     ) -> None:
         if self._operational_sync_shutting_down and not allow_during_shutdown:
             return
@@ -3039,6 +3053,11 @@ class AppController(QObject):
                 f"執行方式：{execution_mode}\n\n{message}"
             )
         vehicle_report = self._daily_vehicle_controller.completion_report if tool_name == "daily_vehicle" else None
+        if tool_name == "daily_vehicle" and failure_stage:
+            vehicle_report = {
+                "target_date": run_context["target_date"], "execution_mode": "automatic",
+                "verified": False, "reason_code": "execution_unconfirmed", "items": [],
+            }
         usage_extra = {"vehicle_report": vehicle_report} if vehicle_report is not None else {}
         credentials_pending = bool(vehicle_report and vehicle_report.get("account_rejections_only") is True)
         self._tool_controller.record_finished(tool_name, "waiting" if credentials_pending else "failed",
@@ -3061,7 +3080,7 @@ class AppController(QObject):
             snapshot["run_id"] = run_id
             if tool_name == "duty_sheet":
                 snapshot.update(self._duty_sheet_controller.completed_run_details())
-        failure_stage = self._failure_stage_for_tool(tool_name)
+        failure_stage = failure_stage or self._failure_stage_for_tool(tool_name)
         if failure_stage and not credentials_pending:
             snapshot["failure_stage"] = failure_stage
         failure_detail = self._failure_detail_for_tool(tool_name)

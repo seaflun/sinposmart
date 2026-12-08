@@ -9146,6 +9146,14 @@ function render(extra=false){
  function field(id,value){let v=value; const el={id,form,disabled:false,readOnly:false,
   tagName:'INPUT',type:'text',getAttribute:()=>null,getClientRects:()=>[1],dispatchEvent:()=>true,focus:()=>{}};
   if(id===s.rewrite_on_change)el.dispatchEvent=e=>{if(e.type==='change')el.value='private-rewrite';};
+  if(id===s.dialog_field)el.dispatchEvent=e=>{
+   if(e.type==='blur'){
+    const kind=s.dialog_kind||'alert';
+    if(typeof win[kind]!=='function')throw new Error('native dialog');
+    const accepted=win[kind](s.dialog_text);
+    if(kind==='confirm')s.confirm_accepted=accepted;
+   }
+  };
   Object.defineProperty(el,'value',{get:()=>v,set:x=>{
    if(id===s.reject_assignment)throw new Error('fixture-secret');
    v=String(x);if(id==='_txtTaskDate')s.date=v;
@@ -9453,6 +9461,51 @@ catch(error){process.stdout.write(JSON.stringify({error:String(error),state:s}))
         driver.close.assert_called_once()
         self.assertEqual(actions, [("old", "fill"), ("new", "fill"), ("new", "save")])
 
+    def test_mission_reports_dialog_with_field_and_stops_before_save(self):
+        for kind in ("alert", "confirm"):
+            with self.subTest(kind=kind):
+                module, driver, state, wait = self._driver(
+                    dialog_field="_pln_8_2", dialog_kind=kind, dialog_text="此欄位番號有誤；token=fixture-secret",
+                )
+                with tempfile.TemporaryDirectory() as directory, mock.patch.object(module, "PACKAGE_DIR", Path(directory)):
+                    with self.assertRaisesRegex(RuntimeError, "此欄位番號有誤") as raised:
+                        module.step_fill_mission_cells(driver, {"_pln_8_1": "1,2", "_pln_8_2": "29"}, "1151101", wait=wait)
+                    payload = json.loads((Path(directory) / "runtime_outputs/browser/duty_sheet_failure.json").read_text("utf-8"))
+                self.assertEqual(payload["rejection_code"], "field_dialog")
+                self.assertEqual(payload["dialog"]["field_id"], "_pln_8_2")
+                self.assertEqual(payload["dialog"]["event"], "blur")
+                self.assertEqual(payload["dialog"]["kind"], kind)
+                self.assertIn("_pln_8_2", str(raised.exception))
+                self.assertNotIn("fixture-secret", json.dumps(payload) + str(raised.exception))
+                self.assertFalse(payload["save_attempted"])
+                self.assertEqual((state["saves"], state["queries"]), (0, 0))
+                if kind == "confirm":
+                    self.assertIs(state["confirm_accepted"], False)
+
+    def test_mission_reports_delayed_native_dialog_without_guessing_field(self):
+        module, driver, state, wait = self._driver()
+        execute = driver.execute_script.side_effect
+        steps = []
+
+        def late_popup(script, *args):
+            steps.append(args[2])
+            if steps == ["inspect", "fill", "inspect"]:
+                raise module.UnexpectedAlertPresentException(alert_text="網站要求重新核對")
+            result = execute(script, *args)
+            return None if args[2] == "fill" else result
+
+        driver.execute_script.side_effect = late_popup
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(module, "PACKAGE_DIR", Path(directory)):
+            with self.assertRaisesRegex(RuntimeError, "網站要求重新核對"):
+                module.step_fill_mission_cells(driver, {"_pln_8_1": "1,2"}, "1151101", wait=wait)
+            payload = json.loads((Path(directory) / "runtime_outputs/browser/duty_sheet_failure.json").read_text("utf-8"))
+        self.assertEqual(payload["rejection_code"], "browser_dialog")
+        self.assertEqual(payload["operation"], "inspect")
+        self.assertNotIn("field_id", payload["dialog"])
+        self.assertFalse(payload["save_attempted"])
+        self.assertEqual((state["saves"], state["queries"]), (0, 0))
+        driver.switch_to.alert.accept.assert_not_called()
+
     def test_mission_retries_invalid_fill_reply_before_first_save(self):
         module, driver, state, wait = self._driver()
         execute = driver.execute_script.side_effect
@@ -9475,6 +9528,24 @@ catch(error){process.stdout.write(JSON.stringify({error:String(error),state:s}))
             )
         self.assertTrue(result["verified"])
         self.assertEqual((fill_count, state["saves"], state["queries"]), (2, 1, 1))
+
+    def test_mission_distinguishes_two_missing_fill_replies_from_a_dialog(self):
+        module, driver, state, wait = self._driver()
+        execute = driver.execute_script.side_effect
+
+        def lost_fill_reply(script, *args):
+            result = execute(script, *args)
+            return None if args[2] == "fill" else result
+
+        driver.execute_script.side_effect = lost_fill_reply
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(module, "PACKAGE_DIR", Path(directory)):
+            with self.assertRaisesRegex(RuntimeError, "未收到完整的填寫回覆"):
+                module.step_fill_mission_cells(driver, {"_pln_8_1": "1,2"}, "1151101", wait=wait)
+            payload = json.loads((Path(directory) / "runtime_outputs/browser/duty_sheet_failure.json").read_text("utf-8"))
+        self.assertEqual(payload["rejection_code"], "invalid_browser_reply")
+        self.assertNotIn("dialog", payload)
+        self.assertFalse(payload["save_attempted"])
+        self.assertEqual((state["saves"], state["queries"]), (0, 0))
 
     def test_mission_native_save_alert_never_submits_a_second_time(self):
         module, driver, state, wait = self._driver(alert_after_save=True)
