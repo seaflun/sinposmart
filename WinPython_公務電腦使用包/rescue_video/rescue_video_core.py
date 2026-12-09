@@ -16,6 +16,10 @@ import classify_rescue_video as classifier
 
 
 DEFAULT_DESTINATION = Path(r"Z:\救護硬碟\救護密錄器及行車紀錄器")
+NAS_DESTINATIONS = (
+    Path(r"\\sinponas\nas\救護硬碟\救護密錄器及行車紀錄器"),
+    Path(r"\\100.114.126.58\nas\救護硬碟\救護密錄器及行車紀錄器"),
+)
 DEFAULT_WORK_LOG_ROOT = Path(
     r"E:\SINPOSMART\WinPython_公務電腦使用包\runtime_outputs\comparison"
 )
@@ -85,6 +89,20 @@ def build_public_duty_report_path(selected_date: str, vehicle: str) -> Path:
     return DEFAULT_RUNTIME_OUTPUT_ROOT / "rescue_video" / f"分類結果_{compact_date}_{vehicle}.csv"
 
 
+def destination_accessible(path: Path) -> bool:
+    try:
+        return path.is_dir() and os.access(path, os.R_OK | os.W_OK)
+    except OSError:
+        return False
+
+
+def resolve_destination() -> Path:
+    return next(
+        (path for path in (DEFAULT_DESTINATION, *NAS_DESTINATIONS) if destination_accessible(path)),
+        NAS_DESTINATIONS[0],
+    )
+
+
 def evaluate_preflight(
     values: Mapping[str, object],
     *,
@@ -94,7 +112,7 @@ def evaluate_preflight(
 ) -> PreflightState:
     source_text = _text(values, "source")
     source = Path(source_text) if source_text else None
-    destination = DEFAULT_DESTINATION
+    destination = Path(_text(values, "destination", str(DEFAULT_DESTINATION)))
     work_log = DEFAULT_WORK_LOG_ROOT
     date_text = _text(values, "date")
     vehicle = _text(values, "vehicle")
@@ -108,10 +126,14 @@ def evaluate_preflight(
             _text(values, "source_error_code") or "source_missing",
         )
 
-    if destination.is_dir() and os.access(destination, os.R_OK | os.W_OK):
+    destination_ready = destination_accessible(destination)
+    if destination_ready:
         checks["destination"] = PreflightCheck("destination", "ok", "案件目的地可存取")
     else:
-        checks["destination"] = PreflightCheck("destination", "error", "無法連到備份資料夾，請確認 Z 槽。", "destination_unavailable")
+        checks["destination"] = PreflightCheck(
+            "destination", "error", "無法存取 NAS 備份資料夾，請確認網路與共用資料夾權限。",
+            "destination_unavailable",
+        )
 
     if work_log.is_dir():
         checks["work_log"] = PreflightCheck("work_log", "ok", "工作／返隊紀錄可存取")
@@ -124,7 +146,7 @@ def evaluate_preflight(
         selected_date = None
     if stage_callback is not None:
         stage_callback("讀取案件車號")
-    vehicles = classifier.discover_vehicles(destination, selected_date) if selected_date else []
+    vehicles = classifier.discover_vehicles(destination, selected_date) if selected_date and destination_ready else []
     if selected_date and vehicle and vehicle in vehicles:
         checks["vehicle_date"] = PreflightCheck("vehicle_date", "ok", f"車號 {vehicle}／日期 {date_text}")
     else:
@@ -297,9 +319,9 @@ def validate_form(
 
     destination_text = _text(values, "destination", str(DEFAULT_DESTINATION))
     if destination_exists is None:
-        destination_exists = Path(destination_text).is_dir()
+        destination_exists = bool(destination_text) and destination_accessible(Path(destination_text))
     if not destination_exists:
-        errors.append(f"找不到固定目的地 Z 槽：{destination_text}")
+        errors.append(f"找不到或無法存取備份資料夾：{destination_text}")
 
     work_log_text = _text(values, "work_log_root", str(DEFAULT_WORK_LOG_ROOT))
     if work_log_exists is None:

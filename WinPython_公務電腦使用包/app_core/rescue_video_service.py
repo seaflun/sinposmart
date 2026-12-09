@@ -145,7 +145,6 @@ class RescueVideoService:
         core = self.module_loader(self.package_root)
         if status_callback is not None:
             status_callback("讀取記憶卡")
-        destination = Path(core.DEFAULT_DESTINATION)
         source = ""
         source_error = ""
         source_code = ""
@@ -177,6 +176,9 @@ class RescueVideoService:
         selected_vehicle = "" if changed_card else str(vehicle or "").strip()
         if not selected_vehicle and not changed_card and date_text == remembered_date:
             selected_vehicle = remembered_vehicle
+        if status_callback is not None:
+            status_callback("檢查 NAS 備份位置")
+        destination = core.resolve_destination()
         values: dict[str, object] = {
             "source": source,
             "source_error": source_error,

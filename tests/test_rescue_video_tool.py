@@ -124,6 +124,8 @@ class RescueVideoPackageTests(unittest.TestCase):
         self.assertIn("errorText", controller_source)
         self.assertNotIn("請先完成預覽分類", controller_source)
         self.assertIn('objectName: "rescueVideoCopyOnlyButton"', source)
+        self.assertIn('onClicked: rescueVideoWindow.controller.openSourceFolder()', source)
+        self.assertIn('onClicked: rescueVideoWindow.controller.openDestinationFolder()', source)
         self.assertIn('text: "備份"', source)
         self.assertIn('text: "備份後清理記憶卡"', source)
         self.assertIn('id: rescueVideoCopyConfirmation', source)
@@ -869,6 +871,60 @@ class RescueVideoPackageTests(unittest.TestCase):
             self.assertTrue(defaults.source_identity)
             self.assertTrue(defaults.is_ready)
             self.assertEqual(checks.call_count, 1)
+
+    def test_without_z_drive_the_nas_folder_is_used_for_preflight(self) -> None:
+        service_module = self._service_module()
+        core = service_module.load_rescue_video_core(PACKAGE_ROOT)
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            card = root / "DCIM" / "100CAREC"
+            card.mkdir(parents=True)
+            (card / "video.TS").write_bytes(b"metadata only")
+            destination = root / "NAS 共用"
+            (destination / "2026" / "10月" / "10260900-95").mkdir(parents=True)
+            service = service_module.RescueVideoService(PACKAGE_ROOT, module_loader=lambda _: core)
+            with mock.patch.object(core, "DEFAULT_DESTINATION", root / "absent Z"), mock.patch.object(
+                core, "NAS_DESTINATIONS", (root / "unreachable NAS", destination)
+            ), mock.patch.object(core, "DEFAULT_WORK_LOG_ROOT", root), mock.patch.object(
+                core, "DEFAULT_RUNTIME_OUTPUT_ROOT", root
+            ):
+                defaults = service.load_defaults("2026-10-26", source_path=str(card), vehicle="95")
+                self.assertEqual(defaults.destination_path, str(destination))
+                self.assertEqual(defaults.vehicle_options, ("95",))
+                self.assertTrue(defaults.is_ready)
+                request = service_module.RescueVideoRequest(
+                    str(card), defaults.destination_path, "2026-10-26", "95", "0", False, "copy"
+                )
+                _, _, values = service.validate(request)
+                self.assertEqual(core.build_args(values, "copy").destination, destination)
+
+                with mock.patch.object(core, "NAS_DESTINATIONS", (root / "unreachable NAS",)):
+                    offline = service.load_defaults("2026-10-26", source_path=str(card), vehicle="95")
+                self.assertFalse(offline.is_ready)
+                self.assertEqual(offline.vehicle_options, ())
+                self.assertEqual(offline.check_cards[1].code, "destination_unavailable")
+
+    def test_explorer_buttons_open_card_and_nas_as_local_folder_urls(self) -> None:
+        self._service_module()
+        from qt_app.controllers.rescue_video_controller import RescueVideoController
+
+        card = r"E:\DCIM\100CAREC"
+        nas = r"\\sinponas\nas\救護硬碟\救護密錄器及行車紀錄器"
+        controller = RescueVideoController(SimpleNamespace())
+        controller._source_path = card
+        controller._destination_path = nas
+        with mock.patch("qt_app.controllers.rescue_video_controller.QDesktopServices") as desktop:
+            desktop.openUrl.return_value = True
+            controller.openSourceFolder()
+            controller.openDestinationFolder()
+            urls = [call.args[0] for call in desktop.openUrl.call_args_list]
+            self.assertEqual(len(urls), 2)
+            self.assertTrue(all(url.isLocalFile() for url in urls))
+            self.assertEqual(Path(urls[0].toLocalFile()), Path(card))
+            self.assertEqual(Path(urls[1].toLocalFile()), Path(nas))
+            desktop.openUrl.return_value = False
+            controller.openDestinationFolder()
+            self.assertIn("無法開啟", controller.errorText)
 
     def test_vehicle_requires_an_explicit_choice_and_same_card_remembers_it(self) -> None:
         service_module = self._service_module()

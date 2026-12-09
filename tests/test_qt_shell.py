@@ -9896,7 +9896,7 @@ class RescueVideoServiceTests(unittest.TestCase):
             },
         )
         core = SimpleNamespace(
-            DEFAULT_DESTINATION=Path("Z:/救護行車影片"),
+            resolve_destination=lambda: Path("Z:/救護行車影片"),
             DEFAULT_WORK_LOG_ROOT=Path("runtime_outputs/comparison"),
             DEFAULT_REPORT=Path("分類結果.csv"),
             classifier=SimpleNamespace(
@@ -9912,6 +9912,7 @@ class RescueVideoServiceTests(unittest.TestCase):
 
         defaults = service.load_defaults(date(2026, 7, 29), vehicle="93")
 
+        self.assertEqual(Path(defaults.destination_path), Path("Z:/救護行車影片"))
         self.assertEqual(defaults.target_date, "2026-07-29")
         self.assertEqual(defaults.vehicle_options, ("92", "93"))
         self.assertEqual(defaults.selected_vehicle, "93")

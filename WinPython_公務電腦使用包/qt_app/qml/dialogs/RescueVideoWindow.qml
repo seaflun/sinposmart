@@ -437,6 +437,22 @@ Window {
                     text: rescueVideoWindow.controller.sourceHint
                     color: Design.secondaryText
                 }
+                AppleButton {
+                    objectName: "rescueVideoOpenSourceFolderButton"
+                    text: "開啟記憶卡資料夾"
+                    tone: "neutralStrong"
+                    enabled: rescueVideoWindow.controller.sourcePath.length > 0
+                             && !rescueVideoWindow.interactionsLocked && !rescueVideoWindow.readOnlyAcceptance
+                    onClicked: rescueVideoWindow.controller.openSourceFolder()
+                }
+                AppleButton {
+                    objectName: "rescueVideoOpenDestinationFolderButton"
+                    text: "開啟 NAS 資料夾"
+                    tone: "neutralStrong"
+                    enabled: rescueVideoWindow.controller.destinationPath.length > 0
+                             && !rescueVideoWindow.interactionsLocked && !rescueVideoWindow.readOnlyAcceptance
+                    onClicked: rescueVideoWindow.controller.openDestinationFolder()
+                }
             }
 
             ToolFormCard {

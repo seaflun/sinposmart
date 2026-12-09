@@ -8,6 +8,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Property, QThread, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices
 
 from app_core.rescue_video_service import (
     RescueVideoDefaults,
@@ -363,6 +364,20 @@ class RescueVideoController(QObject):
     @Slot(QUrl, result=str)
     def localPath(self, url: QUrl) -> str:
         return url.toLocalFile() if url.isLocalFile() else ""
+
+    @Slot()
+    def openSourceFolder(self) -> None:
+        self._open_explorer_folder(self._source_path, "記憶卡資料夾")
+
+    @Slot()
+    def openDestinationFolder(self) -> None:
+        self._open_explorer_folder(self._destination_path, "NAS 備份資料夾")
+
+    def _open_explorer_folder(self, path: str, label: str) -> None:
+        if self._reject_read_only_execution() or self._shutting_down or self._workers or self._awaiting_confirmation:
+            return
+        if not path or not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
+            self._set_error(f"無法開啟{label}，請確認資料夾可存取後重試。")
 
     @Slot(str, str, str, str, str, bool)
     def preparePreview(
