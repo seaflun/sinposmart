@@ -2342,12 +2342,12 @@ try {
         roster.cell(row=6, column=14).value = "B班"
         roster.cell(row=7, column=12).value = 29
         roster.cell(row=7, column=13).value = "實習人員"
-        roster.cell(row=7, column=14).value = "實習生"
+        roster.cell(row=7, column=14).value = "實　習生"
 
         excluded = module.trainee_numbers_from_workbook(workbook)
 
         self.assertEqual(excluded, {"29"})
-        self.assertEqual(module.clean_to_list_excluding("18,29,23", excluded), ["18", "23"])
+        self.assertEqual(module.clean_to_list_excluding("18,029,23", excluded), ["18", "23"])
         self.assertEqual(module.clean_v_excluding("29,2", excluded), "2")
         self.assertEqual(
             module.clean_to_list("1,2 3，4.5．6、7·8。9"),
@@ -4987,22 +4987,27 @@ try {
                 sheet.cell(6, 15, "停休休息班")
                 sheet.cell(6, 16, "指揮官")
                 sheet.cell(22, 20, "備勤")
-                sheet.cell(22, 21, ",".join(normal_staff + (["1"] if source == "roster" else [])))
+                sheet.cell(22, 21, ",".join(normal_staff + ["029"] + (["1"] if source == "roster" else [])))
                 for row in range(10, 34):
                     hour = (row - 2) % 24
                     for column, value in {2: f"{hour:02d}-{(hour + 1) % 24:02d}", 3: "20,18", 4: "31,19",
-                        5: "30,21", 6: "16,7,29", 7: "28,24", 11: "8,9,10,11,12", 12: "29", 15: "3,22", 16: "1,2"}.items():
+                        5: "30,21", 6: "16,7,029", 7: "28,24", 11: "8,9,10,11,12", 12: "29", 15: "3,22", 16: "1,2"}.items():
                         sheet.cell(row, column, value)
                 sheet.cell(10, 4).value = "31,19,2"
                 sheet.cell(10, 16).value = None
+                roster = workbook.create_sheet("輪休基準表")
+                for column, heading in enumerate(("番號", "姓名", "班表欄位"), start=31):
+                    roster.cell(5, column, heading)
+                roster.cell(6, 31, 29)
+                roster.cell(6, 32, "測試實習生")
+                roster.cell(6, 33, "實習生")
                 if source == "roster":
-                    roster = workbook.create_sheet("輪休基準表")
                     params = workbook.create_sheet("班別參數")
                     params.cell(1, 1, "停")
                     params.cell(1, 2, "停休")
                     roster.cell(5, 3, "日期")
                     roster.cell(6, 3, 23)
-                    for column, number in enumerate(normal_staff + sorted(off_duty_staff) + ["29"], start=5):
+                    for column, number in enumerate(normal_staff + sorted(off_duty_staff) + ["029"], start=5):
                         roster.cell(4, column, number)
                         roster.cell(5, column, f"人員{number}")
                         if number in off_duty_staff:
@@ -5014,8 +5019,8 @@ try {
                     verify(driver)
                     return driver
                 with mock.patch.object(module.openpyxl, "load_workbook", return_value=workbook), mock.patch.object(
-                    module, "trainee_numbers_from_workbook", return_value={"29"}
-                ), mock.patch.object(module, "ThreadPoolExecutor"), mock.patch.object(
+                    module, "ThreadPoolExecutor"
+                ), mock.patch.object(
                     module, "build_driver", side_effect=AssertionError("測試不得啟動瀏覽器")
                 ) as build_driver, mock.patch.object(
                     module, "retry_duty_number_popup_preflight", side_effect=use_mock_browser
@@ -5054,7 +5059,7 @@ try {
                     assigned = {number for key, value in payload.items() if key.startswith("_pln_")
                         for number in value.split(",") if number}
                     self.assertTrue(assigned.issubset(set(normal_staff) | {"7"}))
-                    self.assertTrue(assigned.isdisjoint((off_duty_staff - {"7"}) | {"29"}))
+                    self.assertTrue(assigned.isdisjoint((off_duty_staff - {"7"}) | {"29", "029"}))
                 self.assertEqual(sheet.cell(10, 15).value, "3,22")
                 build_driver.assert_not_called()
 
@@ -9697,6 +9702,14 @@ class DutyAnnotationTests(unittest.TestCase):
         self.assertEqual(module.expected_on_duty_numbers_from_roster(workbook, 5, set()), ["1"])
         self.assertEqual(module.build_duty_annotation("01", roster_attendance=attendance),
             "當日帶隊官：01\n當日扣除人力狀況：無\n公假：04\n輪休公假：03\n搶演停休：07")
+
+    def test_annotation_skips_trainee_numbers_in_generated_leave_lines(self):
+        module = legacy_duty_sheet_module()
+        annotation = module.build_duty_annotation(
+            "01", roster_attendance=(("029", "公假"), ("9", "公假")),
+            remarks="輪休公假：29 實習、03 訓練", trainee_numbers={"29"},
+        )
+        self.assertEqual(annotation, "當日帶隊官：01\n當日扣除人力狀況：無\n公假：09\n輪休公假：03 訓練")
 
     def test_original_remark_and_training_only_lose_their_leading_ordinal(self):
         module = legacy_duty_sheet_module()

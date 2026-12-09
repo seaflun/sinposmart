@@ -226,8 +226,8 @@ def clean_to_list(v):
 
 def clean_to_list_excluding(v, excluded_numbers):
     """將番號字串轉為 List，並排除輪休基準表標示不需登打的人員。"""
-    excluded = {str(no).strip() for no in excluded_numbers if str(no).strip()}
-    return [x for x in clean_to_list(v) if x not in excluded]
+    excluded = {normalize_staff_number(no) for no in excluded_numbers}
+    return [number for number in clean_to_list(v) if normalize_staff_number(number) not in excluded]
 
 def clean_v_excluding(v, excluded_numbers):
     """回傳已排除指定番號的逗號字串。"""
@@ -261,7 +261,7 @@ def trainee_numbers_from_workbook(workbook):
         return set()
     trainee_numbers = set()
     for row in range(headers["row"] + 1, roster_sheet.max_row + 1):
-        class_text = str(roster_sheet.cell(row=row, column=headers["class"]).value or "")
+        class_text = normalize_header_text(roster_sheet.cell(row=row, column=headers["class"]).value)
         if "實習" not in class_text:
             continue
         trainee_numbers.update(clean_to_list(roster_sheet.cell(row=row, column=headers["no"]).value))
@@ -334,9 +334,9 @@ def roster_attendance_for_date(workbook, day_int):
 
 def expected_on_duty_numbers_from_roster(workbook, day_int, excluded_numbers):
     """依輪休基準表計算當日應排人員，取代 Excel FILTER/XLOOKUP 結果。"""
-    excluded = {str(no).strip() for no in excluded_numbers if str(no).strip()}
+    excluded = {normalize_staff_number(no) for no in excluded_numbers}
     return [number for number, status in roster_attendance_for_date(workbook, day_int)
-            if status == "上班" and number not in excluded]
+            if status == "上班" and normalize_staff_number(number) not in excluded]
 
 
 def expected_on_duty_numbers_from_daily_sheet(sheet, excluded_numbers):
@@ -893,13 +893,17 @@ def format_annotation_numbers(people):
     return [f"{number:02d}" for number in sorted(numbers)]
 
 
-def build_duty_annotation(commander, personnel_deductions=(), *, roster_attendance=(), remarks=""):
+def build_duty_annotation(commander, personnel_deductions=(), *, roster_attendance=(), remarks="", trainee_numbers=()):
     """依大隊格式列出帶隊官、人力扣除和有資料的專項假別。"""
     deductions = {}
     leave = {kind: {} for kind in ANNOTATION_LEAVE_TYPES}
+    trainees = set(format_annotation_numbers(trainee_numbers))
+
+    def included_numbers(people):
+        return [number for number in format_annotation_numbers(people) if number not in trainees]
 
     def add_leave(kind, people, detail):
-        for number in format_annotation_numbers(people):
+        for number in included_numbers(people):
             details = leave[kind].setdefault(number, [])
             if detail and detail not in details:
                 details.append(detail)
@@ -929,9 +933,9 @@ def build_duty_annotation(commander, personnel_deductions=(), *, roster_attendan
     reductions = [
         f"{'、'.join(numbers)} ({reason})"
         for reason, people in deductions.items()
-        if (numbers := format_annotation_numbers(people))
+        if (numbers := included_numbers(people))
     ]
-    commander_no = next(iter(format_annotation_numbers((commander,))), "待確認")
+    commander_no = next(iter(included_numbers((commander,))), "待確認")
     lines = [f"當日帶隊官：{commander_no}", f"當日扣除人力狀況：{'、'.join(reductions) or '無'}"]
     for kind, people in leave.items():
         if people:
@@ -2547,9 +2551,10 @@ def start_automation(
     day_int = int(target_date[-2:])
     log_status(f"📂 讀取 Excel {day_int}號 分頁...")
     wb = openpyxl.load_workbook(excel_path, data_only=True, keep_vba=True)
-    excluded_numbers = trainee_numbers_from_workbook(wb)
-    if excluded_numbers:
-        ordered_excluded = sorted(excluded_numbers, key=lambda x: (0, int(x)) if x.isdigit() else (1, x))
+    trainee_numbers = trainee_numbers_from_workbook(wb)
+    excluded_numbers = set(trainee_numbers)
+    if trainee_numbers:
+        ordered_excluded = sorted(trainee_numbers, key=lambda x: (0, int(x)) if x.isdigit() else (1, x))
         log_status(f"ℹ️ 已略過實習生番號：{', '.join(ordered_excluded)}")
     sheet = wb[f"{day_int}號"]
     daily_standby_numbers = expected_on_duty_numbers(wb, sheet, day_int, excluded_numbers)
@@ -2644,7 +2649,7 @@ def start_automation(
     remark_val = clean_duty_text(sheet["C34"].value, "一")
     duty_annotation = build_duty_annotation(
         daily_commander, personnel_deductions, roster_attendance=roster_attendance_for_date(wb, day_int),
-        remarks=remark_val,
+        remarks=remark_val, trainee_numbers=trainee_numbers,
     )
     def report_annotation(verification):
         if callable(annotation_callback):
