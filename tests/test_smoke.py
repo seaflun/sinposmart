@@ -9029,7 +9029,7 @@ process.stdout.write(JSON.stringify({result, state}));
             for column, value in {2: f"{hour:02d}-{(hour + 1) % 24:02d}", 3: "20", 4: "31", 5: "30",
                 6: "16,28,1", 11: "8,9", 14: "2"}.items():
                 sheet.cell(row, column, value)
-        browser_options.setdefault("server_memo", "當日帶隊官：02\n當日扣除人力狀況：20、22 (TP訓)")
+        browser_options.setdefault("server_memo", "當日帶隊官：02\n當日扣除人力狀況：20(TP訓)、22(TP訓)")
         self.postback_driver = self._postback_driver(**browser_options)
         driver = self.postback_driver
         execute = driver.execute_script.side_effect
@@ -9101,7 +9101,7 @@ process.stdout.write(JSON.stringify({result, state}));
                 self.assertEqual(result, success)
                 self.assertEqual([report["verification"] for report in self.annotation_reports], verifications)
                 for report in self.annotation_reports:
-                    self.assertEqual(report, {"text": "當日帶隊官：02\n當日扣除人力狀況：20、22 (TP訓)", "verification": report["verification"],
+                    self.assertEqual(report, {"text": "當日帶隊官：02\n當日扣除人力狀況：20(TP訓)、22(TP訓)", "verification": report["verification"],
                         "target_date": "2026/10/30", "deduction_count": 1})
 
     def test_annotation_report_failure_stops_before_browser_and_reports_failure(self):
@@ -9682,7 +9682,7 @@ class DutyAnnotationTests(unittest.TestCase):
         )
         self.assertEqual(annotation,
             "當日帶隊官：01\n"
-            "當日扣除人力狀況：27 (TP訓)、15 (12/05-12/11 請假達七日以上)\n"
+            "當日扣除人力狀況：27(TP訓)、15(12/05-12/11 請假達七日以上)\n"
             "公假：09 訓練、10 支援\n"
             "輪休公假：03 事故安全官複訓\n"
             "搶演停休：07 搶救演練")
@@ -9701,7 +9701,7 @@ class DutyAnnotationTests(unittest.TestCase):
         attendance = module.roster_attendance_for_date(workbook, 5)
         self.assertEqual(module.expected_on_duty_numbers_from_roster(workbook, 5, set()), ["1"])
         self.assertEqual(module.build_duty_annotation("01", roster_attendance=attendance),
-            "當日帶隊官：01\n當日扣除人力狀況：無\n公假：04\n輪休公假：03\n搶演停休：07")
+            "當日帶隊官：01\n當日扣除人力狀況：無\n公假：04( )\n輪休公假：03\n搶演停休：07")
 
     def test_annotation_skips_trainee_numbers_in_generated_leave_lines(self):
         module = legacy_duty_sheet_module()
@@ -9709,7 +9709,7 @@ class DutyAnnotationTests(unittest.TestCase):
             "01", roster_attendance=(("029", "公假"), ("9", "公假")),
             remarks="輪休公假：29 實習、03 訓練", trainee_numbers={"29"},
         )
-        self.assertEqual(annotation, "當日帶隊官：01\n當日扣除人力狀況：無\n公假：09\n輪休公假：03 訓練")
+        self.assertEqual(annotation, "當日帶隊官：01\n當日扣除人力狀況：無\n公假：09( )\n輪休公假：03 訓練")
 
     def test_original_remark_and_training_only_lose_their_leading_ordinal(self):
         module = legacy_duty_sheet_module()
@@ -9824,7 +9824,7 @@ process.stdout.write(JSON.stringify(result));
         calls, error, _driver = self._automation_preflight([field, field])
         error.assert_called_once_with("offline-stop-before-save")
         self.assertEqual([call[0] for call in calls.mock_calls], ["resolve", "delete", "config", "resolve", "fill"])
-        self.assertEqual(calls.fill.call_args.args[1]["_areMEMO"], "當日帶隊官：02\n當日扣除人力狀況：22 (TP訓)")
+        self.assertEqual(calls.fill.call_args.args[1]["_areMEMO"], "當日帶隊官：02\n當日扣除人力狀況：22(TP訓)")
         calls, error, _driver = self._automation_preflight([field, {"field_id": "_areMEMO", "frame_path": [1]}])
         error.assert_called_once_with("勤務表附記欄位位置已變更，未執行登打。")
         calls.fill.assert_not_called()
@@ -9834,7 +9834,7 @@ process.stdout.write(JSON.stringify(result));
         calls, error, _driver = self._automation_preflight([field, field], workbook_leader=True)
         error.assert_called_once_with("offline-stop-before-save")
         self.assertEqual(calls.config.call_args.args[3], 2)
-        self.assertEqual(calls.fill.call_args.args[1]["_areMEMO"], "當日帶隊官：02\n當日扣除人力狀況：22 (TP訓)")
+        self.assertEqual(calls.fill.call_args.args[1]["_areMEMO"], "當日帶隊官：02\n當日扣除人力狀況：22(TP訓)")
 
 
 class DutyAmbulanceSplitTests(unittest.TestCase):
@@ -9898,7 +9898,7 @@ class DutyAmbulanceSplitTests(unittest.TestCase):
         duty, mission, sheet = self._payloads(["4", "5", "8"], ["2"], ["31"], ["16", "28", "3"],
             personnel_deductions=((("22", "20"), "TP訓"),),
             remarks=(("C34", "\u3000一、原備註 08-翌08"), ("C35", "\u3000二、08-10訓練，二、保留")))
-        self.assertEqual(duty["_areMEMO"], "當日帶隊官：02\n當日扣除人力狀況：20、22 (TP訓)")
+        self.assertEqual(duty["_areMEMO"], "當日帶隊官：02\n當日扣除人力狀況：20(TP訓)、22(TP訓)")
         self.assertEqual(duty["_arePSREMARK"], "原備註 08-翌08")
         self.assertEqual(duty["_areTeamTra"], "08-10訓練，二、保留")
         self.assertNotIn("_areMEMO", mission)

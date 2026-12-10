@@ -701,7 +701,7 @@ ToolSidePanel {
                 Label {
                     Layout.fillWidth: true
                     text: dutySheetDialog.controller.completionReportPending
-                          ? "無法確認當天幹部。請更新當日勤務資料後重新開啟此面板。"
+                          ? "無法確認前一日符合條件的幹部，請人工核對前一日勤務資料。"
                           : "請幹部核對後再貼到值班台群組。"
                     color: window.muted
                     font.pixelSize: Design.captionSize

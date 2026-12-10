@@ -17,6 +17,8 @@ from pathlib import Path
 from types import ModuleType
 from typing import Callable, Iterator
 from uuid import uuid4
+from xml.etree.ElementTree import ParseError
+from zipfile import BadZipFile
 
 from app_core.duty_task_projection import parse_roc_date
 from app_core.schedule_repository import business_roc_date
@@ -26,6 +28,10 @@ LEGACY_MODULE_NAME = "_sinposmart_qt_duty_sheet_automation"
 LEGACY_SCRIPT_NAME = "sinposmart_1.py"
 DUTY_SHEET_WORKDIR_LOCK = threading.Lock()
 DUTY_PERSONNEL_LOCK = threading.RLock()
+
+
+def duty_sheet_report_date(target_date: str) -> datetime:
+    return datetime.strptime(target_date, "%Y/%m/%d") - timedelta(days=1)
 
 
 class DutySheetValidationError(ValueError):
@@ -46,9 +52,11 @@ class DutySheetExecutionError(RuntimeError):
 class DutySheetResult(str):
     """Keep the existing message API while carrying this execution's annotation."""
 
-    def __new__(cls, message: str, *, annotation_report: dict | None = None):
+    def __new__(cls, message: str, *, annotation_report: dict | None = None,
+                report_commanders: frozenset[int] | None = None):
         result = super().__new__(cls, message)
         result.annotation_report = dict(annotation_report or {})
+        result.report_commanders = report_commanders
         return result
 
 
@@ -445,7 +453,7 @@ class DutySheetService:
             automatic=True, workbook_signature=WorkbookSignature(stat.st_size, stat.st_mtime_ns),
         ))
 
-    def resolve_automatic_workbook(self, saved_path: str, target_date: str) -> Path:
+    def resolve_automatic_workbook(self, saved_path: str, target_date: str, *, record_selection: bool = True) -> Path:
         target = parse_roc_date(target_date)
         if not saved_path.strip():
             raise DutySheetValidationError("尚無前一次選取的勤務表，請手動選取檔案。")
@@ -468,7 +476,8 @@ class DutySheetService:
             return True
 
         if inspect(saved):
-            self._record_workbook_selection(target_date, candidates, saved)
+            if record_selection:
+                self._record_workbook_selection(target_date, candidates, saved)
             return saved
         month_match = re.fullmatch(r"0?(\d{1,2})月", saved.parent.name)
         year_match = re.fullmatch(r"(\d{3,4})(年)?", saved.parent.parent.name)
@@ -484,7 +493,8 @@ class DutySheetService:
         try:
             paths = sorted(folder.iterdir(), key=lambda path: path.name)
         except OSError as exc:
-            self._record_workbook_selection(target_date, candidates, None)
+            if record_selection:
+                self._record_workbook_selection(target_date, candidates, None)
             raise DutySheetValidationError("勤務表資料夾無法讀取，請確認網路路徑或手動選檔。") from exc
         for path in paths:
             if path == saved or not self._automatic_filename_allowed(path):
@@ -499,7 +509,8 @@ class DutySheetService:
                 error = "多份勤務表修改時間相同，請手動選取，未自行猜測。"
             else:
                 selected = Path(valid[0]["file"])
-        self._record_workbook_selection(target_date, candidates, selected)
+        if record_selection:
+            self._record_workbook_selection(target_date, candidates, selected)
         if selected is None:
             raise DutySheetValidationError(error)
         return selected
@@ -509,9 +520,9 @@ class DutySheetService:
         return (path.suffix.lower() == ".xlsm" and not path.name.startswith("~$")
                 and not re.search(r"備份|舊版|副本|複製|暫存|backup|copy|old|temp", path.stem, re.I))
 
-    def _validate_automatic_workbook(self, path: Path, target: datetime) -> None:
+    def _validate_automatic_workbook(self, path: Path, target: datetime, *, manual: bool = False) -> None:
         from openpyxl import load_workbook
-        if not self._automatic_filename_allowed(path):
+        if not manual and not self._automatic_filename_allowed(path):
             raise DutySheetValidationError("不是可用的 .xlsm 勤務表或屬於備份檔")
         with path.open("rb") as source:
             workbook = load_workbook(source, read_only=True, data_only=True, keep_links=False)
@@ -543,6 +554,42 @@ class DutySheetService:
                     raise DutySheetValidationError("無法確認目標年月或年月不符")
             finally:
                 workbook.close()
+
+    def _report_commanders(self, request: DutySheetRequest) -> frozenset[int] | None:
+        from openpyxl import load_workbook
+        from openpyxl.utils.exceptions import InvalidFileException
+
+        previous = duty_sheet_report_date(request.target_date)
+        path = Path(request.workbook_path)
+        try:
+            if previous.month == int(request.target_date[5:7]):
+                self._validate_automatic_workbook(path, previous, manual=True)
+            else:
+                target = f"{previous.year - 1911:03d}{previous:%m%d}"
+                path = self.resolve_automatic_workbook(str(path), target, record_selection=False)
+            with path.open("rb") as source:
+                workbook = load_workbook(source, read_only=True, data_only=True, keep_links=False)
+                try:
+                    sheet = workbook[f"{previous.day}號"]
+                    header = next(sheet.iter_rows(min_row=6, max_row=6, max_col=99, values_only=True), ())
+                    columns = [index for index, value in enumerate(header, start=1)
+                               if re.sub(r"\s+", "", str(value or "")) == "指揮官"]
+                    if len(columns) != 1:
+                        return None
+                    column = columns[0]
+                    commanders = set()
+                    for (value,) in sheet.iter_rows(min_row=10, max_row=33, min_col=column, max_col=column,
+                                                     values_only=True):
+                        tokens = re.split(r"[\s,，、.．]+", str(value or "").strip())
+                        for token in filter(None, tokens):
+                            if not re.fullmatch(r"[0-9]{1,4}", token):
+                                return None
+                            commanders.add(int(token))
+                    return frozenset(commanders - {0}) or None
+                finally:
+                    workbook.close()
+        except (OSError, ValueError, KeyError, BadZipFile, InvalidFileException, ParseError):
+            return None
 
     def _record_workbook_selection(self, target_date: str, candidates: list[dict], selected: Path | None) -> None:
         path = self.package_root / "runtime_outputs" / "daily_workbook_selection.json"
@@ -670,7 +717,10 @@ class DutySheetService:
             suffix = "（LINE 截圖通知失敗）"
         else:
             suffix = ""
-        return DutySheetResult(f"勤務表已登打完成：{target_date}{suffix}{selection_warning}", annotation_report=annotation_report)
+        return DutySheetResult(
+            f"勤務表已登打完成：{target_date}{suffix}{selection_warning}",
+            annotation_report=annotation_report, report_commanders=self._report_commanders(request),
+        )
 
     def _resolve_workbook(self, value: str) -> Path | None:
         value = str(value or "").strip()

@@ -2876,6 +2876,34 @@ class DutyTaskProjectionTests(unittest.TestCase):
 
 
 class DutySheetServiceTests(unittest.TestCase):
+    def test_report_commanders_read_the_previous_duty_day_across_year_boundaries(self):
+        from openpyxl import Workbook
+        from app_core.duty_sheet_service import DutySheetRequest, DutySheetService
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service = DutySheetService(root)
+            december = root / "115" / "12月" / "新坡勤務表115年12月.xlsm"
+            january = root / "116" / "1月" / "新坡勤務表116年1月.xlsm"
+            for path, dates in ((december, ((10, ("02",)), (11, ("4",)), (31, ("01", "03")))),
+                                (january, ((1, ("05",)),))):
+                path.parent.mkdir(parents=True)
+                workbook = Workbook()
+                for index, (day, commanders) in enumerate(dates):
+                    sheet = workbook.active if index == 0 else workbook.create_sheet()
+                    sheet.title = f"{day}號"
+                    for column, heading in enumerate(("值班", "休息", "備勤緊急救護", "備勤救災"), start=3):
+                        sheet.cell(5, column, heading)
+                    sheet.cell(6, 9, "指揮官")
+                    for row, commander in enumerate(commanders, start=10):
+                        sheet.cell(row, 9, commander)
+                workbook.save(path)
+                workbook.close()
+            for target, path, expected in (("2026/12/11", december, {2}), ("2027/01/01", january, {1, 3})):
+                request = DutySheetRequest("", "", str(path), target, "", "", "", "", False)
+                self.assertEqual(service._report_commanders(request), expected)
+            self.assertFalse((root / "runtime_outputs" / "daily_workbook_selection.json").exists())
+
     def test_personnel_deductions_persist_edit_and_expire_by_date(self):
         from datetime import datetime
         from app_core.duty_sheet_service import DutySheetService
@@ -10166,11 +10194,21 @@ class ScheduleRepositoryTests(unittest.TestCase):
 
             day["summary"] = {"在勤": ["2", "7"]}
             self.write_duty_cache(repository, "1151021", today=day)
-            self.assertEqual(repository.duty_report_officer("1151021"), "小隊長小隊甲")
+            self.assertEqual(repository.duty_report_officer("1151021", commanders={3}), "小隊長小隊甲")
+            self.assertEqual(repository.duty_report_officer("1151021", commanders={7}), "")
+            self.assertEqual(repository.duty_report_officer("1151021"), "")
+
+            day["summary"] = {"在勤": ["2", "3", "7"]}
+            self.write_duty_cache(repository, "1151021", today=day)
+            self.assertEqual(repository.duty_report_officer("1151021", commanders={3}), "小隊長小隊甲")
+
+            day["summary"] = {"在勤": ["2", "9"]}
+            self.write_duty_cache(repository, "1151021", today=day)
+            self.assertEqual(repository.duty_report_officer("1151021"), "分隊長分隊甲")
 
             day["summary"] = {"在勤": ["2"]}
             self.write_duty_cache(repository, "1151021", today=day)
-            self.assertEqual(repository.duty_report_officer("1151021"), "分隊長分隊甲")
+            self.assertEqual(repository.duty_report_officer("1151021"), "")
 
             day["summary"] = {"輪休": ["7"]}
             self.write_duty_cache(repository, "1151021", today=day)
@@ -15131,6 +15169,7 @@ class QtShellTests(unittest.TestCase):
 
     def test_qml_manual_duty_run_keeps_saved_personnel_snapshot_through_real_worker(self):
         from datetime import datetime
+        from openpyxl import Workbook
         from PySide6.QtCore import QObject, QMetaObject, Qt, QUrl
         from PySide6.QtQml import QQmlComponent, QQmlEngine
         from PySide6.QtQuickControls2 import QQuickStyle
@@ -15139,16 +15178,27 @@ class QtShellTests(unittest.TestCase):
         from app_core.session import LoginSession, SessionState
         from qt_app.controllers.duty_sheet_controller import DutySheetController
 
-        # Coverage for an already passing path, not a reproducer of the reported missing memo.
+        class FixtureClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 10, 29, 17, 44, tzinfo=tz)
+
         with tempfile.TemporaryDirectory() as directory, patch(
-            "app_core.duty_sheet_service.datetime", wraps=datetime
-        ) as clock:
-            clock.now.return_value = datetime(2026, 10, 29, 17, 44)
+            "app_core.duty_sheet_service.datetime", FixtureClock
+        ):
             root_dir = Path(directory)
             project_dir = root_dir / "duty_sheet_legacy"
             project_dir.mkdir()
-            workbook = root_dir / "fixture.xlsm"
-            workbook.write_bytes(b"fixture")
+            workbook = root_dir / "115年10月-測試.xlsx"
+            excel = Workbook()
+            previous_day = excel.active
+            previous_day.title = "29號"
+            for column, heading in enumerate(("值班", "休息", "備勤緊急救護", "備勤救災"), start=3):
+                previous_day.cell(5, column, heading)
+            previous_day.cell(6, 9, "指揮官")
+            previous_day.cell(10, 9, "02")
+            excel.save(workbook)
+            excel.close()
             config = {
                 "last_selection": {"workbook_path": str(workbook), "attack": "A", "stop": "S",
                                    "amb1": "M1", "amb2": "M2"},
@@ -15181,8 +15231,9 @@ class QtShellTests(unittest.TestCase):
             current_day.parent.mkdir(parents=True)
             current_day.write_text(json.dumps({
                 "target_date": "1151029", "today": {
-                    "roc_date": "1151029", "staff_complete": True, "summary": {"在勤": ["03"]},
-                    "staff": {"3": {"name": "當班隊長", "role": "小隊長"}},
+                    "roc_date": "1151029", "staff_complete": True, "summary": {"在勤": ["02", "03"]},
+                    "staff": {"2": {"name": "當班指揮官", "role": "小隊長"},
+                              "3": {"name": "當班隊長", "role": "小隊長"}},
                 },
             }), encoding="utf-8")
             controller = DutySheetController(session, service, schedule_repository=repository)
@@ -15288,12 +15339,9 @@ ApplicationWindow {
                 entrypoint = project_dir / LEGACY_SCRIPT_NAME
                 original_is_file = Path.is_file
                 # The final legacy entrypoint is a replacement; no Python script is created.
-                with (
-                    patch.object(Path, "is_file", lambda path: path == entrypoint or original_is_file(path)),
-                    patch("qt_app.controllers.duty_sheet_controller.business_roc_date", return_value="1151029"),
-                ):
+                with patch.object(Path, "is_file", lambda path: path == entrypoint or original_is_file(path)):
                     self.assertTrue(QMetaObject.invokeMethod(accept, "clicked", Qt.DirectConnection))
-                    for _ in range(100):
+                    for _ in range(500):
                         QTest.qWait(10)
                         if not controller.isRunning:
                             break

@@ -931,16 +931,18 @@ def build_duty_annotation(commander, personnel_deductions=(), *, roster_attendan
             deductions.setdefault(reason, []).extend(people)
 
     reductions = [
-        f"{'、'.join(numbers)} ({reason})"
+        f"{number}({reason})"
         for reason, people in deductions.items()
-        if (numbers := included_numbers(people))
+        for number in included_numbers(people)
     ]
     commander_no = next(iter(included_numbers((commander,))), "待確認")
     lines = [f"當日帶隊官：{commander_no}", f"當日扣除人力狀況：{'、'.join(reductions) or '無'}"]
     for kind, people in leave.items():
         if people:
-            entries = [" ".join([number, "、".join(people[number])]).rstrip()
-                       for number in sorted(people, key=int)]
+            entries = []
+            for number in sorted(people, key=int):
+                details = "、".join(people[number])
+                entries.append(f"{number} {details}" if details else f"{number}( )" if kind == "公假" else number)
             lines.append(f"{kind}：{'、'.join(entries)}")
     return "\n".join(lines)
 

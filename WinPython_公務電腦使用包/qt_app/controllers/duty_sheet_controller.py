@@ -13,8 +13,9 @@ from app_core.duty_sheet_service import (
     DutySheetRequest,
     DutySheetService,
     DutySheetValidationError,
+    duty_sheet_report_date,
 )
-from app_core.schedule_repository import ScheduleRepository, business_roc_date
+from app_core.schedule_repository import ScheduleRepository
 from app_core.session import SessionState
 from qt_app.workers.duty_sheet_worker import DutySheetWorker
 
@@ -49,6 +50,7 @@ class DutySheetController(QObject):
         self._schedule_repository = schedule_repository
         self._run_target_date = ""
         self._completed_duty_date = ""
+        self._report_commanders: frozenset[int] | None = None
         self._completion_report = ""
         self._workbook_path = ""
         self._target_date = ""
@@ -160,7 +162,7 @@ class DutySheetController(QObject):
     def _refresh_completion_report(self) -> None:
         if not self.completionReportPending or self._schedule_repository is None:
             return
-        officer = self._schedule_repository.duty_report_officer(self._completed_duty_date)
+        officer = self._schedule_repository.duty_report_officer(self._completed_duty_date, commanders=self._report_commanders)
         if officer:
             date_label = datetime.strptime(self._run_target_date, "%Y/%m/%d").strftime("%m/%d")
             self._completion_report = (
@@ -423,8 +425,12 @@ class DutySheetController(QObject):
             return
         self._capture_annotation_report(request_id)
         self._status_text = message
-        self._completed_duty_date = business_roc_date()
-        self._refresh_completion_report()
+        if self._run_target_date:
+            previous = duty_sheet_report_date(self._run_target_date)
+            self._completed_duty_date = f"{previous.year - 1911:03d}{previous:%m%d}"
+            worker_pair = self._workers.get(request_id)
+            self._report_commanders = getattr(worker_pair[1], "report_commanders", None) if worker_pair else None
+            self._refresh_completion_report()
         self.stateChanged.emit()
         self.runSucceeded.emit(message)
 

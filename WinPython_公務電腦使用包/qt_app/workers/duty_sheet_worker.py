@@ -22,6 +22,7 @@ class DutySheetWorker(QObject):
         self.request = request
         self.prepare_only = prepare_only
         self.annotation_report: dict = {}
+        self.report_commanders: frozenset[int] | None = None
         self.failure_code = "unknown"
 
     @Slot()
@@ -66,6 +67,7 @@ class DutySheetWorker(QObject):
         else:
             report = getattr(result, "annotation_report", None)
             self.annotation_report = dict(report) if isinstance(report, dict) else {}
+            self.report_commanders = getattr(result, "report_commanders", None)
             self.succeeded.emit(self.request_id, result)
         finally:
             self.request = DutySheetRequest("", "", "", "", "", "", "", "", False)

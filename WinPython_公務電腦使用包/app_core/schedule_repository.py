@@ -185,8 +185,8 @@ class ScheduleRepository:
             return None
         return day
 
-    def duty_report_officer(self, target: str) -> str:
-        """Choose an on-duty squad leader, or the station chief, from the formal duty roster."""
+    def duty_report_officer(self, target: str, *, commanders: frozenset[int] | None = None) -> str:
+        """Choose one report officer from the formal roster for the specified duty day."""
         day = self._official_duty_day(target)
         if day is None:
             return ""
@@ -205,11 +205,15 @@ class ScheduleRepository:
             if not isinstance(name, str) or not name.strip() or not isinstance(title, str):
                 continue
             number = int(actor)
-            if title.strip() == "小隊長" and number in on_duty:
+            if number not in on_duty:
+                continue
+            if title.strip() == "小隊長":
                 squad_leaders.append((number, f"小隊長{name.strip()}"))
             elif title.strip() == "分隊長":
                 station_chiefs.append((number, f"分隊長{name.strip()}"))
         candidates = squad_leaders or station_chiefs
+        if squad_leaders and not station_chiefs:
+            candidates = [leader for leader in squad_leaders if commanders is not None and leader[0] not in commanders]
         return min(candidates)[1] if candidates else ""
 
     def current_duty_identity(self, now: datetime | None = None) -> dict | None:
