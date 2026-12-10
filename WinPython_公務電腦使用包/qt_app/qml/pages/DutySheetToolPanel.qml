@@ -46,6 +46,25 @@ ToolSidePanel {
     }
 
     AppleDialog {
+        id: brigadeReportedDialog
+        objectName: "brigadeReportedDialog"
+        parent: dutySheetDialog.hostWindow.contentItem
+        anchors.centerIn: parent
+        width: Math.min(window.width - 72, 440)
+        modal: true
+        property string recordId: ""
+        title: "確認已自行送出"
+        standardButtons: Dialog.Yes | Dialog.No
+        acceptText: "記錄已送出"
+        onAccepted: dutySheetDialog.controller.markBrigadeFormReported(recordId)
+        contentItem: Label {
+            text: "請確認你已在 Google 表單核對並按下提交。此處僅記錄人員回報，無法代替 Google 的送出確認。"
+            color: window.ink
+            wrapMode: Text.Wrap
+        }
+    }
+
+    AppleDialog {
         id: dutyVehicleAddDialog
         parent: dutySheetDialog.hostWindow.contentItem
         objectName: "dutyVehicleAddDialog"
@@ -566,6 +585,76 @@ ToolSidePanel {
                                     enabled: !dutySheetDialog.controller.isRunning
                                              && !dutySheetDialog.hostWindow.backend.readOnlyAcceptance
                                     onClicked: dutyVehicleRemoveDialog.open()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                ToolFormCard {
+                    objectName: "brigadeFormHistoryCard"
+                    contentItem: ColumnLayout {
+                        spacing: 8
+                        ToolSectionTitle { text: "大隊勤休及戰力表" }
+                        Label {
+                            objectName: "brigadeFormStatusText"
+                            Layout.fillWidth: true
+                            text: dutySheetDialog.controller.brigadeFormStatus
+                            textFormat: Text.PlainText
+                            color: window.ink
+                            wrapMode: Text.Wrap
+                        }
+                        Label {
+                            objectName: "brigadeFormDetailsText"
+                            Layout.fillWidth: true
+                            visible: text.length > 0
+                            text: dutySheetDialog.controller.brigadeFormDetails
+                            textFormat: Text.PlainText
+                            color: window.muted
+                            wrapMode: Text.WrapAnywhere
+                        }
+                        Repeater {
+                            objectName: "brigadeFormHistoryRepeater"
+                            model: dutySheetDialog.controller.brigadeFormHistory
+                            ColumnLayout {
+                                id: brigadeHistoryRow
+                                required property var modelData
+                                required property int index
+                                objectName: "brigadeFormHistoryRow_" + index
+                                Layout.fillWidth: true
+                                spacing: 4
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    implicitHeight: Design.borderWidth
+                                    color: Design.divider
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: brigadeHistoryRow.modelData.target_date + " · " + brigadeHistoryRow.modelData.status_text
+                                    textFormat: Text.PlainText
+                                    color: window.ink
+                                    wrapMode: Text.Wrap
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: brigadeHistoryRow.modelData.recorded_at.replace("T", " ").slice(0, 16)
+                                        textFormat: Text.PlainText
+                                        color: window.muted
+                                        wrapMode: Text.Wrap
+                                    }
+                                    AppleButton {
+                                        objectName: "brigadeFormReportedButton_" + brigadeHistoryRow.index
+                                        visible: brigadeHistoryRow.modelData.can_report
+                                        enabled: !dutySheetDialog.hostWindow.backend.readOnlyAcceptance
+                                        implicitHeight: Design.toolSmallButtonHeight
+                                        text: "回報已送出"
+                                        onClicked: {
+                                            brigadeReportedDialog.recordId = brigadeHistoryRow.modelData.id;
+                                            brigadeReportedDialog.open();
+                                        }
+                                    }
                                 }
                             }
                         }

@@ -5190,6 +5190,17 @@ try {
         self.assertIs(result, driver)
         position_browser.assert_called_once_with(driver)
 
+    def test_position_browser_in_rect_reports_screen_or_driver_mismatch(self) -> None:
+        module = duty_rehearsal_module()
+        driver = mock.Mock()
+        rect = (-960, 30, 960, 1010)
+        driver.set_window_rect.return_value = {"x": -960, "y": 30, "width": 960, "height": 1010}
+        self.assertTrue(module.position_browser_in_rect(driver, rect))
+        driver.set_window_rect.assert_called_once_with(x=-960, y=30, width=960, height=1010)
+        driver.set_window_rect.return_value = {"x": -960, "y": 30, "width": 1200, "height": 1010}
+        self.assertFalse(module.position_browser_in_rect(driver, rect))
+        self.assertFalse(module.position_browser_in_rect(driver, (0, 0, 0, 100)))
+
     def test_stale_profile_cleanup_is_bounded_and_skips_active_profiles(self) -> None:
         module = duty_rehearsal_module()
         with tempfile.TemporaryDirectory() as temp_dir:

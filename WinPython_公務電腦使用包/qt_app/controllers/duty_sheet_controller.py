@@ -3,21 +3,26 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future, InvalidStateError
+from dataclasses import replace
 from datetime import datetime
+from uuid import uuid4
 
 from PySide6.QtCore import QObject, Property, QThread, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QCursor, QGuiApplication
 
 from app_core.duty_sheet_service import (
     DutySheetExecutionError,
     DutySheetRequest,
     DutySheetService,
     DutySheetValidationError,
+    brigade_form_date_warning,
+    brigade_prior_submission_warning,
     duty_sheet_report_date,
 )
 from app_core.schedule_repository import ScheduleRepository
 from app_core.session import SessionState
-from qt_app.workers.duty_sheet_worker import DutySheetWorker
+from qt_app.workers.duty_sheet_worker import BrigadeFormWorker, DutySheetWorker
 
 
 VEHICLE_GROUP_LABELS = {
@@ -25,6 +30,21 @@ VEHICLE_GROUP_LABELS = {
     "stop": "消防車（中繼車）",
     "amb": "救護車",
 }
+
+BRIGADE_FORM_STATUS_LABELS = {
+    "queued": "等待前一份表單", "superseded": "已有更新資料", "preparing": "準備中",
+    "pending": "待人工確認及提交", "submitted": "已確認送出", "unknown": "送出狀態未確認",
+    "failed": "準備失敗", "reported": "人員回報已送出",
+}
+
+
+def duty_browser_window_rectangles(area: tuple[int, int, int, int]) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
+    """Split the usable screen into non-overlapping form and duty windows."""
+    x, y, width, height = area
+    if width < 2 or height < 1:
+        raise ValueError("無法確認螢幕可用範圍。")
+    left_width = width // 2
+    return (x, y, left_width, height), (x + left_width, y, width - left_width, height)
 
 
 class DutySheetController(QObject):
@@ -70,6 +90,14 @@ class DutySheetController(QObject):
         self._failure_code = "unknown"
         self._annotation_report: dict = {}
         self._workers: dict[int, tuple[QThread, DutySheetWorker]] = {}
+        self._brigade_workers: dict[str, tuple[QThread, BrigadeFormWorker]] = {}
+        self._brigade_queued: tuple[str, str, dict | Future] | None = None
+        self._brigade_window_rects: dict[str, tuple[int, int, int, int] | None] = {}
+        self._brigade_run_previews: dict[int, tuple[str, Future]] = {}
+        self._run_form_left_rect: tuple[int, int, int, int] | None = None
+        self._brigade_form_status = "尚無大隊表單紀錄。"
+        self._brigade_form_details = ""
+        self._brigade_form_history: list[dict] = []
         self._shutdown_admission = False
         self._read_only_acceptance = bool(read_only_acceptance)
         self._automatic_preparing = False
@@ -150,6 +178,18 @@ class DutySheetController(QObject):
     def completionReport(self) -> str:
         return self._completion_report
 
+    @Property(str, notify=stateChanged)
+    def brigadeFormStatus(self) -> str:
+        return self._brigade_form_status
+
+    @Property(str, notify=stateChanged)
+    def brigadeFormDetails(self) -> str:
+        return self._brigade_form_details
+
+    @Property("QVariantList", notify=stateChanged)
+    def brigadeFormHistory(self) -> list[dict]:
+        return self._brigade_form_history
+
     @Property(bool, notify=stateChanged)
     def completionReportPending(self) -> bool:
         return bool(self._completed_duty_date and not self._completion_report)
@@ -205,6 +245,7 @@ class DutySheetController(QObject):
             self._set_error(str(exc))
             return
         self._status_text = "準備就緒。"
+        self._refresh_brigade_form_history()
         self._refresh_completion_report()
         self.stateChanged.emit()
 
@@ -368,6 +409,18 @@ class DutySheetController(QObject):
         self.clear_annotation_report()
         request = self._pending_request
         self._pending_request = None
+        self._run_form_left_rect = None
+        app = QGuiApplication.instance()
+        if isinstance(app, QGuiApplication):
+            screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+            if screen is not None:
+                area = screen.availableGeometry()
+                try:
+                    self._run_form_left_rect, right_rect = duty_browser_window_rectangles(
+                        (area.x(), area.y(), area.width(), area.height()))
+                    request = replace(request, browser_window_rect=right_rect)
+                except ValueError:
+                    pass
         self._run_target_date = request.target_date
         self._completed_duty_date = ""
         self._completion_report = ""
@@ -379,6 +432,7 @@ class DutySheetController(QObject):
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.progress.connect(self._progress)
+        worker.previewRequested.connect(self._open_brigade_preview)
         worker.succeeded.connect(self._succeeded)
         worker.failed.connect(self._failed)
         worker.finished.connect(worker.deleteLater)
@@ -419,6 +473,21 @@ class DutySheetController(QObject):
             self._status_text = message
             self.stateChanged.emit()
 
+    @Slot(int)
+    def _open_brigade_preview(self, request_id: int) -> None:
+        if request_id != self._request_id or self._shutdown_admission or request_id in self._brigade_run_previews:
+            return
+        future = Future()
+        try:
+            record_id = self._schedule_brigade_form(self._run_target_date, future)
+            if record_id:
+                self._brigade_run_previews[request_id] = (record_id, future)
+            else:
+                future.cancel()
+        except Exception:
+            self._brigade_form_status = "大隊表單無法啟動，勤務完成後會再次嘗試。"
+            self.stateChanged.emit()
+
     @Slot(int, str)
     def _succeeded(self, request_id: int, message: str) -> None:
         if request_id != self._request_id:
@@ -431,13 +500,215 @@ class DutySheetController(QObject):
             worker_pair = self._workers.get(request_id)
             self._report_commanders = getattr(worker_pair[1], "report_commanders", None) if worker_pair else None
             self._refresh_completion_report()
+            worker = worker_pair[1] if worker_pair else None
+            draft = getattr(worker, "brigade_form_draft", None)
+            form_error = str(getattr(worker, "brigade_form_error", "") or "")
+            preview = self._brigade_run_previews.pop(request_id, None)
+            handled = False
+            if preview is not None:
+                record_id, future = preview
+                queued = self._brigade_queued is not None and self._brigade_queued[0] == record_id
+                if (record_id in self._brigade_workers or queued) and not future.done():
+                    if isinstance(draft, dict):
+                        previous_details = self._brigade_form_details
+                        self._set_brigade_form_details(draft)
+                        self._brigade_form_details = "\n".join(filter(None, (self._brigade_form_details, previous_details)))
+                        try:
+                            future.set_result(draft)
+                            handled = True
+                        except InvalidStateError:
+                            pass
+                    elif queued:
+                        self._brigade_queued = None
+                        self._brigade_window_rects.pop(record_id, None)
+                        future.cancel()
+                        try:
+                            self._service.record_brigade_form_event(record_id, self._run_target_date, "failed")
+                            self._brigade_form_status = f"大隊表單未開啟：{form_error or '勤務表資料未確認。'}"
+                            self._refresh_brigade_form_history()
+                        except DutySheetValidationError:
+                            self._brigade_form_status = "大隊表單紀錄無法儲存，請人工確認。"
+                        handled = True
+                    else:
+                        try:
+                            future.set_exception(DutySheetValidationError(form_error or "勤務表資料未確認。"))
+                            handled = True
+                        except InvalidStateError:
+                            pass
+            if not handled and isinstance(draft, dict):
+                try:
+                    self._schedule_brigade_form(self._run_target_date, draft)
+                except Exception:
+                    self._brigade_form_status = "大隊表單無法啟動，請人工處理。"
+                    self.errorOccurred.emit(self._brigade_form_status)
+            elif not handled and form_error:
+                self._brigade_form_status = f"大隊表單未開啟：{form_error}"
+                recorder = getattr(self._service, "record_brigade_form_event", None)
+                if callable(recorder):
+                    try:
+                        recorder(str(uuid4()), self._run_target_date, "failed")
+                        self._refresh_brigade_form_history()
+                    except DutySheetValidationError:
+                        self._brigade_form_status += "；表單紀錄無法儲存。"
+                self.errorOccurred.emit(self._brigade_form_status)
         self.stateChanged.emit()
         self.runSucceeded.emit(message)
+
+    def _refresh_brigade_form_history(self) -> None:
+        loader = getattr(self._service, "load_brigade_form_history", None)
+        if not callable(loader):
+            return
+        try:
+            rows = loader()
+            history = []
+            for row in rows:
+                active = row["id"] in self._brigade_workers
+                queued = self._brigade_queued is not None and row["id"] == self._brigade_queued[0]
+                text = BRIGADE_FORM_STATUS_LABELS.get(row["status"], "狀態未確認")
+                if row["status"] in ("preparing", "pending") and not active:
+                    text = "視窗已中斷，送出狀態未確認"
+                elif row["status"] == "queued" and not queued:
+                    text = "程式已重啟，表單尚未開啟"
+                history.append({**row, "status_text": text, "can_report": row["status"] in ("pending", "unknown")})
+            self._brigade_form_history = history
+        except (DutySheetValidationError, KeyError, TypeError):
+            self._brigade_form_status = "大隊表單紀錄無法讀取，請確認共用資料夾。"
+
+    @Slot(str, result=bool)
+    def markBrigadeFormReported(self, record_id: str) -> bool:
+        if self._read_only_acceptance or self._shutdown_admission:
+            return False
+        row = next((item for item in self._brigade_form_history if item["id"] == record_id), None)
+        if not row or not row["can_report"]:
+            return False
+        try:
+            self._service.record_brigade_form_event(record_id, row["target_date"], "reported")
+            self._refresh_brigade_form_history()
+        except DutySheetValidationError as exc:
+            self._brigade_form_status = str(exc)
+            self.stateChanged.emit()
+            return False
+        self._brigade_form_status = "已記錄人員自行回報送出。"
+        self.stateChanged.emit()
+        return True
+
+    def _set_brigade_form_details(self, draft: dict) -> None:
+        comparisons = draft.get("comparisons", [])
+        lines = [f"{item['person']}：{item['hours']} 小時；Excel 平均 "
+                 f"{str(item['average']) + ' 小時' if item['average'] is not None else '未確認'}。"
+                 for item in comparisons]
+        lines.extend(str(item) for item in draft.get("warnings", []))
+        self._brigade_form_details = "\n".join(lines)
+
+    def _schedule_brigade_form(self, target_date: str, draft: dict | Future) -> str | None:
+        record_id = str(uuid4())
+        self._brigade_window_rects[record_id] = self._run_form_left_rect
+        if isinstance(draft, dict):
+            self._set_brigade_form_details(draft)
+        else:
+            self._brigade_form_details = ""
+        if self._brigade_workers:
+            previous = self._brigade_queued
+            new_recorded = False
+            try:
+                self._service.record_brigade_form_event(record_id, target_date, "queued")
+                new_recorded = True
+                self._brigade_queued = (record_id, target_date, draft)
+                if previous is not None:
+                    old_id, old_date, _old_draft = previous
+                    self._service.record_brigade_form_event(old_id, old_date, "superseded")
+                    self._brigade_window_rects.pop(old_id, None)
+                    if isinstance(_old_draft, Future) and not _old_draft.done():
+                        _old_draft.cancel()
+                self._brigade_form_status = "已有表單待確認；關閉或送出後將開啟最新資料。"
+                self._refresh_brigade_form_history()
+            except DutySheetValidationError as exc:
+                if not new_recorded:
+                    self._brigade_queued = previous
+                    self._brigade_window_rects.pop(record_id, None)
+                self._brigade_form_status = str(exc)
+                return record_id if new_recorded else None
+            return record_id
+        self._start_brigade_form(record_id, target_date, draft)
+        return record_id
+
+    def _start_brigade_form(self, record_id: str, target_date: str, draft: dict | Future) -> None:
+        date_warning = brigade_form_date_warning(target_date, datetime.now().date())
+        try:
+            history = self._service.load_brigade_form_history()
+            prior_warning = brigade_prior_submission_warning(history, target_date, record_id)
+        except DutySheetValidationError:
+            prior_warning = "無法讀取先前的表單紀錄，請先確認是否已提交。"
+        extra_warnings = [warning for warning in (date_warning, prior_warning) if warning]
+        if extra_warnings and isinstance(draft, dict):
+            draft = {**draft, "warnings": [*draft.get("warnings", []), *extra_warnings]}
+        if extra_warnings:
+            self._brigade_form_details = "\n".join(filter(None, (self._brigade_form_details, *extra_warnings)))
+        worker = BrigadeFormWorker(self._service, record_id, target_date, draft,
+                                   extra_warnings=tuple(extra_warnings) if isinstance(draft, Future) else (),
+                                   window_rect=self._brigade_window_rects.get(record_id))
+        thread = QThread(self)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.stateChanged.connect(self._brigade_form_state_changed)
+        worker.finished.connect(self._brigade_form_worker_finished)
+        worker.finished.connect(worker.deleteLater)
+        self._brigade_workers[record_id] = (thread, worker)
+        self._brigade_form_status = "正在準備大隊表單。"
+        thread.start()
+
+    @Slot(str, str, str)
+    def _brigade_form_state_changed(self, _record_id: str, status: str, message: str) -> None:
+        self._brigade_form_status = message
+        self._refresh_brigade_form_history()
+        self.stateChanged.emit()
+        if status == "failed":
+            self.errorOccurred.emit(f"大隊表單：{message}")
+
+    @Slot(str)
+    def _brigade_form_worker_finished(self, record_id: str) -> None:
+        pair = self._brigade_workers.get(record_id)
+        if pair is None:
+            return
+        thread, _worker = pair
+        thread.quit()
+        if not thread.wait(5_000):
+            QTimer.singleShot(50, lambda: self._brigade_form_worker_finished(record_id))
+            return
+        self._brigade_form_finished(record_id)
+
+    def _brigade_form_finished(self, record_id: str) -> None:
+        self._brigade_window_rects.pop(record_id, None)
+        pair = self._brigade_workers.pop(record_id, None)
+        if pair:
+            pair[0].deleteLater()
+        if self._brigade_queued is not None and not self._shutdown_admission:
+            queued = self._brigade_queued
+            self._brigade_queued = None
+            self._start_brigade_form(*queued)
+        self.stateChanged.emit()
 
     @Slot(int, str)
     def _failed(self, request_id: int, message: str) -> None:
         if request_id != self._request_id:
             return
+        preview = self._brigade_run_previews.pop(request_id, None)
+        if preview is not None:
+            record_id, future = preview
+            if self._brigade_queued is not None and self._brigade_queued[0] == record_id:
+                self._brigade_queued = None
+                self._brigade_window_rects.pop(record_id, None)
+                future.cancel()
+                try:
+                    self._service.record_brigade_form_event(record_id, self._run_target_date, "failed")
+                    self._refresh_brigade_form_history()
+                except DutySheetValidationError:
+                    self._brigade_form_status = "大隊表單紀錄無法儲存，請人工確認。"
+            elif not future.done():
+                try:
+                    future.set_exception(DutySheetValidationError("勤務表登打未完成，大隊表單未填寫。"))
+                except InvalidStateError:
+                    pass
         worker_pair = self._workers.get(request_id)
         worker = worker_pair[1] if worker_pair is not None else None
         self._failure_stage = str(getattr(worker, "failure_stage", "unknown") or "unknown")
@@ -491,10 +762,18 @@ class DutySheetController(QObject):
     def prepare_shutdown_admission(self) -> None:
         self._shutdown_admission = True
         self._personnel_deduction_timer.stop()
+        for _thread, worker in self._brigade_workers.values():
+            worker.stop()
 
     @Slot()
     def shutdown(self) -> None:
         self.prepare_shutdown_admission()
+        for record_id, (thread, worker) in tuple(self._brigade_workers.items()):
+            worker.stop()
+            thread.quit()
+            if not thread.wait(120_000):
+                thread.wait()
+            self._brigade_form_finished(record_id)
         for request_id, (thread, _worker) in tuple(self._workers.items()):
             thread.requestInterruption()
             thread.quit()

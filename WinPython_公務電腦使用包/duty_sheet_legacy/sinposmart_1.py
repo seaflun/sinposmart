@@ -29,6 +29,7 @@ from app_core.diagnostics_service import sanitize_diagnostic_value
 from duty_rehearsal import (
     build_driver,
     login as shared_duty_login,
+    position_browser_in_rect,
     quit_driver,
     retain_browser_for_seconds,
     retry_duty_browser_session_open,
@@ -2534,6 +2535,7 @@ def start_automation(
     stage_callback=None,
     personnel_deductions=(),
     annotation_callback=None,
+    browser_window_rect=None,
 ):
     def report_stage(stage):
         if callable(stage_callback):
@@ -2660,6 +2662,8 @@ def start_automation(
                 "deduction_count": len(personnel_deductions)})
     # ---------------- 2. 瀏覽器自動化 ----------------
     def initialize_browser(candidate: webdriver.Chrome) -> None:
+        if browser_window_rect and not position_browser_in_rect(candidate, browser_window_rect):
+            log_status("勤務系統視窗無法自動排列，請手動調整至右側。")
         try:
             candidate.set_page_load_timeout(max(10, int(os.environ.get("SELENIUM_PAGE_LOAD_TIMEOUT_SECONDS", "45"))))
         except Exception:
@@ -2672,6 +2676,8 @@ def start_automation(
         step_login(candidate, user_id, user_pwd)
         report_stage("duty_form_open")
         step_navigate_menu(candidate, WebDriverWait(candidate, 20))
+        if browser_window_rect and not position_browser_in_rect(candidate, browser_window_rect):
+            log_status("勤務系統視窗無法自動排列，請手動調整至右側。")
 
     try:
         report_annotation("prepared")

@@ -4343,6 +4343,23 @@ def build_initialized_driver(
     )
 
 
+def position_browser_in_rect(driver: webdriver.Chrome, rect: tuple[int, int, int, int] | None) -> bool:
+    """Place one browser within the screen area selected by the duty GUI."""
+    if not isinstance(rect, (tuple, list)) or len(rect) != 4:
+        return False
+    x, y, width, height = rect
+    if any(type(value) is not int for value in rect) or width <= 0 or height <= 0:
+        return False
+    try:
+        actual = driver.set_window_rect(x=x, y=y, width=width, height=height)
+        expected = {"x": x, "y": y, "width": width, "height": height}
+        if isinstance(actual, dict) and all(key in actual for key in expected):
+            return all(abs(int(actual[key]) - value) <= 16 for key, value in expected.items())
+        return True
+    except (AttributeError, OSError, TypeError, ValueError, WebDriverException):
+        return False
+
+
 def position_duty_browser_at_top_right(driver: webdriver.Chrome) -> None:
     """Place a visible tool browser at the upper right of the primary display."""
 

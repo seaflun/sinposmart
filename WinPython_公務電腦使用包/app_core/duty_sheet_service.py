@@ -12,7 +12,8 @@ import tempfile
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from types import ModuleType
 from typing import Callable, Iterator
@@ -28,10 +29,402 @@ LEGACY_MODULE_NAME = "_sinposmart_qt_duty_sheet_automation"
 LEGACY_SCRIPT_NAME = "sinposmart_1.py"
 DUTY_SHEET_WORKDIR_LOCK = threading.Lock()
 DUTY_PERSONNEL_LOCK = threading.RLock()
+BRIGADE_FORM_URL = "https://docs.google.com/forms/d/1CpMjgzWXHkZSJN2Ghy_Cmpxc3GvKAdq3zu-fEqTHftU/viewform"
+
+
+def brigade_form_date_warning(target_date: str, today: date) -> str:
+    target = datetime.strptime(target_date, "%Y/%m/%d").date()
+    if target != today + timedelta(days=1):
+        return "這份表單沒有日期欄，目標勤務日不是目前日曆的明日，請先確認再提交。"
+    return ""
+
+
+def brigade_prior_submission_warning(history: list[dict], target_date: str, record_id: str) -> str:
+    previous = [row for row in history if row.get("target_date") == target_date and row.get("id") != record_id]
+    if any(row.get("status") in ("submitted", "reported") for row in previous):
+        return "此勤務日期已有已送出或人員回報送出的紀錄，請先確認是否需要再次提交。"
+    if any(row.get("status") in ("pending", "unknown") for row in previous):
+        return "此勤務日期先前表單的送出狀態未確認，請先查證以免重複提交。"
+    return ""
+
+
+def fill_brigade_google_form(driver, values: dict) -> None:
+    """Fill the inspected Google form; the user alone chooses whether to submit."""
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.support.ui import WebDriverWait
+
+    expected = (
+        ("點選分隊", "station", "radio"),
+        ("主管勤休情形", "supervisor_status", "radio"),
+        ("代理主管(職級姓名)", "deputy", "text"),
+        ("非代理主管幹部A(職級-姓名)", "officer_a", "text"),
+        ("非代理主管幹部A的共同勤務種類", "officer_a_duties", "text"),
+        ("非代理主管幹部B(職級-姓名)", "officer_b", "text"),
+        ("非代理主管幹部B的共同勤務種類", "officer_b_duties", "text"),
+        ("明日幹部在隊人數", "officers_on_duty", "radio"),
+        ("現行分隊幹部總人數", "officers_total", "radio"),
+        ("明日在隊人數(不含替代役男)", "people_on_duty", "text"),
+        ("特殊連休或備註事項", "notes", "text"),
+        ("在隊幹部低於兩人原因", "shortage", "text"),
+    )
+    items = driver.find_elements(By.CSS_SELECTOR, "[role=listitem]")
+    matches = {}
+    for item in items:
+        headings = item.find_elements(By.CSS_SELECTOR, "[role=heading]")
+        if len(headings) != 1:
+            raise ValueError("Google 表單題目無法辨識，請手動確認。")
+        title = re.sub(r"\s+", "", headings[0].text or "").rstrip("*")
+        matched = [entry for entry in expected if title.startswith(entry[0])]
+        if len(matched) != 1 or matched[0][1] in matches:
+            raise ValueError("Google 表單題目已變更，請手動確認。")
+        matches[matched[0][1]] = item
+    if len(items) != len(expected) or len(matches) != len(expected):
+        raise ValueError("Google 表單題目不完整或已變更，請手動確認。")
+    for _prefix, key, control_type in expected:
+        value = str(values.get(key, "") or "")
+        item = matches[key]
+        if control_type == "radio":
+            if not value:
+                if any(radio.get_attribute("aria-checked") == "true"
+                       for radio in item.find_elements(By.CSS_SELECTOR, "[role=radio]")):
+                    raise ValueError("Google 表單有未確認的既有選項，請手動確認。")
+                continue
+            other = value.startswith("其他：")
+            choice = "__other_option__" if other else value
+            radios = [radio for radio in item.find_elements(By.CSS_SELECTOR, "[role=radio]")
+                      if (radio.get_attribute("data-value") or radio.get_attribute("aria-label")) == choice]
+            if len(radios) != 1:
+                raise ValueError("Google 表單選項已變更，請手動確認。")
+            radios[0].click()
+            try:
+                WebDriverWait(driver, 5, poll_frequency=0.1).until(
+                    lambda _driver: radios[0].get_attribute("aria-checked") == "true")
+            except Exception as exc:
+                raise ValueError("Google 表單選項未保留，請手動確認。") from exc
+            if other:
+                fields = item.find_elements(By.CSS_SELECTOR, 'input[aria-label="其他回應"]')
+                if len(fields) != 1:
+                    raise ValueError("Google 表單其他選項無法填入。")
+                fields[0].clear()
+                other_text = value.removeprefix("其他：")
+                fields[0].send_keys(other_text)
+                if fields[0].get_attribute("value") != other_text:
+                    raise ValueError("Google 表單其他選項未保留，請手動確認。")
+        else:
+            fields = item.find_elements(By.CSS_SELECTOR, "input[type=text], textarea")
+            if len(fields) != 1:
+                raise ValueError("Google 表單欄位已變更，請手動確認。")
+            fields[0].clear()
+            if value:
+                fields[0].send_keys(value)
+            if fields[0].get_attribute("value") != value:
+                raise ValueError("Google 表單欄位未保留，請手動確認。")
 
 
 def duty_sheet_report_date(target_date: str) -> datetime:
     return datetime.strptime(target_date, "%Y/%m/%d") - timedelta(days=1)
+
+
+def format_brigade_form_duties(assignments: list[tuple[str, int]]) -> str:
+    """Summarize one-hour duty assignments in fire-day order without double counting."""
+    groups: dict[str, set[int]] = {}
+    for label, hour in assignments:
+        if not isinstance(label, str) or not label.strip() or type(hour) is not int or not 0 <= hour <= 23:
+            raise ValueError("勤務名稱或時段無法辨識。")
+        groups.setdefault(label.strip(), set()).add(hour)
+    summaries = []
+    for label, hours in groups.items():
+        ordered = sorted(hours, key=lambda hour: (hour - 8) % 24)
+        intervals: list[list[int]] = []
+        for hour in ordered:
+            if intervals and hour != 0 and intervals[-1][-1] + 1 == hour:
+                intervals[-1].append(hour)
+            else:
+                intervals.append([hour])
+        periods = "、".join(f"{interval[0]:02d}-{interval[-1] + 1:02d}" for interval in intervals)
+        summaries.append(f"{label}{len(hours)}小時{periods}")
+    return "；".join(summaries) or "無"
+
+
+def collect_brigade_form_duties(sheet, staff_number: str) -> tuple[list[tuple[str, int]], float | None]:
+    """Read the daily common-duty columns and the workbook's average-duty value."""
+    if not re.fullmatch(r"[0-9]{1,4}", str(staff_number)) or int(staff_number) == 0:
+        raise ValueError("幹部番號無法辨識。")
+    member = int(staff_number)
+
+    def header_column(label: str) -> int:
+        matches = [column for column in range(1, sheet.max_column + 1)
+                   if re.sub(r"\s+", "", str(sheet.cell(5, column).value or "")) == label]
+        if len(matches) != 1:
+            raise ValueError(f"勤務表的{label}欄位無法確認。")
+        return matches[0]
+
+    def cell_value(row: int, column: int):
+        value = sheet.cell(row, column).value
+        if value is not None:
+            return value
+        for area in sheet.merged_cells.ranges:
+            if area.min_row <= row <= area.max_row and area.min_col <= column <= area.max_col:
+                return sheet.cell(area.min_row, area.min_col).value
+        return None
+
+    def contains_member(value) -> bool:
+        text = str(value or "").strip()
+        if not text:
+            return False
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and int(value) == value:
+            return int(value) == member
+        parts = [part for part in re.split(r"[\s,，、.．;；]+", text) if part]
+        if any(not part.isdigit() for part in parts):
+            raise ValueError("勤務人員欄位包含無法辨識的內容。")
+        return any(int(part) == member for part in parts)
+
+    duty_col, rest_col = header_column("值班"), header_column("休息")
+    ambulance_col, standby_col = header_column("備勤緊急救護"), header_column("備勤救災")
+    if not duty_col < rest_col < ambulance_col < standby_col:
+        raise ValueError("勤務表欄位順序無法確認。")
+    columns = [("值班", (duty_col,))]
+    columns.extend((str(sheet.cell(5, col).value).strip(), (col,))
+                   for col in range(duty_col + 1, rest_col) if sheet.cell(5, col).value)
+    columns.extend((("救護一車", (ambulance_col, ambulance_col + 1)),
+                    ("救護二車", (standby_col + 1, standby_col + 2))))
+
+    hours = []
+    for row in range(10, 34):
+        value = str(sheet.cell(row, 2).value or "").strip()
+        match = re.fullmatch(r"(\d{1,2})\s*[-–]\s*(\d{1,2})", value)
+        expected = (row - 10 + 8) % 24
+        if not match or int(match.group(1)) != expected or int(match.group(2)) != expected + 1:
+            raise ValueError("勤務表的二十四小時時段無法確認。")
+        hours.append(expected)
+
+    commander_cols = [col for col in range(1, sheet.max_column + 1)
+                      if re.sub(r"\s+", "", str(sheet.cell(6, col).value or "")) == "指揮官"]
+    if len(commander_cols) > 1:
+        raise ValueError("勤務表指揮官欄位無法確認。")
+    assignments_by_label = {label: set() for label, _ in columns}
+    for row, hour in zip(range(10, 34), hours):
+        explicit, all_staff = [], []
+        for label, cols in columns:
+            values = [cell_value(row, col) for col in cols]
+            if any(re.sub(r"\s+", "", str(value or "")) in ("全體", "全員", "在隊人員") for value in values):
+                if len(cols) != 1 or cols[0] <= duty_col or cols[0] >= rest_col:
+                    raise ValueError("勤務表全體人員的適用範圍無法確認。")
+                all_staff.append(label)
+            elif any(contains_member(value) for value in values):
+                explicit.append(label)
+        for label in explicit:
+            assignments_by_label[label].add(hour)
+        occupied = bool(explicit) or contains_member(cell_value(row, rest_col))
+        if commander_cols:
+            occupied = occupied or contains_member(cell_value(row, commander_cols[0]))
+        if not occupied and len(all_staff) > 1:
+            raise ValueError("同一時段有多項全體勤務，請人工確認。")
+        if not occupied and all_staff:
+            assignments_by_label[all_staff[0]].add(hour)
+    assignments = [(label, hour) for label, _ in columns
+                   for hour in sorted(assignments_by_label[label], key=lambda item: (item - 8) % 24)]
+    common_col = header_column("共同勤務")
+    average_col = header_column("平均時數")
+    if average_col != common_col + 1:
+        raise ValueError("勤務表共同勤務平均時數欄位無法確認。")
+    average = sheet.cell(6, average_col).value
+    if average is not None and (isinstance(average, bool) or not isinstance(average, (int, float))
+                                or not 0 <= average <= 24):
+        raise ValueError("勤務表共同勤務平均時數無法辨識。")
+    return assignments, average
+
+
+def build_brigade_form_draft(workbook, target_date: str, deductions: list[dict]) -> dict:
+    """Prepare the form from the selected workbook without submitting it."""
+    target = datetime.strptime(target_date, "%Y/%m/%d")
+    title = f"{target.day}號"
+    if title not in workbook.sheetnames:
+        raise ValueError("勤務表缺少目標日期分頁。")
+    sheet = workbook[title]
+    roster_sheets = [item for item in workbook.worksheets if "輪休" in item.title]
+    if len(roster_sheets) != 1:
+        raise ValueError("輪休基準表無法確認。")
+    roster = roster_sheets[0]
+
+    def compact(value) -> str:
+        return re.sub(r"\s+", "", str(value or ""))
+
+    headers = []
+    for row in range(1, roster.max_row + 1):
+        found = {compact(roster.cell(row, col).value): col for col in range(1, roster.max_column + 1)}
+        if all(name in found for name in ("番號", "姓名", "班表欄位")):
+            headers.append((row, found))
+    if len(headers) != 1:
+        raise ValueError("輪休基準表人員清單無法確認。")
+    header_row, roster_cols = headers[0]
+    members = {}
+    for row in range(header_row + 1, roster.max_row + 1):
+        raw_number = roster.cell(row, roster_cols["番號"]).value
+        if raw_number is None or str(raw_number).strip() == "":
+            continue
+        if not str(raw_number).strip().isdigit() or int(raw_number) < 1:
+            raise ValueError("輪休基準表人員番號無法辨識。")
+        number = int(raw_number)
+        name = str(roster.cell(row, roster_cols["姓名"]).value or "").strip()
+        kind = compact(roster.cell(row, roster_cols["班表欄位"]).value)
+        if not name or not kind or number in members:
+            raise ValueError("輪休基準表人員資料不完整或番號重複。")
+        members[number] = {"name": name, "kind": kind}
+    officers = {number for number, person in members.items() if person["kind"] == "幹部"}
+    if 1 not in officers or not 1 <= len(officers) <= 10:
+        raise ValueError("分隊長或幹部人數無法確認。")
+
+    summary_headers = [col for col in range(1, sheet.max_column - 1)
+                       if [compact(sheet.cell(8, col + offset).value) for offset in range(3)]
+                       == ["番號", "姓名", "班別"]]
+    if len(summary_headers) != 1:
+        raise ValueError("勤務表人員班別欄位無法確認。")
+    summary_col = summary_headers[0]
+    statuses = {}
+    for row in range(9, sheet.max_row + 1):
+        raw_number = sheet.cell(row, summary_col).value
+        if raw_number is None or not str(raw_number).strip().isdigit():
+            continue
+        number = int(raw_number)
+        if number not in members and compact(sheet.cell(row, summary_col + 2).value) == "上班":
+            raise ValueError("勤務表上班人員與輪休基準表不一致。")
+        if number in members:
+            if number in statuses:
+                raise ValueError("勤務表人員班別重複。")
+            if compact(sheet.cell(row, summary_col + 1).value) != compact(members[number]["name"]):
+                raise ValueError("勤務表人員姓名與輪休基準表不一致。")
+            statuses[number] = str(sheet.cell(row, summary_col + 2).value or "").strip()
+    regular_members = {number for number, person in members.items()
+                       if not any(label in person["kind"] for label in ("實習", "替代", "役男"))}
+    if not regular_members.issubset(statuses) or any(not compact(statuses[number]) for number in regular_members):
+        raise ValueError("勤務表人員班別資料不完整。")
+    on_duty = {number for number in regular_members if compact(statuses[number]) == "上班"}
+    if not on_duty:
+        raise ValueError("勤務表沒有可確認的上班正職人員。")
+    on_duty_officers = on_duty & officers
+
+    def position(label: str) -> int | None:
+        found = [(row, col) for row in range(10, min(sheet.max_row, 33) + 1)
+                 for col in range(1, sheet.max_column + 1) if compact(sheet.cell(row, col).value) == label]
+        if len(found) != 1:
+            raise ValueError(f"勤務表{label}欄位無法確認。")
+        row, col = found[0]
+        if compact(sheet.cell(8, col + 2).value) != "番號":
+            raise ValueError(f"勤務表{label}番號欄位無法確認。")
+        value = sheet.cell(row, col + 2).value
+        if value is None or str(value).strip() in ("", "0"):
+            return None
+        if not str(value).strip().isdigit() or int(value) not in officers:
+            raise ValueError(f"勤務表{label}不是可確認的幹部。")
+        number = int(value)
+        if number not in on_duty_officers:
+            raise ValueError(f"勤務表{label}未列入在隊幹部。")
+        return number
+
+    commander = position("指揮官")
+    leaders = [number for number in (position("帶隊官"), position("帶隊官2")) if number is not None]
+    if commander is None or len(leaders) != len(set(leaders)) or commander in leaders:
+        raise ValueError("勤務表指揮官或帶隊官資料不完整、重複。")
+    if on_duty_officers != {commander, *leaders}:
+        raise ValueError("在隊幹部與指揮官、帶隊官資料不一致，請人工確認。")
+
+    def person_label(number: int, separator: str = " ") -> str:
+        role = "分隊長" if number == 1 else "小隊長" if number in officers else "隊員"
+        return f"{role}{separator}{members[number]['name']}"
+
+    warnings = []
+    chief_status = statuses[1]
+    if 1 in on_duty:
+        supervisor_status = "在隊"
+        if chief_status != "上班":
+            warnings.append("分隊長在隊名單與班別不一致，請確認主管勤休。")
+    else:
+        aliases = {"月補": "補休", "輪休": "輪休", "請休": "請休", "補休": "補休",
+                   "公假": "公假", "婚假": "婚假", "喪假": "喪假"}
+        supervisor_status = aliases.get(chief_status, f"其他：{chief_status}" if chief_status else "")
+        if not supervisor_status or chief_status == "上班":
+            supervisor_status = ""
+            warnings.append("無法確認分隊長勤休情形，請手動選擇。")
+
+    duty_texts, comparisons = [], []
+    for number in leaders:
+        assignments, average = collect_brigade_form_duties(sheet, str(number))
+        total = len(set(assignments))
+        if len({hour for _, hour in assignments}) != total:
+            warnings.append(f"{person_label(number)}有同時段多項勤務，請確認。")
+        rounded = int(average + 0.5) if average is not None else None
+        if rounded is None or total != rounded:
+            warnings.append(f"{person_label(number)}共同勤務 {total} 小時，"
+                            f"Excel 平均{'未確認' if rounded is None else str(rounded) + ' 小時'}，請確認。")
+        comparisons.append({"person": person_label(number), "hours": total, "average": rounded})
+        duty_texts.append(format_brigade_form_duties(assignments))
+
+    note_lines = []
+    for record in deductions:
+        start = datetime.strptime(str(record["start_date"]), "%Y/%m/%d")
+        end = datetime.strptime(str(record["end_date"]), "%Y/%m/%d")
+        if not start <= target <= end:
+            continue
+        reason = str(record["reason"]).strip()
+        date_range = f"{start.month}/{start.day}-{end.month}/{end.day}"
+        prefix = re.match(r"^(\d{1,2})/(\d{1,2})\s*[-–~]\s*(\d{1,2})/(\d{1,2})\s*", reason)
+        inconsistent_dates = False
+        if prefix:
+            recorded_range = tuple(int(value) for value in prefix.groups())
+            if recorded_range == (start.month, start.day, end.month, end.day):
+                reason = reason[prefix.end():].strip()
+            else:
+                inconsistent_dates = True
+        reason = reason.rstrip("。")
+        for raw_number in record["people"]:
+            if not str(raw_number).isdigit() or int(raw_number) not in members:
+                raise ValueError("扣除人力資料與勤務表人員不一致。")
+            number = int(raw_number)
+            if any(label in members[number]["kind"] for label in ("實習", "替代", "役男")):
+                continue
+            person = person_label(number)
+            if inconsistent_dates:
+                warnings.append(f"{person}的扣除原因日期與設定日期不一致，請確認。")
+            if re.fullmatch(r"TP\s*訓(?:練)?", reason, re.I):
+                note_lines.append(f"{person}TP訓練期間({date_range})符合內勤請假規定，可扣除人力。")
+            elif re.fullmatch(r"請假(?:(?:達)?(?:七|7)[日天]以上)?", reason) and (end - start).days >= 6:
+                note_lines.append(f"{person}({date_range})請假達七日以上，符合內勤請假規定，可扣除人力。")
+            elif (end - start).days >= 6 and re.search(r"請假(?:達)?(?:七|7)[日天]以上", reason):
+                normalized = re.sub(r"請假(?:達)?(?:七|7)[日天]以上", "請假達七日以上", reason)
+                suffix = "" if "可扣除人力" in normalized else "，符合內勤請假規定，可扣除人力"
+                note_lines.append(f"{person}({date_range}){normalized}{suffix}。")
+            else:
+                note_lines.append(f"{person}({date_range}){reason}。")
+
+    shortage = ""
+    if len(on_duty_officers) < 2:
+        absent = [number for number in sorted(officers - on_duty_officers)
+                  if statuses[number] and statuses[number] != "上班"]
+        if 1 not in on_duty_officers:
+            selected = 1 if 1 in absent else None
+        else:
+            preferred = [number for number in absent if statuses[number] in ("請休", "補休", "月補")]
+            selected = (preferred or absent or [None])[0]
+        if selected is None:
+            warnings.append("在隊幹部不足兩人，請補上不在隊原因。")
+        else:
+            shortage = f"{person_label(selected)} {'補休' if statuses[selected] == '月補' else statuses[selected]}"
+
+    return {
+        "values": {
+            "station": "7.新坡分隊", "supervisor_status": supervisor_status,
+            "deputy": person_label(commander) if commander != 1 else "",
+            "officer_a": person_label(leaders[0], "-") if leaders else "無",
+            "officer_a_duties": duty_texts[0] if leaders else "無",
+            "officer_b": person_label(leaders[1], "-") if len(leaders) > 1 else "無",
+            "officer_b_duties": duty_texts[1] if len(leaders) > 1 else "無",
+            "officers_on_duty": len(on_duty_officers), "officers_total": len(officers),
+            "people_on_duty": len(on_duty), "notes": "\n".join(note_lines), "shortage": shortage,
+        },
+        "warnings": warnings,
+        "comparisons": comparisons,
+    }
 
 
 class DutySheetValidationError(ValueError):
@@ -53,10 +446,13 @@ class DutySheetResult(str):
     """Keep the existing message API while carrying this execution's annotation."""
 
     def __new__(cls, message: str, *, annotation_report: dict | None = None,
-                report_commanders: frozenset[int] | None = None):
+                report_commanders: frozenset[int] | None = None,
+                brigade_form_draft: dict | None = None, brigade_form_error: str = ""):
         result = super().__new__(cls, message)
         result.annotation_report = dict(annotation_report or {})
         result.report_commanders = report_commanders
+        result.brigade_form_draft = brigade_form_draft
+        result.brigade_form_error = brigade_form_error
         return result
 
 
@@ -94,6 +490,8 @@ class DutySheetRequest:
     automatic: bool = False
     workbook_signature: WorkbookSignature | None = None
     personnel_deductions: tuple[tuple[tuple[str, ...], str], ...] | None = None
+    personnel_deduction_details: tuple[tuple[tuple[str, ...], str, str, str], ...] | None = None
+    browser_window_rect: tuple[int, int, int, int] | None = None
 
     @property
     def cars_config(self) -> dict[str, str]:
@@ -162,6 +560,51 @@ class DutySheetService:
     @property
     def personnel_deductions_path(self) -> Path:
         return self.package_root / "runtime_outputs" / "duty_personnel_deductions.json"
+
+    @property
+    def brigade_form_history_dir(self) -> Path:
+        return self.package_root / "runtime_outputs" / "brigade_form_history"
+
+    def record_brigade_form_event(self, record_id: str, target_date: str, status: str) -> None:
+        if not re.fullmatch(r"[0-9a-f-]{36}", str(record_id)):
+            raise DutySheetValidationError("大隊表單紀錄編號不正確。")
+        target_date = self._personnel_date(target_date)
+        if status not in ("queued", "superseded", "preparing", "pending", "submitted", "unknown", "failed", "reported"):
+            raise DutySheetValidationError("大隊表單紀錄狀態不正確。")
+        timestamp = datetime.now().astimezone()
+        event = {"schema_version": 1, "id": record_id, "target_date": target_date,
+                 "status": status, "recorded_at": timestamp.isoformat(timespec="microseconds")}
+        directory = self.brigade_form_history_dir
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            descriptor, temporary = tempfile.mkstemp(prefix="brigade-event-", suffix=".tmp", dir=directory)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                json.dump(event, stream, ensure_ascii=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            final = directory / f"{timestamp:%Y%m%d%H%M%S%f}-{uuid4().hex}.json"
+            os.replace(temporary, final)
+        except OSError as exc:
+            raise DutySheetValidationError("大隊表單紀錄無法儲存，請確認共用資料夾權限。") from exc
+
+    def load_brigade_form_history(self) -> list[dict]:
+        directory = self.brigade_form_history_dir
+        if not directory.exists():
+            return []
+        latest = {}
+        try:
+            for path in sorted(directory.glob("*.json")):
+                row = json.loads(path.read_text(encoding="utf-8"))
+                if (not isinstance(row, dict) or row.get("schema_version") != 1
+                        or not re.fullmatch(r"[0-9a-f-]{36}", str(row.get("id", "")))
+                        or row.get("status") not in ("queued", "superseded", "preparing", "pending", "submitted", "unknown", "failed", "reported")):
+                    raise ValueError("invalid record")
+                self._personnel_date(row.get("target_date", ""))
+                datetime.fromisoformat(str(row.get("recorded_at", "")))
+                latest[row["id"]] = row
+        except (OSError, UnicodeError, ValueError, TypeError) as exc:
+            raise DutySheetValidationError("大隊表單紀錄無法讀取，原紀錄未變更。") from exc
+        return list(reversed(list(latest.values())))
 
     @staticmethod
     def _personnel_date(value: str) -> str:
@@ -256,10 +699,10 @@ class DutySheetService:
             self._write_personnel_deductions([row for row in records if row["id"] != record_id])
             return self.load_personnel_deductions()
 
-    def _personnel_snapshot(self, target_date: str) -> tuple[tuple[tuple[str, ...], str], ...]:
+    def _personnel_snapshot(self, target_date: str, *, source_records: list[dict] | None = None) -> tuple[tuple[tuple[str, ...], str], ...]:
         target = self._personnel_date(target_date)
         records = []
-        for row in self.load_personnel_deductions(include_expired=True):
+        for row in self.load_personnel_deductions(include_expired=True) if source_records is None else source_records:
             if not row["start_date"] <= target <= row["end_date"]:
                 continue
             reason = row["reason"]
@@ -270,6 +713,12 @@ class DutySheetService:
                     reason = f"{start:%m/%d}-{end:%m/%d} 請假達七日以上"
             records.append((tuple(row["people"]), reason))
         return tuple(records)
+
+    def _personnel_detail_snapshot(self, target_date: str, *, source_records: list[dict] | None = None) -> tuple[tuple[tuple[str, ...], str, str, str], ...]:
+        target = self._personnel_date(target_date)
+        return tuple((tuple(row["people"]), row["start_date"], row["end_date"], row["reason"])
+                     for row in (self.load_personnel_deductions(include_expired=True) if source_records is None else source_records)
+                     if row["start_date"] <= target <= row["end_date"])
 
     def _record_annotation_request(self, request: DutySheetRequest) -> None:
         path = self.package_root / "runtime_outputs" / "duty_annotation_request.json"
@@ -422,6 +871,14 @@ class DutySheetService:
         ]
         if missing:
             raise DutySheetValidationError(f"請選擇：{'、'.join(missing)}。")
+        with DUTY_PERSONNEL_LOCK:
+            records = (self.load_personnel_deductions(include_expired=True)
+                       if request.personnel_deductions is None or request.personnel_deduction_details is None else None)
+            deductions = (self._personnel_snapshot(request.target_date, source_records=records)
+                          if request.personnel_deductions is None else request.personnel_deductions)
+            deduction_details = (self._personnel_detail_snapshot(request.target_date, source_records=records)
+                                 if request.personnel_deduction_details is None
+                                 else request.personnel_deduction_details)
         return DutySheetRequest(
             user_id=request.user_id.strip(),
             password=request.password,
@@ -434,8 +891,9 @@ class DutySheetService:
             notification_enabled=bool(request.notification_enabled),
             automatic=request.automatic,
             workbook_signature=request.workbook_signature,
-            personnel_deductions=(self._personnel_snapshot(request.target_date)
-                                  if request.personnel_deductions is None else request.personnel_deductions),
+            personnel_deductions=deductions,
+            personnel_deduction_details=deduction_details,
+            browser_window_rect=request.browser_window_rect,
         )
 
     def prepare_automatic_request(self, user_id: str, password: str, target_date: str) -> DutySheetRequest:
@@ -601,6 +1059,26 @@ class DutySheetService:
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(temporary, path)
 
+    def prepare_brigade_form(self, request: DutySheetRequest) -> tuple[dict, WorkbookSignature]:
+        from openpyxl import load_workbook
+
+        path = Path(request.workbook_path)
+        target = datetime.strptime(request.target_date, "%Y/%m/%d")
+        before = path.stat()
+        self._validate_automatic_workbook(path, target, manual=True)
+        data = path.read_bytes()
+        after = path.stat()
+        signature = WorkbookSignature(after.st_size, after.st_mtime_ns)
+        if WorkbookSignature(before.st_size, before.st_mtime_ns) != signature:
+            raise ValueError("勤務表讀取期間已變更，請重新確認表單。")
+        records = [{"people": list(people), "start_date": start, "end_date": end, "reason": reason}
+                   for people, start, end, reason in request.personnel_deduction_details or ()]
+        workbook = load_workbook(BytesIO(data), data_only=True, keep_links=False)
+        try:
+            return build_brigade_form_draft(workbook, request.target_date, records), signature
+        finally:
+            workbook.close()
+
     def confirmation_summary(self, request: DutySheetRequest) -> str:
         deductions = "\n".join(f"{'、'.join(people)} {reason}"
                                for people, reason in request.personnel_deductions or ()) or "無"
@@ -648,6 +1126,15 @@ class DutySheetService:
                 raise DutySheetValidationError("勤務表選取後已變更，請人工確認後重新登打。")
         if not (self.project_dir / LEGACY_SCRIPT_NAME).is_file():
             raise DutySheetExecutionError("找不到勤務表自動化模組。")
+        brigade_draft = None
+        brigade_error = ""
+        brigade_signature = None
+        try:
+            stat = Path(request.workbook_path).stat()
+            initial_brigade_signature = WorkbookSignature(stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            initial_brigade_signature = None
+            brigade_error = "無法確認大隊表單的勤務表來源。"
         report_stage("config_load")
         legacy: ModuleType | None = self.module_loader(self.project_dir)
         errors: list[str] = []
@@ -683,6 +1170,7 @@ class DutySheetService:
                     stage_callback=report_stage,
                     personnel_deductions=request.personnel_deductions,
                     annotation_callback=record_annotation,
+                    **({"browser_window_rect": request.browser_window_rect} if request.browser_window_rect else {}),
                 )
         except DutySheetValidationError:
             raise
@@ -703,6 +1191,22 @@ class DutySheetService:
                 failure_stage=stage,
                 annotation_report=annotation_report,
             )
+        if initial_brigade_signature is not None:
+            try:
+                stat = Path(request.workbook_path).stat()
+                if initial_brigade_signature != WorkbookSignature(stat.st_size, stat.st_mtime_ns):
+                    brigade_error = "勤務表執行期間已變更，請重新確認大隊表單資料。"
+                else:
+                    brigade_draft, brigade_signature = self.prepare_brigade_form(request)
+                    if brigade_signature != initial_brigade_signature:
+                        brigade_draft = None
+                        brigade_error = "勤務表執行期間已變更，請重新確認大隊表單資料。"
+            except (DutySheetValidationError, ValueError) as exc:
+                brigade_draft = None
+                brigade_error = str(exc) or "無法產生大隊表單資料。"
+            except Exception:
+                brigade_draft = None
+                brigade_error = "無法讀取大隊表單所需的勤務表資料。"
         selection_warning = ""
         if request.automatic:
             try:
@@ -720,6 +1224,7 @@ class DutySheetService:
         return DutySheetResult(
             f"勤務表已登打完成：{target_date}{suffix}{selection_warning}",
             annotation_report=annotation_report, report_commanders=self._report_commanders(request),
+            brigade_form_draft=brigade_draft, brigade_form_error=brigade_error,
         )
 
     def _resolve_workbook(self, value: str) -> Path | None:

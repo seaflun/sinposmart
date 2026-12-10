@@ -2876,6 +2876,396 @@ class DutyTaskProjectionTests(unittest.TestCase):
 
 
 class DutySheetServiceTests(unittest.TestCase):
+    def test_brigade_form_warns_when_undated_form_does_not_describe_tomorrow(self):
+        from datetime import date
+        from app_core.duty_sheet_service import brigade_form_date_warning
+
+        self.assertEqual(brigade_form_date_warning("2026/12/11", date(2026, 12, 10)), "")
+        self.assertIn("沒有日期欄", brigade_form_date_warning("2026/12/10", date(2026, 12, 10)))
+        self.assertIn("沒有日期欄", brigade_form_date_warning("2026/12/12", date(2026, 12, 10)))
+
+    def test_brigade_draft_never_uses_workbook_changed_during_official_duty_run(self):
+        from app_core.duty_sheet_service import DutySheetRequest, DutySheetService, WorkbookSignature
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "duty_sheet_legacy"
+            project.mkdir()
+            (project / "sinposmart_1.py").write_text("# fixture", encoding="utf-8")
+            source = root / "fixture.xlsx"
+            source.write_bytes(b"before")
+            stat = source.stat()
+            config = {"notification": {}, "login": {}, "car_options": {}, "hidden_car_options": {}}
+            def execute(_user, _password, _target, _source, _cars, **_kwargs):
+                source.write_bytes(b"changed during duty run")
+                return True
+            legacy = SimpleNamespace(load_config=lambda: config, save_config=lambda *_a, **_k: None,
+                convert_to_minguo=lambda value: f"{value.year-1911:03d}{value:%m%d}", start_automation=execute)
+            service = DutySheetService(root, module_loader=lambda _: legacy)
+            request = DutySheetRequest("u", "p", str(source), "2026/12/11", "A", "B", "C", "D", False)
+            draft = {"values": {}, "warnings": [], "comparisons": []}
+            with patch.object(service, "prepare_brigade_form", return_value=(draft, WorkbookSignature(stat.st_size, stat.st_mtime_ns))), \
+                 patch.object(service, "_report_commanders", return_value=None):
+                result = service.execute(request)
+            self.assertIn("勤務表已登打完成", result)
+            self.assertIsNone(result.brigade_form_draft)
+            self.assertIn("變更", result.brigade_form_error)
+
+    def test_brigade_form_warns_before_reviewing_a_possible_duplicate_day(self):
+        from app_core.duty_sheet_service import brigade_prior_submission_warning
+
+        today = "2026/12/11"
+        self.assertIn("已送出", brigade_prior_submission_warning(
+            [{"target_date": today, "status": "submitted", "id": "old"}], today, "new"))
+        self.assertIn("未確認", brigade_prior_submission_warning(
+            [{"target_date": today, "status": "unknown", "id": "old"}], today, "new"))
+        self.assertEqual(brigade_prior_submission_warning(
+            [{"target_date": "2026/12/10", "status": "submitted", "id": "old"},
+             {"target_date": today, "status": "superseded", "id": "older"}], today, "new"), "")
+
+    def test_brigade_worker_records_only_user_submission_confirmation(self):
+        from app_core.duty_sheet_service import BRIGADE_FORM_URL
+        from qt_app.workers.duty_sheet_worker import BrigadeFormWorker
+
+        for confirmed in (False, True):
+            with self.subTest(confirmed=confirmed), tempfile.TemporaryDirectory() as directory:
+                from app_core.duty_sheet_service import DutySheetService
+                service = DutySheetService(Path(directory))
+                driver = Mock()
+                driver.current_url = BRIGADE_FORM_URL
+                driver.find_elements.side_effect = [[object()], []]
+                driver.find_element.return_value.text = "已記錄你的回覆" if confirmed else ""
+                worker = BrigadeFormWorker(service, "00000000-0000-0000-0000-000000000001",
+                                           "2026/12/11", {"values": {}, "warnings": ["請核對勤務"],
+                                           "comparisons": [{"person": "測試幹部", "hours": 15, "average": 15}]})
+                states = []
+                def on_state(_record_id, state, _message):
+                    states.append(state)
+                    if state == ("submitted" if confirmed else "pending"):
+                        worker.stop()
+                worker.stateChanged.connect(on_state)
+                if confirmed:
+                    class WaitOnce:
+                        def __init__(self):
+                            self.calls = 0
+                        def wait(self, _seconds):
+                            self.calls += 1
+                            return self.calls > 1
+                        def set(self):
+                            pass
+                        def is_set(self):
+                            return False
+                    worker.stop_requested = WaitOnce()
+                with patch("duty_rehearsal.build_driver", return_value=driver), \
+                     patch("duty_rehearsal.quit_driver") as close, \
+                     patch("qt_app.workers.duty_sheet_worker.fill_brigade_google_form") as fill:
+                    worker.run()
+                self.assertEqual(states, ["preparing", "pending", "submitted" if confirmed else "unknown"])
+                self.assertEqual(service.load_brigade_form_history()[0]["status"],
+                                 "submitted" if confirmed else "unknown")
+                fill.assert_called_once()
+                self.assertIn("2026/12/11", driver.execute_script.call_args.args[1])
+                self.assertIn("請核對勤務", driver.execute_script.call_args.args[1])
+                close.assert_called_once_with(driver)
+                driver.get.assert_called_once_with(BRIGADE_FORM_URL)
+                self.assertFalse(driver.find_element.return_value.click.called)
+
+    def test_brigade_form_history_survives_restart_and_distinguishes_verified_from_reported(self):
+        from app_core.duty_sheet_service import DutySheetService
+
+        with tempfile.TemporaryDirectory() as directory:
+            service = DutySheetService(Path(directory))
+            first = "00000000-0000-0000-0000-000000000001"
+            second = "00000000-0000-0000-0000-000000000002"
+            service.record_brigade_form_event(first, "2026/12/11", "pending")
+            service.record_brigade_form_event(first, "2026/12/11", "submitted")
+            service.record_brigade_form_event(second, "2026/12/11", "pending")
+            service.record_brigade_form_event(second, "2026/12/11", "reported")
+            history = DutySheetService(Path(directory)).load_brigade_form_history()
+            self.assertEqual([(row["id"], row["status"]) for row in history],
+                             [(second, "reported"), (first, "submitted")])
+            self.assertEqual([row["target_date"] for row in history], ["2026/12/11"] * 2)
+
+    def test_brigade_google_form_fills_all_fields_without_submitting(self):
+        from app_core.duty_sheet_service import fill_brigade_google_form
+
+        class Control:
+            def __init__(self, label="", value=""):
+                self.label, self.value, self.checked = label, value, False
+
+            def get_attribute(self, name):
+                return {"aria-label": self.label, "data-value": self.label,
+                        "aria-checked": str(self.checked).lower(), "value": self.value}.get(name)
+
+            def click(self):
+                self.checked = True
+
+            def clear(self):
+                self.value = ""
+
+            def send_keys(self, value):
+                self.value += str(value)
+
+        class Item:
+            def __init__(self, title, radios=()):
+                self.heading = SimpleNamespace(text=title)
+                self.radios = [Control(label) for label in radios]
+                self.field = Control()
+
+            def find_elements(self, _by, selector):
+                if selector == "[role=heading]":
+                    return [self.heading]
+                if selector == "[role=radio]":
+                    return self.radios
+                if selector == "input[type=text], textarea":
+                    return [self.field]
+                raise AssertionError(f"unexpected selector: {selector}")
+
+        items = [
+            Item("點選分隊", ("7.新坡分隊",)), Item("主管勤休情形", ("在隊", "輪休")),
+            Item("代理主管(職級 姓名)--範例"), Item("非代理主管幹部 A (職級-姓名)"),
+            Item("非代理主管幹部 A 的共同勤務種類含時段時數"), Item("非代理主管幹部 B (職級-姓名)"),
+            Item("非代理主管幹部 B 的共同勤務種類"), Item("明日幹部在隊人數", ("1", "2")),
+            Item("現行分隊幹部總人數", ("5",)), Item("明日在隊人數(不含替代役男)"),
+            Item("特殊連休或備註事項"), Item("在隊幹部低於兩人原因:(職級 姓名 不在隊原因)"),
+        ]
+        driver = Mock()
+        driver.find_elements.return_value = items
+        values = {"station": "7.新坡分隊", "supervisor_status": "輪休", "deputy": "小隊長 甲",
+                  "officer_a": "小隊長 乙", "officer_a_duties": "值班2小時08-10", "officer_b": "無",
+                  "officer_b_duties": "無", "officers_on_duty": 2, "officers_total": 5,
+                  "people_on_duty": 9, "notes": "測試備註", "shortage": ""}
+        fill_brigade_google_form(driver, values)
+        driver.find_elements.assert_called_once_with("css selector", "[role=listitem]")
+        self.assertTrue(items[0].radios[0].checked)
+        self.assertTrue(items[1].radios[1].checked)
+        self.assertTrue(items[7].radios[1].checked)
+        self.assertEqual(items[4].field.value, "值班2小時08-10")
+        self.assertEqual(items[6].field.value, "無")
+        self.assertEqual(items[10].field.value, "測試備註")
+        items[2].field.value = "舊的代理主管"
+        values["deputy"] = ""
+        driver.reset_mock()
+        fill_brigade_google_form(driver, values)
+        self.assertEqual(items[2].field.value, "")
+
+    def test_brigade_form_draft_uses_workbook_officers_and_excludes_trainees(self):
+        from openpyxl import Workbook
+        from app_core.duty_sheet_service import build_brigade_form_draft
+
+        book = Workbook()
+        sheet = book.active
+        sheet.title = "11號"
+        for col, label in ((3, "值班"), (4, "領取大小氧"), (5, "車輛駕訓"), (7, "休息"),
+                           (9, "備勤緊急救護"), (13, "備勤救災"), (47, "共同勤務"), (48, "平均時數")):
+            sheet.cell(5, col, label)
+        sheet.cell(6, 48, 15)
+        for row in range(10, 34):
+            hour = (row - 10 + 8) % 24
+            sheet.cell(row, 2, f"{hour:02d}-{hour + 1:02d}")
+            for col, selected in ((3, (18, 19)), (4, (16, 17)), (5, (10, 11)),
+                                  (14, (9, 12, 13, 14, 15, 20, 21, 22, 23))):
+                if hour in selected:
+                    sheet.cell(row, col, "2")
+        for col, label in ((41, "番號"), (42, "姓名"), (43, "班別")):
+            sheet.cell(8, col, label)
+        sheet.cell(8, 53, "番號")
+        names = {1: "分隊長甲", 2: "小隊長乙", 3: "小隊長丙", 4: "小隊長丁", 5: "小隊長戊",
+                 8: "隊員己", 22: "隊員庚", 29: "實習生辛", 30: "替代役壬"}
+        for row, number, status in ((9, 1, "上班"), (10, 2, "上班"), (11, 3, "輪休"),
+                                    (12, 4, "月補"), (13, 5, "請休"), (14, 8, "上班"),
+                                    (15, 22, "輪休"), (16, 29, "上班"), (17, 30, "上班")):
+            sheet.cell(row, 41, number)
+            sheet.cell(row, 42, names[number])
+            sheet.cell(row, 43, status)
+        for row, label, value in ((19, "指揮官", 1), (20, "帶隊官", 2), (21, "帶隊官2", None)):
+            sheet.cell(row, 51, label)
+            sheet.cell(row, 53, value)
+        sheet.cell(22, 32, "備勤")
+        sheet.cell(22, 33, "1.2.8.29.30")
+        roster = book.create_sheet("輪休基準表")
+        for col, label in ((37, "番號"), (38, "姓名"), (39, "班表欄位")):
+            roster.cell(5, col, label)
+        for row, number, name, kind in ((6, 1, "分隊長甲", "幹部"), (7, 2, "小隊長乙", "幹部"),
+                                        (8, 3, "小隊長丙", "幹部"), (9, 4, "小隊長丁", "幹部"),
+                                        (10, 5, "小隊長戊", "幹部"), (11, 8, "隊員己", "A班"),
+                                        (12, 22, "隊員庚", "B班"), (13, 29, "實習生辛", "實習生"),
+                                        (14, 30, "替代役壬", "役男")):
+            roster.cell(row, 37, number)
+            roster.cell(row, 38, name)
+            roster.cell(row, 39, kind)
+        deductions = [{"people": ["22"], "start_date": "2026/04/13", "end_date": "2026/12/18", "reason": "TP訓"}]
+        draft = build_brigade_form_draft(book, "2026/12/11", deductions)
+        values = draft["values"]
+        self.assertEqual(values["station"], "7.新坡分隊")
+        self.assertEqual(values["supervisor_status"], "在隊")
+        self.assertEqual(values["officer_a"], "小隊長-小隊長乙")
+        self.assertEqual(values["officer_b"], "無")
+        self.assertEqual(values["officer_b_duties"], "無")
+        self.assertEqual(values["officer_a_duties"],
+            "值班2小時18-20；領取大小氧2小時16-18；車輛駕訓2小時10-12；"
+            "救護二車9小時09-10、12-16、20-24")
+        self.assertEqual((values["officers_on_duty"], values["officers_total"], values["people_on_duty"]), (2, 5, 3))
+        self.assertIn("隊員 隊員庚TP訓練期間(4/13-12/18)符合內勤請假規定，可扣除人力。", values["notes"])
+        self.assertEqual(draft["warnings"], [])
+
+        sheet.cell(10, 4, "5,22,29")
+        unlisted = build_brigade_form_draft(book, "2026/12/11", [])
+        self.assertEqual((unlisted["values"]["officers_on_duty"], unlisted["values"]["people_on_duty"]), (2, 3))
+        self.assertEqual(unlisted["warnings"], [])
+        sheet.cell(10, 4).value = None
+
+        sheet.cell(22, 33, "1.5.8.29.30")
+        from_status = build_brigade_form_draft(book, "2026/12/11", [])
+        self.assertEqual((from_status["values"]["officers_on_duty"], from_status["values"]["people_on_duty"]), (2, 3))
+        sheet.cell(22, 32).value = None
+        self.assertEqual(build_brigade_form_draft(book, "2026/12/11", [])["values"]["people_on_duty"], 3)
+        sheet.cell(15, 43, "上班")
+        self.assertEqual(build_brigade_form_draft(book, "2026/12/11", [])["values"]["people_on_duty"], 4)
+        sheet.cell(15, 43, "輪休")
+        sheet.cell(22, 32, "備勤")
+        sheet.cell(22, 33, "1.2.8.29.30")
+
+        sheet.cell(14, 43).value = None
+        with self.assertRaisesRegex(ValueError, "人員班別"):
+            build_brigade_form_draft(book, "2026/12/11", [])
+        sheet.cell(14, 43, "上班")
+        sheet.cell(35, 41, 99)
+        sheet.cell(35, 43, "上班")
+        with self.assertRaisesRegex(ValueError, "上班人員.*不一致"):
+            build_brigade_form_draft(book, "2026/12/11", [])
+        sheet.cell(35, 41).value = None
+        sheet.cell(35, 43).value = None
+
+        sheet.cell(8, 53, "其他")
+        with self.assertRaisesRegex(ValueError, "番號"):
+            build_brigade_form_draft(book, "2026/12/11", [])
+        sheet.cell(8, 53, "番號")
+
+        sheet.cell(6, 48, 14.5)
+        self.assertEqual(build_brigade_form_draft(book, "2026/12/11", [])["warnings"], [])
+        sheet.cell(6, 48, 15.5)
+        self.assertTrue(build_brigade_form_draft(book, "2026/12/11", [])["warnings"])
+        sheet.cell(6, 48, 15)
+
+        long_leave = build_brigade_form_draft(book, "2026/12/11", [{"people": ["22"],
+            "start_date": "2026/12/05", "end_date": "2026/12/11", "reason": "12/05-12/11請假達7日以上"}])
+        self.assertEqual(long_leave["values"]["notes"],
+            "隊員 隊員庚(12/5-12/11)請假達七日以上，符合內勤請假規定，可扣除人力。")
+
+        sheet.cell(11, 43, "上班")
+        sheet.cell(21, 53, 3)
+        sheet.cell(22, 33, "1.2.3.8.29")
+        for row in range(10, 34):
+            for column in (3, 4, 5, 14):
+                if sheet.cell(row, column).value == "2":
+                    sheet.cell(row, column, "2,3")
+        three_officers = build_brigade_form_draft(book, "2026/12/11", [])
+        self.assertEqual(three_officers["values"]["officer_b"], "小隊長-小隊長丙")
+        self.assertEqual(three_officers["values"]["officer_b_duties"], values["officer_a_duties"])
+        self.assertEqual(three_officers["values"]["officers_on_duty"], 3)
+        sheet.cell(21, 53).value = None
+
+        sheet.cell(9, 43, "輪休")
+        sheet.cell(10, 43, "輪休")
+        sheet.cell(11, 43, "輪休")
+        sheet.cell(13, 43, "上班")
+        sheet.cell(19, 53, 5)
+        sheet.cell(20, 53, None)
+        sheet.cell(20, 53).value = None
+        sheet.cell(22, 33, "5.8.29")
+        one_officer = build_brigade_form_draft(book, "2026/12/11", [])
+        self.assertEqual(one_officer["values"]["deputy"], "小隊長 小隊長戊")
+        self.assertEqual(one_officer["values"]["officer_a"], "無")
+        self.assertEqual(one_officer["values"]["officer_a_duties"], "無")
+        self.assertEqual(one_officer["values"]["officer_b"], "無")
+        self.assertEqual(one_officer["values"]["officer_b_duties"], "無")
+        self.assertEqual(one_officer["values"]["shortage"], "分隊長 分隊長甲 輪休")
+
+        sheet.cell(9, 43, "上班")
+        with self.assertRaisesRegex(ValueError, "在隊幹部與指揮官"):
+            build_brigade_form_draft(book, "2026/12/11", [])
+
+        sheet.cell(10, 43, "輪休")
+        sheet.cell(11, 43, "月補")
+        sheet.cell(13, 43, "輪休")
+        sheet.cell(19, 53, 1)
+        sheet.cell(22, 33, "1.8.29")
+        chief_only = build_brigade_form_draft(book, "2026/12/11", [])
+        self.assertEqual(chief_only["values"]["deputy"], "")
+        self.assertEqual(chief_only["values"]["shortage"], "小隊長 小隊長丙 補休")
+        book.close()
+
+    def test_brigade_form_all_staff_duty_yields_to_the_persons_own_work_or_rest(self):
+        from openpyxl import Workbook
+        from app_core.duty_sheet_service import collect_brigade_form_duties, format_brigade_form_duties
+
+        book = Workbook()
+        sheet = book.active
+        for col, label in ((3, "值班"), (4, "區公所會議"), (5, "責任區訪視"), (7, "休息"),
+                           (9, "備勤緊急救護"), (13, "備勤救災"), (47, "共同勤務"), (48, "平均時數")):
+            sheet.cell(5, col, label)
+        sheet.cell(6, 48, 15.5)
+        for row in range(10, 34):
+            hour = (row - 10 + 8) % 24
+            sheet.cell(row, 2, f"{hour:02d}-{hour + 1:02d}")
+        for row, value in ((10, "全體"), (11, "在隊人員"), (12, "全員")):
+            sheet.cell(row, 5, value)
+        sheet.cell(10, 4, "5")
+        sheet.cell(12, 7, "5")
+        duties, average = collect_brigade_form_duties(sheet, "5")
+        self.assertEqual(average, 15.5)
+        self.assertEqual(format_brigade_form_duties(duties), "區公所會議1小時08-09；責任區訪視1小時09-10")
+        book.close()
+
+    def test_brigade_form_reads_the_actual_duty_and_excel_average_for_an_officer(self):
+        from openpyxl import Workbook
+        from app_core.duty_sheet_service import collect_brigade_form_duties, format_brigade_form_duties
+
+        book = Workbook()
+        sheet = book.active
+        for col, label in ((3, "值班"), (4, "領取大小氧"), (5, "車輛駕訓"), (7, "休息"),
+                           (9, "備勤緊急救護"), (13, "備勤救災")):
+            sheet.cell(5, col, label)
+        sheet.cell(5, 47, "共同勤務")
+        sheet.cell(5, 48, "平均時數")
+        sheet.cell(6, 48, 15)
+        for row in range(10, 34):
+            hour = (row - 10 + 8) % 24
+            sheet.cell(row, 2, f"{hour:02d}-{hour + 1:02d}")
+            if hour in (18, 19):
+                sheet.cell(row, 3, "2,29")
+            if hour == 16:
+                sheet.cell(row, 4, "2")
+            if hour in (10, 11):
+                sheet.cell(row, 5, "2,9")
+            if hour in (17, 18, 19, 0, 1, 2, 3):
+                sheet.cell(row, 14, "2")
+        assignments, excel_average = collect_brigade_form_duties(sheet, "02")
+        self.assertEqual(excel_average, 15)
+        self.assertEqual(format_brigade_form_duties(assignments),
+            "值班2小時18-20；領取大小氧1小時16-17；車輛駕訓2小時10-12；"
+            "救護二車7小時17-20、00-04")
+        book.close()
+
+    def test_brigade_form_duty_hours_group_disjoint_and_overnight_periods(self):
+        from app_core.duty_sheet_service import format_brigade_form_duties
+
+        assignments = (
+            [("值班", hour) for hour in (8, 9)]
+            + [("送領氣瓶", hour) for hour in (14, 15, 16)]
+            + [("火災檢討會", hour) for hour in (10, 11)]
+            + [("救護二車", hour) for hour in (17, 18, 19, 0, 1, 2, 3, 3)]
+        )
+        self.assertEqual(
+            format_brigade_form_duties(assignments),
+            "值班2小時08-10；送領氣瓶3小時14-17；火災檢討會2小時10-12；"
+            "救護二車7小時17-20、00-04",
+        )
+        self.assertEqual(format_brigade_form_duties([("值班", 23), ("值班", 0)]),
+                         "值班2小時23-24、00-01")
+        self.assertEqual(format_brigade_form_duties([]), "無")
+
     def test_report_commanders_read_the_previous_duty_day_across_year_boundaries(self):
         from openpyxl import Workbook
         from app_core.duty_sheet_service import DutySheetRequest, DutySheetService
@@ -2936,11 +3326,14 @@ class DutySheetServiceTests(unittest.TestCase):
             request = DutySheetRequest("fixture-user", "fixture-password", str(book), "2099/11/03", "a", "b", "c", "d", False)
             frozen = service.validate(request)
             self.assertEqual(frozen.personnel_deductions, ((("20", "22"), "TP訓"),))
+            self.assertEqual(frozen.personnel_deduction_details,
+                             ((("20", "22"), "2099/11/01", "2099/11/03", "TP訓"),))
             summary = service.confirmation_summary(frozen)
             self.assertIn("扣除人力情形：\n20、22 TP訓", summary)
             self.assertNotIn("fixture-password", summary)
             service.save_personnel_deduction("20", "2099/11/01", "2099/11/04", "公差", row["id"])
             self.assertEqual(service.validate(frozen).personnel_deductions, frozen.personnel_deductions)
+            self.assertEqual(service.validate(frozen).personnel_deduction_details, frozen.personnel_deduction_details)
             self.assertEqual(service.confirmation_summary(frozen), summary)
             self.assertEqual(service.validate(request).personnel_deductions, ((("20",), "公差"),))
             outside = service.validate(DutySheetRequest("u", "p", str(book), "2099/11/05", "a", "b", "c", "d", False))
@@ -14890,6 +15283,310 @@ class CredentialSyncServiceTests(unittest.TestCase):
 
 
 class QtShellTests(unittest.TestCase):
+    def test_duty_browsers_split_available_screen_without_overlap(self):
+        from qt_app.controllers.duty_sheet_controller import duty_browser_window_rectangles
+
+        left, right = duty_browser_window_rectangles((-1920, 30, 1920, 1010))
+        self.assertEqual(left, (-1920, 30, 960, 1010))
+        self.assertEqual(right, (-960, 30, 960, 1010))
+        left, right = duty_browser_window_rectangles((0, 0, 1365, 768))
+        self.assertEqual(left[0] + left[2], right[0])
+        self.assertEqual(left[2] + right[2], 1365)
+
+    def test_duty_and_form_windows_open_together_then_fill_only_after_success(self):
+        from PySide6.QtGui import QGuiApplication
+        from PySide6.QtTest import QTest
+        from app_core.duty_sheet_service import BRIGADE_FORM_URL, DutySheetService, WorkbookSignature
+        from app_core.session import LoginSession, SessionState
+        from qt_app.controllers.duty_sheet_controller import DutySheetController
+
+        app = QGuiApplication.instance() or QGuiApplication([])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "duty_sheet_legacy"
+            project.mkdir()
+            (project / "sinposmart_1.py").write_text("# fixture", encoding="utf-8")
+            source = root / "fixture.xlsx"
+            source.write_bytes(b"fixture")
+            stat = source.stat()
+            allow_success = threading.Event()
+            calls = []
+            config = {"notification": {}, "login": {}, "car_options": {}, "hidden_car_options": {}}
+            def execute(_user, _password, _target, _source, _cars, **kwargs):
+                calls.append(kwargs)
+                kwargs["stage_callback"]("duty_form_open")
+                if not allow_success.wait(10):
+                    raise RuntimeError("test timed out")
+                kwargs["success_callback"]("勤務完成")
+                return True
+            legacy = SimpleNamespace(load_config=lambda: config, save_config=lambda *_a, **_k: None,
+                convert_to_minguo=lambda value: f"{value.year-1911:03d}{value:%m%d}", start_automation=execute)
+            service = DutySheetService(root, module_loader=lambda _: legacy)
+            state = SessionState()
+            attempt = state.begin_login()
+            state.complete_login(attempt, LoginSession("08", "fixture-user", "fixture-password", verified=True))
+            controller = DutySheetController(state, service)
+            draft = {"values": {"station": "7.新坡分隊"}, "warnings": [], "comparisons": []}
+            driver = Mock()
+            driver.current_url = BRIGADE_FORM_URL
+            driver.find_elements.return_value = [object()]
+            try:
+                with patch.object(service, "prepare_brigade_form", return_value=(draft, WorkbookSignature(stat.st_size, stat.st_mtime_ns))), \
+                     patch.object(service, "_report_commanders", return_value=None), \
+                     patch("duty_rehearsal.build_driver", return_value=driver), \
+                     patch("duty_rehearsal.quit_driver"), \
+                     patch("qt_app.workers.duty_sheet_worker.fill_brigade_google_form") as fill:
+                    controller.prepareRun(str(source), "2026/12/11", "A", "B", "C", "D", False)
+                    controller.confirmRun()
+                    for _ in range(120):
+                        QTest.qWait(25)
+                        if driver.get.called:
+                            break
+                    self.assertTrue(driver.get.called, "勤務表執行中應先開啟左側表單")
+                    fill.assert_not_called()
+                    self.assertIn("browser_window_rect", calls[0])
+                    driver.set_window_rect.assert_called()
+                    left = driver.set_window_rect.call_args.kwargs
+                    right = calls[0]["browser_window_rect"]
+                    self.assertEqual(left["x"] + left["width"], right[0])
+                    self.assertEqual((left["y"], left["height"]), (right[1], right[3]))
+                    allow_success.set()
+                    for _ in range(120):
+                        QTest.qWait(25)
+                        if controller.brigadeFormHistory and controller.brigadeFormHistory[0]["status"] == "pending":
+                            break
+                    self.assertEqual(controller.brigadeFormHistory[0]["status"], "pending")
+                    fill.assert_called_once_with(driver, draft["values"])
+                    scripts = "\n".join(str(call.args[0]) for call in driver.execute_script.call_args_list)
+                    self.assertIn("form.inert = true", scripts)
+                    self.assertIn("form.inert = false", scripts)
+            finally:
+                allow_success.set()
+                controller.shutdown()
+        self.assertIsNotNone(app)
+
+    def test_duty_form_preview_never_fills_if_duty_entry_fails(self):
+        from concurrent.futures import Future
+        from app_core.duty_sheet_service import BRIGADE_FORM_URL, DutySheetValidationError
+        from qt_app.workers.duty_sheet_worker import BrigadeFormWorker
+
+        future = Future()
+        future.set_exception(DutySheetValidationError("勤務表登打未完成，大隊表單未填寫。"))
+        service, driver = Mock(), Mock()
+        driver.current_url = BRIGADE_FORM_URL
+        driver.find_elements.return_value = [object()]
+        worker = BrigadeFormWorker(service, "00000000-0000-0000-0000-000000000001", "2026/12/11", future,
+                                   window_rect=(0, 0, 960, 1040))
+        with patch("duty_rehearsal.build_driver", return_value=driver), \
+             patch("duty_rehearsal.quit_driver") as quit_driver, \
+             patch("qt_app.workers.duty_sheet_worker.fill_brigade_google_form") as fill:
+            worker.run()
+        fill.assert_not_called()
+        driver.set_window_rect.assert_called_once_with(x=0, y=0, width=960, height=1040)
+        quit_driver.assert_called_once_with(driver)
+        self.assertEqual([call.args[2] for call in service.record_brigade_form_event.call_args_list],
+                         ["preparing", "failed"])
+
+    def test_duty_failure_notifies_the_waiting_form_preview(self):
+        from concurrent.futures import Future
+        from PySide6.QtGui import QGuiApplication
+        from app_core.duty_sheet_service import DutySheetService, DutySheetValidationError
+        from app_core.session import SessionState
+        from qt_app.controllers.duty_sheet_controller import DutySheetController
+
+        app = QGuiApplication.instance() or QGuiApplication([])
+        with tempfile.TemporaryDirectory() as directory:
+            controller = DutySheetController(SessionState(), DutySheetService(Path(directory)))
+            future = Future()
+            controller._request_id = 1
+            controller._brigade_run_previews[1] = ("preview", future)
+            try:
+                controller._failed(1, "勤務系統未完成")
+                with self.assertRaisesRegex(DutySheetValidationError, "勤務表登打未完成"):
+                    future.result(timeout=1)
+            finally:
+                controller.shutdown()
+        self.assertIsNotNone(app)
+
+    def test_duty_success_reopens_form_if_preview_closes_during_handoff(self):
+        from concurrent.futures import Future
+        from PySide6.QtGui import QGuiApplication
+        from app_core.duty_sheet_service import DutySheetService
+        from app_core.session import SessionState
+        from qt_app.controllers.duty_sheet_controller import DutySheetController
+
+        app = QGuiApplication.instance() or QGuiApplication([])
+        with tempfile.TemporaryDirectory() as directory:
+            controller = DutySheetController(SessionState(), DutySheetService(Path(directory)))
+            future = Future()
+            draft = {"values": {}, "warnings": [], "comparisons": []}
+            worker = SimpleNamespace(brigade_form_draft=draft, brigade_form_error="", report_commanders=None,
+                                     annotation_report={})
+            controller._request_id = 1
+            controller._run_target_date = "2026/12/12"
+            controller._workers[1] = (Mock(), worker)
+            controller._brigade_workers["preview"] = (Mock(), Mock())
+            controller._brigade_run_previews[1] = ("preview", future)
+            original_set_result = future.set_result
+            def close_before_result(value):
+                future.cancel()
+                return original_set_result(value)
+            try:
+                with patch.object(future, "set_result", side_effect=close_before_result), \
+                     patch.object(controller, "_schedule_brigade_form") as schedule:
+                    controller._succeeded(1, "勤務完成")
+                schedule.assert_called_once_with("2026/12/12", draft)
+            finally:
+                controller._workers.clear()
+                controller._brigade_workers.clear()
+                controller.shutdown()
+        self.assertIsNotNone(app)
+
+    def test_repeated_duty_runs_queue_only_the_latest_brigade_draft(self):
+        from PySide6.QtGui import QGuiApplication
+        from app_core.duty_sheet_service import DutySheetService
+        from app_core.session import SessionState
+        from qt_app.controllers.duty_sheet_controller import DutySheetController
+
+        app = QGuiApplication.instance() or QGuiApplication([])
+        with tempfile.TemporaryDirectory() as directory:
+            service = DutySheetService(Path(directory))
+            controller = DutySheetController(SessionState(), service)
+            controller._brigade_workers["first"] = (Mock(), Mock())
+            first_draft = {"values": {"notes": "old"}, "warnings": [], "comparisons": []}
+            last_draft = {"values": {"notes": "latest"}, "warnings": [], "comparisons": []}
+            try:
+                controller._schedule_brigade_form("2026/12/11", first_draft)
+                first_id = controller._brigade_queued[0]
+                controller._schedule_brigade_form("2026/12/11", last_draft)
+                last_id = controller._brigade_queued[0]
+                self.assertEqual([(row["id"], row["status"]) for row in service.load_brigade_form_history()],
+                                 [(last_id, "queued"), (first_id, "superseded")])
+                with patch.object(controller, "_start_brigade_form") as start:
+                    controller._brigade_form_finished("first")
+                start.assert_called_once_with(last_id, "2026/12/11", last_draft)
+                self.assertIsNone(controller._brigade_queued)
+            finally:
+                controller._brigade_workers.clear()
+                controller.shutdown()
+        self.assertIsNotNone(app)
+
+    def test_duty_success_opens_brigade_draft_without_submitting_and_persists_pending(self):
+        from PySide6.QtGui import QGuiApplication
+        from PySide6.QtTest import QTest
+        from app_core.duty_sheet_service import BRIGADE_FORM_URL, DutySheetService, WorkbookSignature
+        from app_core.session import LoginSession, SessionState
+        from qt_app.controllers.duty_sheet_controller import DutySheetController
+
+        app = QGuiApplication.instance() or QGuiApplication([])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "duty_sheet_legacy"
+            project.mkdir()
+            (project / "sinposmart_1.py").write_text("# fixture", encoding="utf-8")
+            source = root / "fixture.xlsx"
+            source.write_bytes(b"fixture")
+            stat = source.stat()
+            config = {"notification": {}, "login": {}, "car_options": {}, "hidden_car_options": {}}
+            def execute(_user, _password, _target, _source, _cars, **kwargs):
+                kwargs["success_callback"]("勤務完成")
+                return True
+            legacy = SimpleNamespace(load_config=lambda: config, save_config=lambda *_a, **_k: None,
+                convert_to_minguo=lambda value: f"{value.year-1911:03d}{value:%m%d}", start_automation=execute)
+            service = DutySheetService(root, module_loader=lambda _: legacy)
+            state = SessionState()
+            attempt = state.begin_login()
+            state.complete_login(attempt, LoginSession("08", "fixture-user", "fixture-password", verified=True))
+            controller = DutySheetController(state, service)
+            draft = {"values": {"station": "7.新坡分隊"}, "warnings": [], "comparisons": []}
+            driver = Mock()
+            driver.current_url = BRIGADE_FORM_URL
+            driver.find_elements.return_value = [object()]
+            try:
+                with patch.object(service, "prepare_brigade_form", return_value=(draft, WorkbookSignature(stat.st_size, stat.st_mtime_ns))), \
+                     patch.object(service, "_report_commanders", return_value=None), \
+                     patch("duty_rehearsal.build_driver", return_value=driver), \
+                     patch("duty_rehearsal.quit_driver"), \
+                     patch("qt_app.workers.duty_sheet_worker.fill_brigade_google_form") as fill:
+                    controller.prepareRun(str(source), "2026/12/11", "A", "B", "C", "D", False)
+                    controller.confirmRun()
+                    for _ in range(120):
+                        QTest.qWait(25)
+                        if controller.brigadeFormHistory and controller.brigadeFormHistory[0]["status"] == "pending":
+                            break
+                    self.assertTrue(controller.brigadeFormHistory, controller.statusText)
+                    self.assertEqual(controller.brigadeFormHistory[0]["status"], "pending")
+                    self.assertEqual(controller.brigadeFormHistory[0]["target_date"], "2026/12/11")
+                    fill.assert_called_once_with(driver, draft["values"])
+                    self.assertFalse(driver.find_element.called)
+                    first_id = controller.brigadeFormHistory[0]["id"]
+                    controller._schedule_brigade_form("2026/12/11", draft)
+                    queued_id = controller._brigade_queued[0]
+                    controller._brigade_workers[first_id][1].stop()
+                    for _ in range(120):
+                        QTest.qWait(25)
+                        if controller.brigadeFormHistory and controller.brigadeFormHistory[0]["id"] == queued_id \
+                                and controller.brigadeFormHistory[0]["status"] == "pending":
+                            break
+                    self.assertEqual(controller.brigadeFormHistory[0]["id"], queued_id)
+                    self.assertEqual(controller.brigadeFormHistory[0]["status"], "pending")
+                    self.assertEqual(fill.call_count, 2)
+                    self.assertIn("未確認", controller.brigadeFormDetails)
+                    controller.shutdown()
+                    self.assertEqual(service.load_brigade_form_history()[0]["status"], "unknown")
+            finally:
+                controller.shutdown()
+        self.assertIsNotNone(app)
+
+    def test_qml_brigade_form_history_requires_explicit_report_confirmation(self):
+        from PySide6.QtCore import QObject, QMetaObject, Qt
+        from PySide6.QtTest import QTest
+        from app_core.credential_repository import CredentialRepository
+        from app_core.duty_sheet_service import DutySheetService
+        from qt_app.controllers.app_controller import AppController
+        from qt_app.main import create_engine
+
+        with tempfile.TemporaryDirectory() as directory:
+            root_dir = Path(directory)
+            service = DutySheetService(root_dir)
+            record_id = "00000000-0000-0000-0000-000000000001"
+            service.record_brigade_form_event(record_id, "2026/12/11", "pending")
+            controller = AppController(repository=CredentialRepository(root_dir / "saved.json", "test", None),
+                                       duty_sheet_service=service, offline_fixture_acceptance=True)
+            duty = controller.dutySheetController
+            controller._read_only_acceptance = False
+            duty._read_only_acceptance = False
+            duty.loadDefaults()
+            engine = create_engine(controller)
+            window = engine.rootObjects()[0]
+            try:
+                panel = window.findChild(QObject, "dutySheetDialog")
+                self.assertTrue(QMetaObject.invokeMethod(panel, "open", Qt.DirectConnection))
+                QTest.qWait(100)
+                self.assertEqual(duty.brigadeFormHistory[0]["status"], "pending")
+                stack = [window.contentItem()]
+                button = None
+                while stack:
+                    item = stack.pop()
+                    if item.objectName() == "brigadeFormReportedButton_0":
+                        button = item
+                        break
+                    stack.extend(item.childItems())
+                self.assertIsNotNone(button)
+                self.assertTrue(QMetaObject.invokeMethod(button, "clicked", Qt.DirectConnection))
+                dialog = window.findChild(QObject, "brigadeReportedDialog")
+                self.assertTrue(dialog.property("visible"))
+                self.assertEqual(service.load_brigade_form_history()[0]["status"], "pending")
+                self.assertTrue(QMetaObject.invokeMethod(dialog, "accept", Qt.DirectConnection))
+                QTest.qWait(50)
+                self.assertEqual(service.load_brigade_form_history()[0]["status"], "reported")
+                self.assertEqual(duty.brigadeFormHistory[0]["status_text"], "人員回報已送出")
+            finally:
+                window.close()
+                controller.shutdown()
+                engine.deleteLater()
+                self._flush_qt_deferred_deletes()
+
     def test_duty_shift_label_preserves_separate_spans_in_fire_day_order(self):
         from qt_app.controllers.app_controller import duty_shift_label
 
@@ -18376,7 +19073,8 @@ ApplicationWindow {
             self.assertNotIn(unauthorized, panel)
         self.assertIn("ToolPanelHeader {", panel)
         settings, completion = panel.split('objectName: "dutySheetStatusBar"', 1)
-        self.assertEqual(settings.count("ToolFormCard {"), 3)
+        self.assertEqual(settings.count("ToolFormCard {"), 4)
+        self.assertIn('objectName: "brigadeFormHistoryCard"', settings)
         self.assertEqual(completion.count("ToolFormCard {"), 1)
         self.assertLess(completion.index('text: "群組回報"'), completion.index('objectName: "dutySheetRunButton"'))
         self.assertLess(panel.index('text: "來源檔案及日期設定"'), panel.index('text: "主力車設定"'))
