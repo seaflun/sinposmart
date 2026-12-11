@@ -35760,6 +35760,116 @@ class SharedAlarmTests(unittest.TestCase):
             self.assertTrue(controller.acknowledgeAlarm(controller.pendingAlarm["id"]))
             player.stop.assert_called_once()
 
+    def test_notice_and_alarm_share_ringtone_until_both_are_acknowledged(self):
+        from datetime import datetime
+        from PySide6.QtMultimedia import QMediaPlayer
+
+        asset = PACKAGE_ROOT / "qt_app" / "assets" / "alarm-canon.wav"
+        with patch("qt_app.controllers.alarm_controller.QMediaPlayer") as media, patch(
+            "qt_app.controllers.alarm_controller.QAudioOutput"
+        ):
+            media.Loops = QMediaPlayer.Loops
+            media.MediaStatus = QMediaPlayer.MediaStatus
+            player = media.return_value
+            controller = self.create(self.path, asset, clock=lambda: self.clock,
+                                     active_console=lambda: self.active_user == "first")
+            self.addCleanup(controller.shutdown)
+            controller.poll()
+            self.assertTrue(controller.saveAlarm("", "15:01", "測試鬧鐘", []))
+            controller.setNoticeReminderActive(True)
+            self.assertEqual(player.setLoops.call_args.args, (QMediaPlayer.Loops.Infinite.value,))
+            self.assertEqual(player.setSource.call_args.args[0].toLocalFile(), asset.as_posix())
+            player.stop.reset_mock()
+            self.clock = datetime(2026, 12, 4, 15, 1)
+            controller.poll()
+            controller.setNoticeReminderActive(False)
+            player.stop.assert_not_called()
+            self.assertTrue(controller.acknowledgeAlarm(controller.pendingAlarm["id"]))
+            player.stop.assert_called_once()
+            controller.setNoticeReminderActive(True)
+            player.stop.reset_mock()
+            self.active_user = "second"
+            controller.poll()
+            player.stop.assert_called_once()
+
+    def test_simultaneous_notice_and_alarm_are_shown_one_at_a_time(self):
+        from datetime import datetime, timedelta, timezone
+        from PySide6.QtCore import QMetaObject, QObject
+        from PySide6.QtMultimedia import QMediaPlayer
+        from PySide6.QtTest import QTest
+        from qt_app.main import STARTUP_SMOKE_ARG, cleanup_acceptance_directory, create_app_controller, create_engine
+        from tests.test_notice_collection_controller import NoticeCollectionControllerTests
+
+        for notice_first in (False, True):
+            with self.subTest(notice_first=notice_first), tempfile.TemporaryDirectory() as temporary, patch(
+                "qt_app.controllers.alarm_controller.QMediaPlayer"
+            ) as media, patch("qt_app.controllers.alarm_controller.QAudioOutput"):
+                media.Loops = QMediaPlayer.Loops
+                media.MediaStatus = QMediaPlayer.MediaStatus
+                controller = create_app_controller([STARTUP_SMOKE_ARG])
+                alarm = controller.alarmController
+                notice = controller.noticeCollectionController
+                clock = [datetime(2026, 10, 21, 9, 57, tzinfo=timezone(timedelta(hours=8)))]
+                service = Mock()
+                service.counts.return_value = (0, 0)
+                service.login_protection.return_value = {}
+                service.shift_records.return_value = [{"time": "09:12", "unit": "救護科", "name": "甲", "subject": "通報"}]
+                notice._service = service
+                notice._now_factory = lambda: clock[0]
+                notice._read_only = False
+                notice._reminder_actor_provider = lambda: "1"
+                notice._reminder_active_console = lambda: True
+                notice._reminder_state_path = Path(temporary) / "reminder.json"
+                notice._shown_reminders = set()
+                notice._pending_reminders = []
+                alarm._enabled = True
+                alarm._path = Path(temporary) / "alarms.json"
+                alarm._clock = lambda: self.clock
+                alarm._active_console = lambda: True
+                alarm.poll()
+                self.assertTrue(alarm.saveAlarm("", "15:01", "測試鬧鐘", []))
+                engine = create_engine(controller)
+                root = engine.rootObjects()[0]
+                try:
+                    notice.set_schedule_data(NoticeCollectionControllerTests().schedule())
+                    reminder = root.findChild(QObject, "alarmReminderWindow")
+                    handoff = root.findChild(QObject, "noticeHandoffWindow")
+                    if notice_first:
+                        clock[0] = clock[0].replace(minute=58)
+                        notice.refreshReminder()
+                        QTest.qWait(30)
+                        self.assertTrue(handoff.isVisible())
+                    self.clock = datetime(2026, 12, 4, 15, 1)
+                    alarm.poll()
+                    QTest.qWait(30)
+                    self.assertEqual(reminder.isVisible(), not notice_first)
+                    if not notice_first:
+                        clock[0] = clock[0].replace(minute=58)
+                        notice.refreshReminder()
+                    QTest.qWait(30)
+                    self.assertTrue(handoff.isVisible())
+                    self.assertFalse(reminder.isVisible())
+                    alarm._set_sound_message("鈴聲無法播放，請確認音訊輸出和鬧鐘音檔。")
+                    self.assertIn("鈴聲無法播放", handoff.findChild(QObject, "noticeWarningLabel").property("text"))
+                    player = media.return_value
+                    self.assertEqual(player.setLoops.call_args.args, (QMediaPlayer.Loops.Infinite.value,))
+                    player.stop.reset_mock()
+                    clock[0] = clock[0].replace(hour=10, minute=0)
+                    notice.refreshReminder()
+                    self.assertTrue(handoff.isVisible())
+                    self.assertTrue(QMetaObject.invokeMethod(handoff.findChild(QObject, "noticeDismissButton"), "click"))
+                    QTest.qWait(30)
+                    self.assertFalse(handoff.isVisible())
+                    self.assertTrue(reminder.isVisible())
+                    player.stop.assert_not_called()
+                    self.assertTrue(alarm.acknowledgeAlarm(alarm.pendingAlarm["id"]))
+                    player.stop.assert_called_once()
+                finally:
+                    controller.shutdown()
+                    root.close()
+                    cleanup_acceptance_directory(controller)
+                    self.clock = datetime(2026, 12, 4, 15, 0)
+
     def test_qml_title_menu_saves_a_daily_alarm_and_opens_topmost_reminder(self):
         from datetime import datetime
         from PySide6.QtCore import Q_ARG, QMetaObject, QObject, Qt, QUrl

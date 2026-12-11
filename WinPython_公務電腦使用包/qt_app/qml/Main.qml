@@ -339,11 +339,13 @@ ApplicationWindow {
         id: alarmWindows
         controller: window.backend.alarmController
         hostWindow: window
+        noticeController: window.backend.noticeCollectionController
     }
 
     NoticeHandoffWindow {
         controller: window.backend.noticeCollectionController
         hostWindow: window
+        soundController: window.backend.alarmController
     }
 
     Connections {

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Callable
 from uuid import uuid4
 
-from PySide6.QtCore import QObject, Property, QThread, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QLockFile, QObject, Property, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 
 from app_core.notice_collection_service import (
@@ -20,6 +20,7 @@ from app_core.notice_collection_service import (
     NoticeCollectionError,
     NoticeCollectionResult,
     NoticeLoginRequired,
+    NoticeShift,
     current_shift,
     next_check_at,
     notice_responsibility_key,
@@ -134,6 +135,7 @@ class NoticeCollectionController(QObject):
         schedule_repository=None, parent=None, *, now_factory=None,
         read_only_acceptance=False, timer_start=True, responsibility_provider=None,
         reminder_actor_provider=None, reminder_state_path=None, signing_backfill_provider=None,
+        reminder_active_console=None,
     ):
         super().__init__(parent)
         self._service = service
@@ -142,10 +144,13 @@ class NoticeCollectionController(QObject):
         self._responsibility_provider = responsibility_provider
         self._signing_backfill_provider = signing_backfill_provider
         self._reminder_actor_provider = reminder_actor_provider
+        self._reminder_active_console = reminder_active_console or (lambda: True)
         self._reminder_state_path = Path(reminder_state_path) if reminder_state_path is not None else None
         self._shown_reminders = set()
+        self._pending_reminders = []
         self._reminder_journal_error = False
-        self._active_reminder = ""
+        self._reminder_ack_error = False
+        self._reminder_revision = None
         self._handoff_view = {"visible": False, "rows": []}
         self._last_checked = ""
         self._sheet_job = None
@@ -222,80 +227,133 @@ class NoticeCollectionController(QObject):
         if self._reminder_state_path is None or not self._reminder_state_path.exists():
             return
         try:
-            value = json.loads(self._reminder_state_path.read_text(encoding="utf-8"))
+            revision = self._reminder_state_path.read_bytes()
+            value = json.loads(revision.decode("utf-8"))
             shown = value["shown"]
+            pending = value.get("pending", [])
             checked = value.get("last_checked", "")
-            if (value.get("schema_version") != 1 or not isinstance(shown, list) or len(shown) > 96
+            if (value.get("schema_version") not in (1, 2) or not isinstance(shown, list) or len(shown) > 96
                     or any(not isinstance(key, str) or len(key) > 300 for key in shown)
-                    or not isinstance(checked, str)):
+                    or not isinstance(checked, str) or not isinstance(pending, list)):
                 raise ValueError("invalid reminder journal")
+            for item in pending:
+                if (not isinstance(item, dict) or not isinstance(item.get("key"), str)
+                        or not isinstance(item.get("shift"), dict) or not isinstance(item.get("view"), dict)
+                        or not isinstance(item["view"].get("rows"), list)):
+                    raise ValueError("invalid pending reminder")
+                self._reminder_shift(item)
             if checked:
                 at = datetime.fromisoformat(checked)
                 checked = (at.replace(tzinfo=TAIPEI) if at.tzinfo is None else at.astimezone(TAIPEI)).isoformat()
-            self._shown_reminders, self._last_checked = set(shown), checked
+            self._shown_reminders, self._pending_reminders, self._last_checked = set(shown), pending, checked
+            self._reminder_revision = revision
+            self._reminder_journal_error = False
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             self._reminder_journal_error = True
 
     def _save_reminder_state(self) -> bool:
+        if not self._reminder_active_console():
+            return False
         if self._reminder_state_path is None:
             return True
         if self._reminder_journal_error:
             return False
+        lock = QLockFile(str(self._reminder_state_path) + ".lock")
+        lock.setStaleLockTime(0)
         try:
             self._reminder_state_path.parent.mkdir(parents=True, exist_ok=True)
+            if not lock.tryLock(0):
+                return False
+            current = self._reminder_state_path.read_bytes() if self._reminder_state_path.exists() else None
+            if current != self._reminder_revision:
+                return False
             temporary = self._reminder_state_path.with_name("reminder-" + uuid4().hex + ".tmp")
-            temporary.write_text(json.dumps({"schema_version": 1, "shown": sorted(
+            revision = json.dumps({"schema_version": 2, "shown": sorted(
                 self._shown_reminders, key=lambda key: key.split("/", 1)[-1])[-96:],
-                "last_checked": self._last_checked}, ensure_ascii=False), encoding="utf-8")
+                "pending": self._pending_reminders,
+                "last_checked": self._last_checked}, ensure_ascii=False).encode("utf-8")
+            temporary.write_bytes(revision)
             temporary.replace(self._reminder_state_path)
+            self._reminder_revision = revision
             return True
         except OSError:
             self._reminder_journal_error = True
             return False
+        finally:
+            lock.unlock()
 
     @Slot()
     def refreshReminder(self) -> None:
         self._refresh_status()
 
+    @staticmethod
+    def _reminder_shift(item: dict) -> NoticeShift:
+        saved = item["shift"]
+        start, end = datetime.fromisoformat(saved["start"]), datetime.fromisoformat(saved["end"])
+        if start.tzinfo is None or end.tzinfo is None or start >= end:
+            raise ValueError("invalid reminder shift")
+        return NoticeShift(saved["key"], saved["label"], start, end, tuple(saved["duty_nos"]))
+
     def _refresh_reminder(self, shift, now) -> None:
         view = {"visible": False, "rows": []}
-        eligible = False
-        key = ""
-        try:
-            actor = str(self._reminder_actor_provider() or "").strip() if self._reminder_actor_provider else ""
-            actor = actor.lstrip("0") or actor
-            eligible = (not self._read_only and not self._closing and shift is not None
-                and actor in {number.lstrip("0") or number for number in shift.duty_nos}
-                and shift.end - timedelta(minutes=2) <= now < shift.end)
-            if eligible:
-                key = actor + "/" + shift.key
-                rows = self._service.shift_records(shift)
-                if isinstance(rows, list) and rows and not self._reminder_journal_error:
-                    if key not in self._shown_reminders:
-                        self._shown_reminders.add(key)
-                        if self._save_reminder_state():
-                            self._active_reminder = key
-                    if self._active_reminder == key:
+        if not self._read_only and not self._closing and self._reminder_active_console():
+            self._load_reminder_state()
+            try:
+                actor = str(self._reminder_actor_provider() or "").strip() if self._reminder_actor_provider else ""
+                actor = actor.lstrip("0") or actor
+                eligible = (shift is not None and actor in {number.lstrip("0") or number for number in shift.duty_nos}
+                            and shift.end - timedelta(minutes=2) <= now < shift.end)
+                key = actor + "/" + shift.key if eligible else ""
+                if eligible and key not in self._shown_reminders and not self._reminder_journal_error:
+                    rows = self._service.shift_records(shift)
+                    if isinstance(rows, list) and rows:
                         checked = datetime.fromisoformat(self._last_checked).astimezone(TAIPEI).strftime("%H:%M:%S") if self._last_checked else "尚未檢查"
-                        view = {"visible": True, "rows": rows, "count": len(rows),
-                            "shiftText": f"{shift.start.year - 1911:03d}/{shift.start:%m/%d}　值班時段 {shift.start:%H:%M}–"
-                                         + ("翌日" if shift.end.date() != shift.start.date() else "") + f"{shift.end:%H:%M}",
-                            "lastCheckedText": "最後檢查 " + checked,
-                            "handoffText": f"{shift.end:%H:%M} 交班",
-                            "warning": self._protection_text if self._login_paused else
-                                self._notice if self._status_tone in {"warning", "error"} else ""}
-        except Exception:
-            if eligible and self._active_reminder == key and self._handoff_view.get("visible"):
-                view = {**self._handoff_view, "warning": "通報資料暫時無法更新，顯示上次已確認的紀錄。"}
-        if not view["visible"]:
-            self._active_reminder = ""
+                        saved = {"key": key, "shift": {"key": shift.key, "label": shift.label,
+                            "start": shift.start.isoformat(), "end": shift.end.isoformat(), "duty_nos": list(shift.duty_nos)},
+                            "view": {"rows": rows, "count": len(rows),
+                                "shiftText": f"{shift.start.year - 1911:03d}/{shift.start:%m/%d}　值班時段 {shift.start:%H:%M}–"
+                                             + ("翌日" if shift.end.date() != shift.start.date() else "") + f"{shift.end:%H:%M}",
+                                "lastCheckedText": "最後檢查 " + checked, "handoffText": f"{shift.end:%H:%M} 交班"}}
+                        self._shown_reminders.add(key)
+                        self._pending_reminders.append(saved)
+                        if not self._save_reminder_state():
+                            self._shown_reminders.discard(key)
+                            self._pending_reminders.pop()
+            except Exception:
+                pass
+            if self._pending_reminders:
+                item = self._pending_reminders[0]
+                view = {**item["view"], "visible": True, "warning": ""}
+                try:
+                    rows = self._service.shift_records(self._reminder_shift(item))
+                    if isinstance(rows, list) and rows:
+                        view.update(rows=rows, count=len(rows))
+                        if rows != item["view"]["rows"]:
+                            item["view"] = {**item["view"], "rows": rows, "count": len(rows)}
+                            self._save_reminder_state()
+                except Exception:
+                    view["warning"] = "通報資料暫時無法更新，顯示上次已確認的紀錄。"
+                if self._reminder_journal_error or self._reminder_ack_error:
+                    view["warning"] = "提醒紀錄無法儲存，請確認共用資料夾權限後再按我知道了。"
+                elif not view["warning"]:
+                    view["warning"] = self._protection_text if self._login_paused else (
+                        self._notice if self._status_tone in {"warning", "error"} else "")
         if view != self._handoff_view:
             self._handoff_view = view
             self.reminderChanged.emit()
 
     @Slot()
     def dismissHandoffReminder(self) -> None:
-        self._active_reminder = ""
+        if not self._reminder_active_console():
+            return
+        self._load_reminder_state()
+        if self._pending_reminders:
+            item = self._pending_reminders.pop(0)
+            if not self._save_reminder_state():
+                self._pending_reminders.insert(0, item)
+                self._reminder_ack_error = True
+            else:
+                self._reminder_ack_error = False
         self._refresh_status()
 
     @Slot()

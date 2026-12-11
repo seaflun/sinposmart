@@ -11,6 +11,7 @@ ApplicationWindow {
     objectName: "noticeHandoffWindow"
     required property var controller
     property var hostWindow: null
+    property var soundController: null
     readonly property var view: controller.handoffReminder
     readonly property var noticeRows: view.rows || []
     readonly property int workAreaWidth: screen ? screen.desktopAvailableWidth : 1024
@@ -18,7 +19,8 @@ ApplicationWindow {
     width: Math.min(680, workAreaWidth - 32)
     height: Math.min(660, workAreaHeight - 32,
                      Math.max(320, 276 + Math.min(7, noticeRows.length) * 46
-                              + (view.warning ? 44 : 0) + (controller.sheetLinkMessage ? 28 : 0)))
+                              + ((view.warning || (soundController && soundController.soundMessage)) ? 44 : 0)
+                              + (controller.sheetLinkMessage ? 28 : 0)))
     visible: Boolean(view.visible)
     title: "SinpoSmart - 當班通報提醒"
     flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
@@ -38,7 +40,7 @@ ApplicationWindow {
         noticeWindow.raise()
         noticeWindow.requestActivate()
     })
-    onClosing: controller.dismissHandoffReminder()
+    onClosing: function(event) { event.accepted = !visible }
 
     Rectangle {
         anchors.fill: parent
@@ -70,6 +72,7 @@ ApplicationWindow {
         AppleButton {
             id: closeButton
             objectName: "noticeTitleCloseButton"
+            visible: false
             anchors.right: parent.right
             anchors.rightMargin: 2
             width: Design.appWindowControlWidth
@@ -173,9 +176,10 @@ ApplicationWindow {
             }
 
             Label {
+                objectName: "noticeWarningLabel"
                 Layout.fillWidth: true
-                visible: Boolean(noticeWindow.view.warning)
-                text: noticeWindow.view.warning || ""
+                visible: text.length > 0
+                text: noticeWindow.view.warning || (noticeWindow.soundController ? noticeWindow.soundController.soundMessage : "")
                 color: Design.warningText
                 font.pixelSize: Design.captionSize
                 wrapMode: Text.Wrap

@@ -11,6 +11,7 @@ Item {
     id: alarmWindows
     required property var controller
     required property Window hostWindow
+    property var noticeController: null
 
     function openSettings() {
         if (!controller.canManage)
@@ -293,6 +294,7 @@ Item {
         minimumWidth: 360
         height: Math.max(190, reminderBody.implicitHeight + 40)
         visible: alarmWindows.controller.pendingCount > 0
+                 && !(alarmWindows.noticeController && alarmWindows.noticeController.handoffReminder.visible)
 
         onVisibleChanged: if (visible) {
             acknowledgementError = ""

@@ -72,7 +72,7 @@ from qt_app.controllers.tool_controller import ToolController
 from qt_app.controllers.tray_controller import TrayController
 from qt_app.controllers.update_controller import UpdateController
 from qt_app.controllers.work_log_settings_controller import WorkLogSettingsController
-from qt_app.controllers.alarm_controller import AlarmController
+from qt_app.controllers.alarm_controller import AlarmController, is_active_windows_console
 from qt_app.controllers.notice_collection_controller import NoticeCollectionController
 from qt_app.workers.operational_sync_worker import OperationalSyncWorker
 from qt_app.workers.schedule_capture_worker import ScheduleCaptureWorker
@@ -303,6 +303,15 @@ class AppController(QObject):
             reminder_actor_provider=lambda: self._session_controller.actorNo
                 if self._session_controller.isLoggedIn and self._duty_mode_active else "",
             reminder_state_path=package_root / "runtime_outputs" / "notice_collection" / "reminder.json",
+            reminder_active_console=is_active_windows_console,
+        )
+        self._notice_collection_controller.reminderChanged.connect(
+            lambda: self._alarm_controller.setNoticeReminderActive(
+                bool(self._notice_collection_controller.handoffReminder.get("visible"))
+            )
+        )
+        self._alarm_controller.setNoticeReminderActive(
+            bool(self._notice_collection_controller.handoffReminder.get("visible"))
         )
         self._remote_notice_verification_request = ""
         self._session_controller.noticePasswordSaved.connect(self._remote_notice_manual_override)

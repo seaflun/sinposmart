@@ -119,6 +119,7 @@ class AlarmController(QObject):
         self._active = False
         self._view: list[dict] = []
         self._pending: list[dict] = []
+        self._notice_reminder_active = False
         self._storage_message = ""
         self._sound_message = ""
         self._ringtone_dir = path.parent / "alarm_ringtones"
@@ -300,7 +301,7 @@ class AlarmController(QObject):
 
     @Slot()
     def previewRingtone(self) -> None:
-        if self._active and not self._pending and self._active_console():
+        if self._active and not self._pending and not self._notice_reminder_active and self._active_console():
             self._set_sound_message("")
             self._play_ringtone("preview", self._selected_ringtone())
 
@@ -349,8 +350,13 @@ class AlarmController(QObject):
         if status == QMediaPlayer.MediaStatus.EndOfMedia:
             self.stopRingtonePreview()
 
+    @Slot(bool)
+    def setNoticeReminderActive(self, active: bool) -> None:
+        self._notice_reminder_active = bool(active)
+        self._sync_audio()
+
     def _sync_audio(self) -> None:
-        if self._pending:
+        if self._active and (self._pending or self._notice_reminder_active):
             if self._audio_mode != "alarm":
                 self._set_sound_message("")
                 self._play_ringtone("alarm", self._selected_ringtone())

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import json
 import sys
 import threading
 import time
@@ -256,7 +257,7 @@ class NoticeCollectionControllerTests(unittest.TestCase):
         self.controller.check_due()
         self.assertFalse(self.controller.handoffReminder["visible"])
 
-    def test_zero_records_wrong_actor_logout_and_shift_end_never_show_popup(self):
+    def test_zero_records_and_wrong_actor_do_not_create_a_popup(self):
         self.now = self.now.replace(hour=9, minute=58)
         self.reminder_controller(actor=Mock(return_value="2"))
         self.assertFalse(self.controller.handoffReminder["visible"])
@@ -267,25 +268,124 @@ class NoticeCollectionControllerTests(unittest.TestCase):
         self.service.shift_records.return_value = [{"time": "09:12", "unit": "救護科", "name": "甲", "subject": "通報"}]
         self.controller.check_due()
         self.assertTrue(self.controller.handoffReminder["visible"])
-        self.actor.return_value = ""
-        self.controller.check_due()
-        self.assertFalse(self.controller.handoffReminder["visible"])
-        self.actor.return_value = "1"
-        self.now = self.now.replace(hour=10)
-        self.controller.check_due()
-        self.assertFalse(self.controller.handoffReminder["visible"])
 
-    def test_reminder_checkpoint_prevents_repeat_after_restart_and_corruption(self):
+    def test_unacknowledged_reminder_survives_shift_end_logout_and_restart(self):
         self.now = self.now.replace(hour=9, minute=58)
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "reminder.json"
             self.reminder_controller(path)
             self.assertTrue(self.controller.handoffReminder["visible"])
+            self.now = self.now.replace(hour=10, minute=1)
+            self.actor.return_value = ""
+            self.controller.check_due()
+            self.assertTrue(self.controller.handoffReminder["visible"])
+            self.assertEqual(self.controller.handoffReminder["count"], 1)
+            self.reminder_controller(path)
+            self.assertTrue(self.controller.handoffReminder["visible"])
+            self.controller.dismissHandoffReminder()
+            self.assertFalse(self.controller.handoffReminder["visible"])
             self.reminder_controller(path)
             self.assertFalse(self.controller.handoffReminder["visible"])
+
+    def test_corrupt_reminder_checkpoint_does_not_create_a_popup(self):
+        self.now = self.now.replace(hour=9, minute=58)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "reminder.json"
             path.write_text("{bad", encoding="utf-8")
             self.reminder_controller(path)
             self.assertFalse(self.controller.handoffReminder["visible"])
+
+    def test_legacy_acknowledged_checkpoint_is_not_replayed_on_upgrade(self):
+        from app_core.notice_collection_service import current_shift
+        self.now = self.now.replace(hour=9, minute=58)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "reminder.json"
+            key = "1/" + current_shift(self.schedule(), self.now).key
+            path.write_text(json.dumps({"schema_version": 1, "shown": [key], "last_checked": ""}), encoding="utf-8")
+            self.reminder_controller(path)
+            self.assertFalse(self.controller.handoffReminder["visible"])
+
+    def test_acknowledgement_write_failure_keeps_the_reminder_and_can_retry(self):
+        self.now = self.now.replace(hour=9, minute=58)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "reminder.json"
+            self.reminder_controller(path)
+            with patch.object(Path, "replace", side_effect=OSError("test")):
+                self.controller.dismissHandoffReminder()
+            self.assertTrue(self.controller.handoffReminder["visible"])
+            self.assertIn("無法儲存", self.controller.handoffReminder["warning"])
+            self.controller.dismissHandoffReminder()
+            self.assertFalse(self.controller.handoffReminder["visible"])
+
+    def test_windows_user_switch_reloads_acknowledgement_from_shared_journal(self):
+        self.now = self.now.replace(hour=9, minute=58)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "reminder.json"
+            active = {"user": "first"}
+            self.service.shift_records.return_value = [{"time": "09:12", "unit": "救護科", "name": "甲", "subject": "通報"}]
+            first = NoticeCollectionController(self.service, self.lookup, self.busy, now_factory=lambda: self.now,
+                timer_start=False, reminder_actor_provider=lambda: "1", reminder_state_path=path,
+                reminder_active_console=lambda: active["user"] == "first")
+            second = NoticeCollectionController(self.service, self.lookup, self.busy, now_factory=lambda: self.now,
+                timer_start=False, reminder_actor_provider=lambda: "1", reminder_state_path=path,
+                reminder_active_console=lambda: active["user"] == "second")
+            try:
+                first.set_schedule_data(self.schedule())
+                second.set_schedule_data(self.schedule())
+                self.assertTrue(first.handoffReminder["visible"])
+                self.assertFalse(second.handoffReminder["visible"])
+                active["user"] = "second"
+                first.refreshReminder()
+                second.refreshReminder()
+                self.assertFalse(first.handoffReminder["visible"])
+                self.assertTrue(second.handoffReminder["visible"])
+                second.dismissHandoffReminder()
+                active["user"] = "first"
+                first.refreshReminder()
+                self.assertFalse(first.handoffReminder["visible"])
+            finally:
+                first.shutdown()
+                second.shutdown()
+
+    def test_unacknowledged_handoffs_are_queued_in_shift_order(self):
+        self.now = self.now.replace(hour=9, minute=58)
+        self.reminder_controller()
+        self.assertEqual(self.controller.handoffReminder["handoffText"], "10:00 交班")
+        self.now = self.now.replace(hour=11, minute=58)
+        self.actor.return_value = "2"
+        self.controller.check_due()
+        self.assertEqual(self.controller.handoffReminder["handoffText"], "10:00 交班")
+        self.controller.dismissHandoffReminder()
+        self.assertEqual(self.controller.handoffReminder["handoffText"], "12:00 交班")
+        self.controller.dismissHandoffReminder()
+        self.assertFalse(self.controller.handoffReminder["visible"])
+
+    def test_simultaneous_journal_change_cannot_overwrite_another_handoff(self):
+        self.now = self.now.replace(hour=9, minute=58)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "reminder.json"
+            self.reminder_controller(path)
+            first = self.controller
+            other_actor = Mock(return_value="1")
+            other = NoticeCollectionController(self.service, self.lookup, self.busy, now_factory=lambda: self.now,
+                timer_start=False, reminder_actor_provider=other_actor, reminder_state_path=path)
+            other.set_schedule_data(self.schedule())
+            try:
+                self.now = self.now.replace(hour=11, minute=58)
+                self.actor.return_value = "2"
+                save = other._save_reminder_state
+
+                def concurrent_handoff():
+                    first.refreshReminder()
+                    return save()
+
+                with patch.object(other, "_save_reminder_state", side_effect=concurrent_handoff):
+                    other.dismissHandoffReminder()
+                self.assertEqual(other.handoffReminder["handoffText"], "10:00 交班")
+                other.dismissHandoffReminder()
+                self.assertEqual(other.handoffReminder["handoffText"], "12:00 交班")
+            finally:
+                other.shutdown()
 
     def test_popup_uses_true_handoff_across_midnight(self):
         self.now = self.now.replace(hour=23, minute=58)
@@ -316,7 +416,7 @@ class NoticeCollectionControllerTests(unittest.TestCase):
         self.assertIn("上次已確認", self.controller.handoffReminder["warning"])
         self.actor.return_value = ""
         self.controller.refreshReminder()
-        self.assertFalse(self.controller.handoffReminder["visible"])
+        self.assertTrue(self.controller.handoffReminder["visible"])
 
     def test_last_check_checkpoint_survives_restart_without_triggering_collection(self):
         self.now = self.now.replace(hour=9, minute=57)
@@ -330,7 +430,7 @@ class NoticeCollectionControllerTests(unittest.TestCase):
             self.assertIn("09:57:00", self.controller.handoffReminder["lastCheckedText"])
             self.service.collect.assert_not_called()
 
-    def test_refresh_failure_after_sleep_does_not_expose_the_previous_shift(self):
+    def test_refresh_failure_after_sleep_keeps_the_unacknowledged_shift(self):
         self.now = self.now.replace(hour=9, minute=58)
         self.reminder_controller()
         self.assertTrue(self.controller.handoffReminder["visible"])
@@ -338,7 +438,8 @@ class NoticeCollectionControllerTests(unittest.TestCase):
         self.actor.return_value = "2"
         self.service.shift_records.side_effect = NoticeCollectionError("暫時失敗")
         self.controller.refreshReminder()
-        self.assertFalse(self.controller.handoffReminder["visible"])
+        self.assertTrue(self.controller.handoffReminder["visible"])
+        self.assertIn("上次已確認", self.controller.handoffReminder["warning"])
 
     def test_sheet_link_is_fetched_off_thread_and_untrusted_urls_never_open(self):
         self.service.monthly_spreadsheet_url.return_value = "https://docs.google.com/spreadsheets/d/" + "a" * 30 + "/edit"
@@ -375,6 +476,8 @@ class NoticeCollectionControllerTests(unittest.TestCase):
             self.assertTrue(root.flags() & Qt.WindowStaysOnTopHint)
             self.assertEqual(root.modality(), Qt.NonModal)
             self.assertIsNone(root.transientParent())
+            self.assertFalse(root.close())
+            self.assertTrue(root.isVisible())
             shift, checked = (root.findChild(QObject, name) for name in ("noticeShiftLabel", "noticeLastChecked"))
             self.assertEqual(shift.parent(), checked.parent())
             listing = root.findChild(QObject, "noticeHandoffList")
