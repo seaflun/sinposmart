@@ -1013,19 +1013,27 @@ class DutySheetService:
             finally:
                 workbook.close()
 
-    def _report_commanders(self, request: DutySheetRequest) -> frozenset[int] | None:
+    def _report_commanders(
+        self, request: DutySheetRequest, *, recalculated_workbook: bytes | None = None,
+    ) -> frozenset[int] | None:
         from openpyxl import load_workbook
         from openpyxl.utils.exceptions import InvalidFileException
 
         previous = duty_sheet_report_date(request.target_date)
         path = Path(request.workbook_path)
+        same_workbook = previous.month == int(request.target_date[5:7])
         try:
-            if previous.month == int(request.target_date[5:7]):
+            if same_workbook:
                 self._validate_automatic_workbook(path, previous, manual=True)
             else:
                 target = f"{previous.year - 1911:03d}{previous:%m%d}"
                 path = self.resolve_automatic_workbook(str(path), target, record_selection=False)
-            with path.open("rb") as source:
+            source_file = (
+                BytesIO(recalculated_workbook)
+                if same_workbook and recalculated_workbook is not None
+                else path.open("rb")
+            )
+            with source_file as source:
                 workbook = load_workbook(source, read_only=True, data_only=True, keep_links=False)
                 try:
                     sheet = workbook[f"{previous.day}號"]
@@ -1059,14 +1067,16 @@ class DutySheetService:
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(temporary, path)
 
-    def prepare_brigade_form(self, request: DutySheetRequest) -> tuple[dict, WorkbookSignature]:
+    def prepare_brigade_form(
+        self, request: DutySheetRequest, *, recalculated_workbook: bytes | None = None,
+    ) -> tuple[dict, WorkbookSignature]:
         from openpyxl import load_workbook
 
         path = Path(request.workbook_path)
         target = datetime.strptime(request.target_date, "%Y/%m/%d")
         before = path.stat()
         self._validate_automatic_workbook(path, target, manual=True)
-        data = path.read_bytes()
+        data = path.read_bytes() if recalculated_workbook is None else recalculated_workbook
         after = path.stat()
         signature = WorkbookSignature(after.st_size, after.st_mtime_ns)
         if WorkbookSignature(before.st_size, before.st_mtime_ns) != signature:
@@ -1099,6 +1109,7 @@ class DutySheetService:
     ) -> str:
         stage = "preflight"
         annotation_report: dict = {}
+        recalculated_workbook: bytes | None = None
 
         def report_stage(value: str) -> None:
             nonlocal stage
@@ -1116,6 +1127,10 @@ class DutySheetService:
                                               annotation_report=annotation_report)
             annotation_report.clear()
             annotation_report.update(report)
+
+        def record_recalculated_workbook(data: bytes) -> None:
+            nonlocal recalculated_workbook
+            recalculated_workbook = data
 
         report_stage(stage)
         request = self.validate(request)
@@ -1170,6 +1185,7 @@ class DutySheetService:
                     stage_callback=report_stage,
                     personnel_deductions=request.personnel_deductions,
                     annotation_callback=record_annotation,
+                    recalculated_workbook_callback=record_recalculated_workbook,
                     **({"browser_window_rect": request.browser_window_rect} if request.browser_window_rect else {}),
                 )
         except DutySheetValidationError:
@@ -1197,7 +1213,9 @@ class DutySheetService:
                 if initial_brigade_signature != WorkbookSignature(stat.st_size, stat.st_mtime_ns):
                     brigade_error = "勤務表執行期間已變更，請重新確認大隊表單資料。"
                 else:
-                    brigade_draft, brigade_signature = self.prepare_brigade_form(request)
+                    brigade_draft, brigade_signature = self.prepare_brigade_form(
+                        request, recalculated_workbook=recalculated_workbook
+                    )
                     if brigade_signature != initial_brigade_signature:
                         brigade_draft = None
                         brigade_error = "勤務表執行期間已變更，請重新確認大隊表單資料。"
@@ -1223,7 +1241,8 @@ class DutySheetService:
             suffix = ""
         return DutySheetResult(
             f"勤務表已登打完成：{target_date}{suffix}{selection_warning}",
-            annotation_report=annotation_report, report_commanders=self._report_commanders(request),
+            annotation_report=annotation_report,
+            report_commanders=self._report_commanders(request, recalculated_workbook=recalculated_workbook),
             brigade_form_draft=brigade_draft, brigade_form_error=brigade_error,
         )
 

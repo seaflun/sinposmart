@@ -2911,6 +2911,51 @@ class DutySheetServiceTests(unittest.TestCase):
             self.assertIsNone(result.brigade_form_draft)
             self.assertIn("變更", result.brigade_form_error)
 
+    def test_duty_run_reuses_recalculated_values_for_brigade_draft_and_previous_commander(self):
+        from io import BytesIO
+        from openpyxl import Workbook
+        from app_core.duty_sheet_service import DutySheetRequest, DutySheetService
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "duty_sheet_legacy"
+            project.mkdir()
+            (project / "sinposmart_1.py").write_text("# fixture", encoding="utf-8")
+            source = root / "新坡勤務表115年12月.xlsx"
+            workbook = Workbook()
+            workbook.active.title = "12號"
+            sheet = workbook.create_sheet("13號")
+            for tab in workbook:
+                for column, label in enumerate(("值班", "休息", "備勤緊急救護", "備勤救災"), start=3):
+                    tab.cell(5, column, label)
+                tab["I6"] = "指揮官"
+            workbook["12號"]["I10"] = 4
+            sheet["C10"] = 6
+            output = BytesIO()
+            workbook.save(output)
+            workbook["12號"]["I10"] = "#NAME?"
+            sheet["C10"] = "#NAME?"
+            workbook.save(source)
+            workbook.close()
+            original = source.read_bytes()
+
+            def execute(_user, _password, _target, _source, _cars, **kwargs):
+                kwargs["recalculated_workbook_callback"](output.getvalue())
+                return True
+
+            legacy = SimpleNamespace(
+                load_config=lambda: {}, save_config=lambda *_a, **_k: None,
+                convert_to_minguo=lambda _date: "1151213", start_automation=execute,
+            )
+            service = DutySheetService(root, module_loader=lambda _: legacy)
+            request = DutySheetRequest("u", "p", str(source), "2026/12/13", "A", "B", "C", "D", False)
+            with patch("app_core.duty_sheet_service.build_brigade_form_draft",
+                       side_effect=lambda book, _date, _deductions: {"duty": book["13號"]["C10"].value}):
+                result = service.execute(request)
+            self.assertEqual(result.brigade_form_draft, {"duty": 6})
+            self.assertEqual(result.report_commanders, frozenset({4}))
+            self.assertEqual(source.read_bytes(), original)
+
     def test_brigade_form_warns_before_reviewing_a_possible_duplicate_day(self):
         from app_core.duty_sheet_service import brigade_prior_submission_warning
 

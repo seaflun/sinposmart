@@ -12,7 +12,9 @@ import os
 import tempfile
 import shutil
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime, timedelta
+from io import BytesIO
 from urllib.parse import quote
 from selenium.common.exceptions import NoAlertPresentException, NoSuchFrameException, NoSuchWindowException, TimeoutException, UnexpectedAlertPresentException
 import threading
@@ -20,6 +22,7 @@ from pathlib import Path
 from openpyxl.utils import get_column_letter
 from copy import copy
 import unicodedata
+from zipfile import ZipFile
 
 PACKAGE_DIR = Path(__file__).resolve().parents[1]
 if str(PACKAGE_DIR) not in sys.path:
@@ -353,6 +356,28 @@ def expected_on_duty_numbers(workbook, sheet, day_int, excluded_numbers):
         return expected
     return expected_on_duty_numbers_from_daily_sheet(sheet, excluded_numbers)
 
+def daily_sheet_formula_issues(sheet):
+    """Check the saved calculation results before interpreting cells as assignments."""
+    start_col = find_header_column(sheet, 5, "值班")
+    end_col = find_header_column(sheet, 6, "指揮官")
+    if not start_col or not end_col:
+        return []
+
+    issues = []
+    for row in range(10, 34):
+        errors = []
+        for col in range(start_col, end_col + 1):
+            cell = sheet.cell(row, col)
+            value = get_merged_val(sheet, row, col) if isinstance(cell, openpyxl.cell.cell.MergedCell) else cell.value
+            code = str(value or "").strip().upper()
+            if cell.data_type == "e" or code in openpyxl.cell.cell.ERROR_CODES:
+                errors.append(f"{cell.coordinate} ({code})")
+        if errors:
+            time_slot = str(sheet.cell(row, 2).value or "").strip() or f"第 {row} 列"
+            issues.append(f"{time_slot}：【公式錯誤】" + "、".join(errors))
+    return issues
+
+
 def validate_daily_sheet_assignments(
     workbook, sheet, day_int, excluded_numbers, *, ambulance1_columns=(), ambulance1_excluded_numbers=frozenset()
 ):
@@ -363,21 +388,20 @@ def validate_daily_sheet_assignments(
     if not start_col or not end_col:
         return [f"{sheet.title}：找不到「值班」或「指揮官」欄位，無法執行勤務表檢查。"]
 
+    formula_issues = daily_sheet_formula_issues(sheet)
+    if formula_issues:
+        return formula_issues
+
     expected = expected_on_duty_numbers(workbook, sheet, day_int, excluded_numbers)
     if not expected:
         return [f"{sheet.title}：找不到當日應排名單，無法執行漏排檢查。"]
 
-    formula_error_values = {"#NAME?", "#VALUE!", "#REF!", "#DIV/0!", "#N/A"}
     for row in range(10, 34):
         row_title = str(sheet.cell(row=row, column=2).value or "").strip() or f"第 {row} 列"
         seen = {}
         duplicates = []
-        formula_errors = []
         for col in range(start_col, end_col + 1):
             value = get_merged_val(sheet, row, col)
-            text_value = str(value or "").strip()
-            if text_value.upper() in formula_error_values:
-                formula_errors.append(sheet.cell(row=row, column=col).coordinate)
             column_exclusions = ambulance1_excluded_numbers if col in ambulance1_columns else excluded_numbers
             for person in clean_to_list_excluding(value, column_exclusions):
                 seen[person] = seen.get(person, 0) + 1
@@ -386,8 +410,6 @@ def validate_daily_sheet_assignments(
 
         missing = [person for person in expected if person not in seen]
         row_errors = []
-        if formula_errors:
-            row_errors.append(f"【公式錯誤】{','.join(formula_errors)}")
         if duplicates:
             row_errors.append(f"【重複】{','.join(duplicates)}")
         if missing:
@@ -396,9 +418,12 @@ def validate_daily_sheet_assignments(
             issues.append(f"{row_title}：" + " ".join(row_errors))
     return issues
 
-def format_daily_sheet_preflight_message(issues):
+def format_daily_sheet_preflight_message(issues, guidance=""):
     shown = issues[:20]
-    message = "勤務表檢查未通過，已停止登打。\n\n" + "\n".join(shown)
+    message = "勤務表檢查未通過，已停止登打。\n\n"
+    if guidance:
+        message += guidance + "\n\n"
+    message += "\n".join(shown)
     if len(issues) > len(shown):
         message += f"\n...另有 {len(issues) - len(shown)} 項未列出"
     return message
@@ -578,6 +603,62 @@ def export_chart_to_png(chart, output_path):
             except Exception:
                 pass
 
+class DutyWorkbookRecalculationError(RuntimeError):
+    """A source issue that can be explained without exposing raw Excel errors."""
+
+
+def recalculate_duty_workbook(excel_path):
+    """Calculate a local copy with desktop Excel and return its saved values."""
+    import pythoncom
+    import win32com.client
+
+    path = Path(excel_path)
+    source_stat = path.stat()
+    source = path.read_bytes()
+    with ZipFile(BytesIO(source)) as archive:
+        if any(
+            name.lower() == "xl/connections.xml"
+            or name.lower().startswith(("xl/externallinks/", "xl/querytables/", "xl/macrosheets/"))
+            for name in archive.namelist()
+        ):
+            raise DutyWorkbookRecalculationError("勤務表含外部連結或巨集工作表，請在 Excel 重算並儲存後再登打。")
+
+    with tempfile.TemporaryDirectory(prefix="sinposmart-duty-calc-") as directory:
+        source_copy = Path(directory) / f"source{path.suffix}"
+        calculated_copy = source_copy.with_name(f"calculated{path.suffix}")
+        source_copy.write_bytes(source)
+        excel = workbook = None
+        pythoncom.CoInitialize()
+        try:
+            excel = win32com.client.DispatchEx("Excel.Application")
+            excel.Visible = False
+            excel.DisplayAlerts = False
+            excel.AutomationSecurity = 3  # Disable workbook macros before opening the copy.
+            excel.EnableEvents = False
+            excel.AskToUpdateLinks = False
+            workbook = excel.Workbooks.Open(
+                str(source_copy), UpdateLinks=0, ReadOnly=True, IgnoreReadOnlyRecommended=True, AddToMru=False
+            )
+            excel.CalculateFullRebuild()
+            workbook.SaveCopyAs(str(calculated_copy))
+            calculated = calculated_copy.read_bytes()
+        finally:
+            try:
+                if workbook is not None:
+                    workbook.Close(SaveChanges=False)
+            finally:
+                try:
+                    if excel is not None:
+                        excel.Quit()
+                finally:
+                    pythoncom.CoUninitialize()
+
+    current_stat = path.stat()
+    if (source_stat.st_size, source_stat.st_mtime_ns) != (current_stat.st_size, current_stat.st_mtime_ns):
+        raise DutyWorkbookRecalculationError("重算期間勤務表檔案已變更，請重新確認班表後再登打。")
+    return calculated
+
+
 # 2-3. Excel 截圖輸出
 def export_excel_sheet_to_image(excel_path, sheet_name, capture_range=None, output_path=None):
     """使用本機 Excel 將指定工作表輸出為 PNG，並回傳實際擷取範圍。"""
@@ -604,6 +685,8 @@ def export_excel_sheet_to_image(excel_path, sheet_name, capture_range=None, outp
         excel = win32com.client.DispatchEx("Excel.Application")
         excel.Visible = False
         excel.DisplayAlerts = False
+        excel.AutomationSecurity = 3
+        excel.EnableEvents = False
 
         wb_meta = openpyxl.load_workbook(excel_path, read_only=False, keep_vba=False, data_only=False)
         wb_values = openpyxl.load_workbook(excel_path, read_only=False, keep_vba=False, data_only=True)
@@ -615,7 +698,7 @@ def export_excel_sheet_to_image(excel_path, sheet_name, capture_range=None, outp
             if not capture_range:
                 capture_range = resolve_capture_range(sheet_meta)
 
-            workbook = excel.Workbooks.Open(os.path.abspath(excel_path), ReadOnly=False)
+            workbook = excel.Workbooks.Open(os.path.abspath(excel_path), UpdateLinks=0, ReadOnly=False)
             worksheet = workbook.Worksheets(worksheet_index)
 
             min_col, min_row, max_col, max_row = openpyxl.utils.range_boundaries(capture_range)
@@ -837,13 +920,19 @@ def preview_excel_capture(excel_path, target_date):
     }
 
 
-def capture_duty_sheet_images(excel_path, target_date):
+def capture_duty_sheet_images(excel_path, target_date, *, recalculated_workbook=None):
     """Capture both duty-sheet images without blocking website submission."""
 
-    return (
-        preview_excel_capture(excel_path, target_date),
-        preview_night_excel_capture(excel_path, target_date),
-    )
+    staging = tempfile.TemporaryDirectory(prefix="sinposmart-duty-capture-") if recalculated_workbook is not None else nullcontext()
+    with staging as directory:
+        if directory is not None:
+            snapshot = Path(directory) / Path(excel_path).name
+            snapshot.write_bytes(recalculated_workbook)
+            excel_path = str(snapshot)
+        return (
+            preview_excel_capture(excel_path, target_date),
+            preview_night_excel_capture(excel_path, target_date),
+        )
 
 
 # ==========================================
@@ -2536,6 +2625,7 @@ def start_automation(
     personnel_deductions=(),
     annotation_callback=None,
     browser_window_rect=None,
+    recalculated_workbook_callback=None,
 ):
     def report_stage(stage):
         if callable(stage_callback):
@@ -2554,13 +2644,53 @@ def start_automation(
     report_stage("source_load")
     day_int = int(target_date[-2:])
     log_status(f"📂 讀取 Excel {day_int}號 分頁...")
-    wb = openpyxl.load_workbook(excel_path, data_only=True, keep_vba=True)
+    wb = openpyxl.load_workbook(excel_path, data_only=True, keep_links=False)
+    sheet_name = f"{day_int}號"
+    sheet = wb[sheet_name]
+    recalculated_workbook = None
+
+    def reject_preflight(issues, guidance=""):
+        global _runtime_status_callback
+        try:
+            log_status(f"❌ 勤務表檢查未通過，共 {len(issues)} 項，已停止登打")
+            if callable(error_callback):
+                error_callback(format_daily_sheet_preflight_message(issues, guidance))
+        finally:
+            wb.close()
+            _runtime_status_callback = previous_status_callback
+        return False
+
+    formula_issues = daily_sheet_formula_issues(sheet)
+    if formula_issues:
+        report_stage("preflight")
+        log_status("Excel 檔案的公式結果有錯，正在用本機 Excel 重算暫存副本。")
+        guidance = (
+            "本機 Excel 無法取得正確的勤務公式結果。"
+            "請在 Excel 確認下列儲存格，完整重算並儲存同一份檔案後再登打。"
+            "使用 XLOOKUP 的檔案需要支援該函數的 Excel。"
+        )
+        try:
+            recalculated_workbook = recalculate_duty_workbook(excel_path)
+            recalculated = openpyxl.load_workbook(BytesIO(recalculated_workbook), data_only=True, keep_links=False)
+        except DutyWorkbookRecalculationError as exc:
+            return reject_preflight(formula_issues, str(exc))
+        except Exception:
+            return reject_preflight(formula_issues, guidance)
+        wb.close()
+        wb = recalculated
+        if sheet_name not in wb.sheetnames:
+            return reject_preflight(formula_issues, guidance)
+        sheet = wb[sheet_name]
+        formula_issues = daily_sheet_formula_issues(sheet)
+        if formula_issues:
+            return reject_preflight(formula_issues, guidance)
+        log_status("Excel 公式已重算，使用重算結果檢查勤務表。")
+
     trainee_numbers = trainee_numbers_from_workbook(wb)
     excluded_numbers = set(trainee_numbers)
     if trainee_numbers:
         ordered_excluded = sorted(trainee_numbers, key=lambda x: (0, int(x)) if x.isdigit() else (1, x))
         log_status(f"ℹ️ 已略過實習生番號：{', '.join(ordered_excluded)}")
-    sheet = wb[f"{day_int}號"]
     daily_standby_numbers = expected_on_duty_numbers(wb, sheet, day_int, excluded_numbers)
     
     ex_map = {"時間": 2, "值班": 3}
@@ -2639,13 +2769,7 @@ def start_automation(
                 f"{sheet.title} {time_cell}：救災任務編組表救護2車的合格備勤與同時段外勤不足2人，已停止登打。"
             )
     if preflight_issues:
-        preflight_message = format_daily_sheet_preflight_message(preflight_issues)
-        log_status(f"❌ 勤務表檢查未通過，共 {len(preflight_issues)} 項，已停止登打")
-        if callable(error_callback):
-            error_callback(preflight_message)
-        wb.close()
-        _runtime_status_callback = previous_status_callback
-        return False
+        return reject_preflight(preflight_issues)
     if blank_commander_slots:
         slots = "、".join(blank_commander_slots)
         log_status(f"⚠️ 指揮官欄空白或番號已排除的時段為 {slots}，依原班表登打。")
@@ -2680,9 +2804,16 @@ def start_automation(
             log_status("勤務系統視窗無法自動排列，請手動調整至右側。")
 
     try:
+        if recalculated_workbook is not None and callable(recalculated_workbook_callback):
+            recalculated_workbook_callback(recalculated_workbook)
         report_annotation("prepared")
         capture_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sinposmart-duty-capture")
-        capture_future = capture_executor.submit(capture_duty_sheet_images, excel_path, target_date)
+        if recalculated_workbook is None:
+            capture_future = capture_executor.submit(capture_duty_sheet_images, excel_path, target_date)
+        else:
+            capture_future = capture_executor.submit(
+                capture_duty_sheet_images, excel_path, target_date, recalculated_workbook=recalculated_workbook
+            )
         log_status("勤務表截圖與網站登打同步進行...")
         report_stage("browser_start")
         popup_main_window = ""
@@ -2880,7 +3011,9 @@ def start_automation(
             try:
                 log_status("等待勤務表截圖完成...")
                 if capture_future is None:
-                    daily_preview, night_preview = capture_duty_sheet_images(excel_path, target_date)
+                    daily_preview, night_preview = capture_duty_sheet_images(
+                        excel_path, target_date, recalculated_workbook=recalculated_workbook
+                    )
                 else:
                     daily_preview, night_preview = capture_future.result()
                 image_path = daily_preview["image_path"]

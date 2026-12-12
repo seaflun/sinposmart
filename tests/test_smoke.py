@@ -4886,6 +4886,96 @@ try {
             field.clear.assert_not_called()
             field.send_keys.assert_not_called()
 
+    def test_duty_sheet_reports_invalid_saved_formula_results_before_checking_assignments(self) -> None:
+        module = legacy_duty_sheet_module()
+        workbook = module.openpyxl.Workbook()
+        sheet = workbook.active
+        sheet.title = "13號"
+        for column, label in ((3, "值班"), (7, "休息"), (9, "備勤緊急救護"), (13, "備勤救災")):
+            sheet.cell(5, column, label)
+        sheet["AE6"] = "指揮官"
+        sheet["B10"] = "08-09"
+        sheet["C10"] = "#NAME?"
+        sheet["G10"] = "6,6"
+        sheet["I10"] = "#NAME?"
+        sheet["B11"] = "09-10"
+        sheet["C11"] = "6"
+        sheet["O11"] = "#NAME?"
+        error = mock.Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.xlsx"
+            workbook.save(path)
+            workbook.close()
+            original = path.read_bytes()
+            with (
+                mock.patch.object(module, "expected_on_duty_numbers", return_value=["6", "16"]),
+                mock.patch.object(module, "recalculate_duty_workbook", return_value=original, create=True) as recalculate,
+                mock.patch.object(module, "build_driver", side_effect=AssertionError("測試不得啟動瀏覽器")) as build_driver,
+            ):
+                result = module.start_automation(
+                    "fixture", "fixture", "1151213", str(path), {}, error_callback=error, show_dialogs=False
+                )
+            self.assertEqual(path.read_bytes(), original)
+        self.assertFalse(result)
+        recalculate.assert_called_once_with(str(path))
+        build_driver.assert_not_called()
+        error.assert_called_once()
+        message = error.call_args.args[0]
+        for text in ("XLOOKUP", "重算", "儲存", "C10", "I10", "O11"):
+            self.assertIn(text, message)
+        for text in ("【重複】", "【漏排】", "救護2車的合格備勤"):
+            self.assertNotIn(text, message)
+
+    def test_duty_sheet_checks_recalculated_values_before_opening_the_website(self) -> None:
+        from io import BytesIO
+        from threading import Event
+
+        module = legacy_duty_sheet_module()
+        workbook = module.openpyxl.Workbook()
+        sheet = workbook.active
+        sheet.title = "13號"
+        for column, label in ((3, "值班"), (7, "休息"), (9, "備勤緊急救護"), (13, "備勤救災")):
+            sheet.cell(5, column, label)
+        sheet["AE6"] = "指揮官"
+        for offset, row in enumerate(range(10, 34)):
+            hour = (8 + offset) % 24
+            sheet.cell(row, 2, f"{hour:02d}-{(hour + 1) % 24:02d}")
+            for column, number in ((3, 6), (9, 16), (10, 7), (14, 18), (15, 25), (31, 2)):
+                sheet.cell(row, column, number)
+        calculated = BytesIO()
+        workbook.save(calculated)
+        sheet["C10"] = "#NAME?"
+        sheet["G10"] = "6,6"
+        report = mock.Mock()
+        capture_started = Event()
+
+        def stop_at_browser(*, headless):
+            self.assertFalse(headless)
+            self.assertTrue(capture_started.wait(1), "截圖工作未收到重算結果")
+            raise RuntimeError("離線測試到達瀏覽器入口")
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.xlsx"
+            workbook.save(path)
+            workbook.close()
+            original = path.read_bytes()
+            with (
+                mock.patch.object(module, "expected_on_duty_numbers", return_value=["6", "16", "7", "18", "25", "2"]),
+                mock.patch.object(module, "recalculate_duty_workbook", return_value=calculated.getvalue(), create=True) as recalculate,
+                mock.patch.object(module, "capture_duty_sheet_images", side_effect=lambda *_a, **_k: capture_started.set()) as capture,
+                mock.patch.object(module, "build_driver", side_effect=stop_at_browser) as build_driver,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "離線測試到達瀏覽器入口"):
+                    module.start_automation(
+                        "fixture", "fixture", "1151213", str(path), {}, show_dialogs=False, raise_errors=True,
+                        recalculated_workbook_callback=report,
+                    )
+            self.assertEqual(path.read_bytes(), original)
+        recalculate.assert_called_once_with(str(path))
+        report.assert_called_once_with(calculated.getvalue())
+        build_driver.assert_called()
+        self.assertEqual(capture.call_args.kwargs["recalculated_workbook"], calculated.getvalue())
+
     def test_duty_sheet_excess_external_items_stop_before_website_changes(self) -> None:
         import openpyxl
         module = legacy_duty_sheet_module()
