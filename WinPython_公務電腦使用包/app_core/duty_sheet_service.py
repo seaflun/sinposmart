@@ -121,6 +121,30 @@ def fill_brigade_google_form(driver, values: dict) -> None:
                 raise ValueError("Google 表單欄位未保留，請手動確認。")
 
 
+def daily_commander_from_role_summary(sheet, on_duty_numbers: set[str] | None = None) -> int | str | None:
+    """Read the daily 指揮官 K. None means no summary, and an empty string means no confirmed number."""
+    positions = []
+    summary_number_columns = set()
+    for row in sheet.iter_rows(values_only=True):
+        labels = tuple("".join(str(value or "").split()) for value in row)
+        for col, (label, code, following) in enumerate(zip(labels, labels[1:], labels[2:])):
+            if (code, following) == ("班別", "番號"):
+                summary_number_columns.add(col + 2)
+            elif label == "指揮官" and (code.upper() == "K" or (not code and col + 2 in summary_number_columns)):
+                positions.append(row[col + 2])
+    if not positions:
+        return None
+    if len(positions) != 1:
+        return ""
+    value = str(positions[0] or "").strip()
+    if not re.fullmatch(r"[0-9]{1,4}(?:\.0+)?", value):
+        return ""
+    number = int(value.split(".", 1)[0])
+    if number <= 0 or (on_duty_numbers is not None and str(number) not in on_duty_numbers):
+        return ""
+    return number
+
+
 def duty_sheet_report_date(target_date: str) -> datetime:
     return datetime.strptime(target_date, "%Y/%m/%d") - timedelta(days=1)
 
@@ -1037,6 +1061,9 @@ class DutySheetService:
                 workbook = load_workbook(source, read_only=True, data_only=True, keep_links=False)
                 try:
                     sheet = workbook[f"{previous.day}號"]
+                    commander = daily_commander_from_role_summary(sheet)
+                    if commander is not None:
+                        return frozenset({commander}) if commander else None
                     header = next(sheet.iter_rows(min_row=6, max_row=6, max_col=99, values_only=True), ())
                     columns = [index for index, value in enumerate(header, start=1)
                                if re.sub(r"\s+", "", str(value or "")) == "指揮官"]

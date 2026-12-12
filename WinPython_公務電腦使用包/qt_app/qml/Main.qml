@@ -51,6 +51,8 @@ ApplicationWindow {
     readonly property int auditMainWidth: 780
     readonly property int toolSideWidth: 400
     readonly property int dutyExpandedWidth: 964
+    readonly property int dutySheetSideWidth: 720
+    readonly property bool sheetOnly: activeToolSidePanel === dutySheetDialog && width < dutyExpandedWidth
     readonly property bool usesCustomTitleBar: true
     readonly property bool canResizeWindow: modeTabs.currentIndex !== 0
     property var activeToolSidePanel: null
@@ -149,6 +151,18 @@ ApplicationWindow {
         return date.getFullYear() + "/" + month + "/" + day
     }
 
+    function fitDutySheetWindow(left, top, workWidth, workHeight) {
+        // 主畫面和最窄的工具欄仍放不下時，暫時只顯示勤務表，用返回鍵回到值班畫面。
+        const sideBySide = workWidth >= window.dutyExpandedWidth
+        const preferredWidth = (sideBySide ? window.dutyMainWidth : 14) + window.dutySheetSideWidth + 14
+        window.minimumWidth = window.dutyMainWidth
+        window.minimumHeight = Math.min(760 + Design.appTitleBarHeight, workHeight)
+        window.width = Math.min(preferredWidth, workWidth)
+        window.height = Math.min(840 + Design.appTitleBarHeight, workHeight)
+        window.x = Math.max(left, Math.min(window.x, left + workWidth - window.width))
+        window.y = Math.max(top, Math.min(window.y, top + workHeight - window.height))
+    }
+
     function syncLegacyWindowGeometry() {
         if (modeTabs.currentIndex === 2) {
             if (window.activeToolSidePanel)
@@ -183,10 +197,16 @@ ApplicationWindow {
             window.activeToolSidePanel = null
         }
         const isLoggedIn = window.backend.sessionController.isLoggedIn
-        window.minimumWidth = isLoggedIn ? (window.activeToolSidePanel ? 944 : 530) : window.dutyMainWidth
-        window.minimumHeight = (isLoggedIn ? 760 : 320) + Design.appTitleBarHeight
         window.maximumWidth = isLoggedIn ? Design.maximumWindowExtent : window.dutyMainWidth
         window.maximumHeight = isLoggedIn ? Design.maximumWindowExtent : 320 + Design.appTitleBarHeight
+        if (isLoggedIn && window.activeToolSidePanel === dutySheetDialog && window.screen) {
+            const screenInfo = window.screen
+            window.fitDutySheetWindow(screenInfo.virtualX, screenInfo.virtualY,
+                                      screenInfo.desktopAvailableWidth, screenInfo.desktopAvailableHeight)
+            return
+        }
+        window.minimumWidth = isLoggedIn ? (window.activeToolSidePanel ? 944 : 530) : window.dutyMainWidth
+        window.minimumHeight = (isLoggedIn ? 760 : 320) + Design.appTitleBarHeight
         window.width = window.activeToolSidePanel ? window.dutyExpandedWidth : window.dutyMainWidth
         window.height = (isLoggedIn ? 840 : 320) + Design.appTitleBarHeight
     }
@@ -494,6 +514,8 @@ ApplicationWindow {
         id: dutySheetDialog
         objectName: "dutySheetDialog"
         hostWindow: window
+        x: window.sheetOnly ? 14 : window.dutyMainWidth
+        width: Math.max(window.toolSideWidth, window.width - x - 14)
         controller: window.backend.dutySheetController
         onBrowseWorkbookRequested: dutyWorkbookDialog.open()
     }
@@ -726,6 +748,7 @@ ApplicationWindow {
 
     ColumnLayout {
         objectName: "mainContentHost"
+        visible: !window.sheetOnly
         x: 14
         y: Design.appTitleBarHeight + Design.appContentTopSpacing
         width: (modeTabs.currentIndex === 2 ? window.width

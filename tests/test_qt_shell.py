@@ -2929,11 +2929,14 @@ class DutySheetServiceTests(unittest.TestCase):
                 for column, label in enumerate(("值班", "休息", "備勤緊急救護", "備勤救災"), start=3):
                     tab.cell(5, column, label)
                 tab["I6"] = "指揮官"
-            workbook["12號"]["I10"] = 4
+            previous = workbook["12號"]
+            previous["I10"], previous["I11"] = 4, 17
+            previous["AX22"], previous["AY22"], previous["AZ22"] = "指揮官", "K", "04"
+            sheet["AX22"], sheet["AY22"], sheet["AZ22"] = "指揮官", "K", "02"
             sheet["C10"] = 6
             output = BytesIO()
             workbook.save(output)
-            workbook["12號"]["I10"] = "#NAME?"
+            previous["I10"], previous["AZ22"] = "#NAME?", "05"
             sheet["C10"] = "#NAME?"
             workbook.save(source)
             workbook.close()
@@ -10633,12 +10636,14 @@ class ScheduleRepositoryTests(unittest.TestCase):
             day["summary"] = {"在勤": ["2", "7"]}
             self.write_duty_cache(repository, "1151021", today=day)
             self.assertEqual(repository.duty_report_officer("1151021", commanders={3}), "小隊長小隊甲")
-            self.assertEqual(repository.duty_report_officer("1151021", commanders={7}), "")
-            self.assertEqual(repository.duty_report_officer("1151021"), "")
+            self.assertEqual(repository.duty_report_officer("1151021", commanders={7}), "小隊長小隊甲")
+            self.assertEqual(repository.duty_report_officer("1151021"), "小隊長小隊甲")
 
             day["summary"] = {"在勤": ["2", "3", "7"]}
             self.write_duty_cache(repository, "1151021", today=day)
             self.assertEqual(repository.duty_report_officer("1151021", commanders={3}), "小隊長小隊甲")
+            self.assertEqual(repository.duty_report_officer("1151021", commanders={3, 7}), "")
+            self.assertEqual(repository.duty_report_officer("1151021"), "")
 
             day["summary"] = {"在勤": ["2", "9"]}
             self.write_duty_cache(repository, "1151021", today=day)
@@ -15583,11 +15588,12 @@ class QtShellTests(unittest.TestCase):
                 controller.shutdown()
         self.assertIsNotNone(app)
 
-    def test_qml_brigade_form_history_requires_explicit_report_confirmation(self):
+    def test_qml_brigade_form_history_is_read_only_and_keeps_unverified_status(self):
         from PySide6.QtCore import QObject, QMetaObject, Qt
         from PySide6.QtTest import QTest
         from app_core.credential_repository import CredentialRepository
         from app_core.duty_sheet_service import DutySheetService
+        from app_core.session import LoginSession
         from qt_app.controllers.app_controller import AppController
         from qt_app.main import create_engine
 
@@ -15602,6 +15608,10 @@ class QtShellTests(unittest.TestCase):
             controller._read_only_acceptance = False
             duty._read_only_acceptance = False
             duty.loadDefaults()
+            attempt = controller._session_state.begin_login()
+            controller._session_state.complete_login(attempt, LoginSession(
+                "10", "fixture-user", "fixture-password", verified=True, actor_name="測試員"))
+            controller.sessionController.sessionChanged.emit()
             engine = create_engine(controller)
             window = engine.rootObjects()[0]
             try:
@@ -15609,23 +15619,28 @@ class QtShellTests(unittest.TestCase):
                 self.assertTrue(QMetaObject.invokeMethod(panel, "open", Qt.DirectConnection))
                 QTest.qWait(100)
                 self.assertEqual(duty.brigadeFormHistory[0]["status"], "pending")
+                self.assertIsNone(panel.findChild(QObject, "brigadeFormHistoryCard"))
+                history = window.findChild(QObject, "brigadeFormHistoryDialog")
+                self.assertFalse(history.property("visible"))
+                history_button = panel.findChild(QObject, "brigadeFormHistoryButton")
+                self.assertTrue(history_button.isVisible())
+                self.assertTrue(QMetaObject.invokeMethod(history_button, "clicked", Qt.DirectConnection))
+                QTest.qWait(50)
+                self.assertTrue(history.property("visible"))
+                self.assertIsNone(window.findChild(QObject, "brigadeReportedDialog"))
+                self.assertFalse(hasattr(duty, "markBrigadeFormReported"))
+                self.assertNotIn("can_report", duty.brigadeFormHistory[0])
                 stack = [window.contentItem()]
-                button = None
+                found = False
                 while stack:
                     item = stack.pop()
-                    if item.objectName() == "brigadeFormReportedButton_0":
-                        button = item
-                        break
+                    self.assertFalse(item.objectName().startswith("brigadeFormReportedButton"))
+                    if item.objectName() == "brigadeFormHistoryRow_0":
+                        found = item.isVisible()
                     stack.extend(item.childItems())
-                self.assertIsNotNone(button)
-                self.assertTrue(QMetaObject.invokeMethod(button, "clicked", Qt.DirectConnection))
-                dialog = window.findChild(QObject, "brigadeReportedDialog")
-                self.assertTrue(dialog.property("visible"))
+                self.assertTrue(found)
+                self.assertTrue(QMetaObject.invokeMethod(history, "close", Qt.DirectConnection))
                 self.assertEqual(service.load_brigade_form_history()[0]["status"], "pending")
-                self.assertTrue(QMetaObject.invokeMethod(dialog, "accept", Qt.DirectConnection))
-                QTest.qWait(50)
-                self.assertEqual(service.load_brigade_form_history()[0]["status"], "reported")
-                self.assertEqual(duty.brigadeFormHistory[0]["status_text"], "人員回報已送出")
             finally:
                 window.close()
                 controller.shutdown()
@@ -15758,6 +15773,98 @@ class QtShellTests(unittest.TestCase):
             self.assertEqual(events, [])
             self.assertEqual(repository.path.read_bytes(), before)
             self.assertNotIn("fixture-remote-notice", repository.notice_repository().path.read_text(encoding="utf-8"))
+
+    def test_duty_sheet_width_fits_work_area_and_keeps_usage_in_its_own_row(self):
+        from PySide6.QtCore import QObject, QMetaObject, QPointF, Qt
+        from PySide6.QtTest import QTest
+        from app_core.credential_repository import CredentialRepository
+        from app_core.duty_sheet_service import DutySheetService
+        from app_core.session import LoginSession
+        from qt_app.controllers.app_controller import AppController
+        from qt_app.main import create_engine
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service = DutySheetService(root)
+            service.save_personnel_deduction("20、22", "2099/04/13", "2099/12/18", "TP訓")
+            service.save_personnel_deduction("08", "2099/12/12", "2099/12/30", "請假達七日以上")
+            controller = AppController(
+                repository=CredentialRepository(root / "saved.json", "test", None),
+                duty_sheet_service=service, offline_fixture_acceptance=True,
+            )
+            attempt = controller._session_state.begin_login()
+            controller._session_state.complete_login(attempt, LoginSession(
+                "10", "fixture-user", "fixture-password", verified=True, actor_name="測試員"))
+            controller.sessionController.sessionChanged.emit()
+            duty = controller.dutySheetController
+            duty.refreshPersonnelDeductions()
+            self.assertEqual(len(duty.personnelDeductions), 2)
+            engine = create_engine(controller)
+            window = engine.rootObjects()[0]
+
+            def find(name):
+                item = window.findChild(QObject, name)
+                self.assertIsNotNone(item, name)
+                return item
+
+            def pos(name):
+                return find(name).mapToScene(QPointF())
+
+            try:
+                panel = find("dutySheetDialog")
+                self.assertTrue(QMetaObject.invokeMethod(panel, "open", Qt.DirectConnection))
+                QTest.qWait(200)
+                for width, height, expected_width in ((1920, 1040, 720), (1366, 728, 720),
+                                                      (1224, 840, 660), (1024, 720, 460), (800, 720, 720)):
+                    with self.subTest(width=width, height=height):
+                        window.fitDutySheetWindow(-width, 0, width, height)
+                        QTest.qWait(50)
+                        self.assertGreaterEqual(window.x(), -width)
+                        self.assertLessEqual(window.x() + window.width(), 0)
+                        self.assertLessEqual(window.y() + window.height(), height)
+                        self.assertEqual(panel.width(), expected_width)
+                        self.assertEqual(panel.x(), 550 if width >= 964 else 14)
+                        self.assertEqual(find("mainContentHost").isVisible(), width >= 964)
+                        usage = find("duty_sheetUsageHistory")
+                        self.assertEqual(usage.width(), panel.width() - 32)
+                        self.assertLessEqual(pos("duty_sheetUsageHistory").y() + usage.height(),
+                                             pos("dutySheetSettingsScroll").y())
+                        add, remove = find("dutyVehicleAddButton"), find("dutyVehicleRemoveButton")
+                        self.assertEqual(add.y(), remove.y())
+                        self.assertEqual(add.width(), remove.width())
+                        self.assertGreaterEqual(add.width(), add.implicitWidth())
+                        self.assertLessEqual(remove.x() + remove.width(), remove.parentItem().width())
+                        for name in ("dutySheetRunButton", "brigadeFormHistoryButton"):
+                            self.assertLessEqual(pos(name).y() + find(name).height(), window.height() - 14)
+                        if expected_width >= 660:
+                            for left, right in (("dutyWorkbookField", "dutyDateField"),
+                                                ("dutyAttackCombo", "dutyStopCombo"),
+                                                ("dutyAmb1Combo", "dutyAmb2Combo")):
+                                self.assertEqual(pos(left).y(), pos(right).y())
+                                self.assertLess(pos(left).x() + find(left).width(), pos(right).x())
+                            settings = find("dutySheetSettingsScroll")
+                            self.assertLessEqual(settings.property("contentHeight"), settings.height())
+                            duty._completion_report = (
+                                "新坡分隊\n12/13任務編組表，已由小隊長測試員登打完成。\n"
+                                "勤務分配表已由小隊長測試員檢查確認無缺失。"
+                            )
+                            duty.stateChanged.emit()
+                            QTest.qWait(50)
+                            self.assertTrue(find("copyDutySheetCompletionReport").isVisible())
+                            self.assertLessEqual(settings.property("contentHeight"), settings.height())
+                            duty._completion_report = ""
+                            duty.stateChanged.emit()
+                        else:
+                            self.assertLess(pos("dutyWorkbookField").y(), pos("dutyDateField").y())
+                self.assertTrue(QMetaObject.invokeMethod(panel, "close", Qt.DirectConnection))
+                QTest.qWait(200)
+                self.assertTrue(find("mainContentHost").isVisible())
+                self.assertEqual(window.width(), 550)
+            finally:
+                window.close()
+                controller.shutdown()
+                engine.deleteLater()
+                self._flush_qt_deferred_deletes()
 
     def test_qml_duty_personnel_card_persists_add_edit_and_remove(self):
         from PySide6.QtCore import QObject, QMetaObject, Qt
@@ -15912,7 +16019,7 @@ class QtShellTests(unittest.TestCase):
     def test_qml_manual_duty_run_keeps_saved_personnel_snapshot_through_real_worker(self):
         from datetime import datetime
         from openpyxl import Workbook
-        from PySide6.QtCore import QObject, QMetaObject, Qt, QUrl
+        from PySide6.QtCore import QObject, QMetaObject, QPointF, Qt, QUrl
         from PySide6.QtQml import QQmlComponent, QQmlEngine
         from PySide6.QtQuickControls2 import QQuickStyle
         from PySide6.QtTest import QTest
@@ -16044,10 +16151,10 @@ ApplicationWindow {
                 QTest.qWait(50)
                 self.assertEqual(find("dutyDateField").property("text"), "2026/10/30")
                 notification = find("dutyNotificationCheck")
-                date_field, next_date = find("dutyDateField"), find("dutyNextDateButton")
+                date_field = find("dutyDateField")
                 self.assertEqual(notification.property("text"), "發送截圖")
-                self.assertEqual(notification.parentItem(), date_field.parentItem())
-                self.assertGreaterEqual(notification.x(), next_date.x() + next_date.width())
+                self.assertLessEqual(notification.mapToScene(QPointF(0, notification.height())).y(),
+                                     date_field.mapToScene(QPointF()).y())
                 self.assertLessEqual(notification.x() + notification.width(), notification.parentItem().width())
                 self.assertGreaterEqual(notification.width(), notification.implicitWidth())
                 click("dutyPersonnelDeductionAddButton")
@@ -18276,10 +18383,10 @@ ApplicationWindow {
             PACKAGE_ROOT / "qt_app" / "qml" / "pages" / "DutySheetToolPanel.qml"
         ).read_text(encoding="utf-8")
         self.assertIn('id: dutyVehicleButtons', duty_sheet_panel)
-        duty_vehicle_buttons = duty_sheet_panel[
-            duty_sheet_panel.index('id: dutyVehicleButtons'):
-        ]
-        self.assertEqual(duty_vehicle_buttons.count("Layout.preferredWidth: 0"), 2)
+        duty_vehicle_buttons = duty_sheet_panel.split("id: dutyVehicleButtons", 1)[1].split("GridLayout {", 1)[0]
+        self.assertIn("主力車設定", duty_vehicle_buttons)
+        self.assertIn("dutyVehicleAddButton", duty_vehicle_buttons)
+        self.assertIn("dutyVehicleRemoveButton", duty_vehicle_buttons)
         self.assertIn("Layout.fillWidth: true", duty_sheet_panel)
         rest_time_panel = (
             PACKAGE_ROOT / "qt_app" / "qml" / "pages" / "RestTimeToolPanel.qml"
@@ -19117,10 +19224,10 @@ ApplicationWindow {
         ):
             self.assertNotIn(unauthorized, panel)
         self.assertIn("ToolPanelHeader {", panel)
-        settings, completion = panel.split('objectName: "dutySheetStatusBar"', 1)
-        self.assertEqual(settings.count("ToolFormCard {"), 4)
-        self.assertIn('objectName: "brigadeFormHistoryCard"', settings)
-        self.assertEqual(completion.count("ToolFormCard {"), 1)
+        settings, completion = panel.split('objectName: "dutySheetCompletionCard"', 1)
+        self.assertEqual(panel.count("ToolFormCard {"), 4)
+        self.assertNotIn('objectName: "brigadeFormHistoryCard"', panel)
+        self.assertIn('objectName: "brigadeFormHistoryButton"', panel)
         self.assertLess(completion.index('text: "群組回報"'), completion.index('objectName: "dutySheetRunButton"'))
         self.assertLess(panel.index('text: "來源檔案及日期設定"'), panel.index('text: "主力車設定"'))
         self.assertLess(panel.index('text: "主力車設定"'), panel.index('text: "扣除人力情形"'))
@@ -33952,11 +34059,20 @@ if return_code != 0 or loaded:
                     panel = root.findChild(QObject, panel_name)
                     self.assertIsNotNone(panel)
                     self.assertTrue(panel.property("visible"))
-                    self.assertEqual(root.width(), 964)
-                    self.assertEqual(
-                        (panel.x(), panel.y(), panel.width(), panel.height()),
-                    (550, 34, 400, 824),
-                    )
+                    if panel_name == "dutySheetDialog":
+                        work_area = root.screen().availableGeometry()
+                        side_by_side = work_area.width() >= 964
+                        sheet_width = min(1284 if side_by_side else 748, work_area.width())
+                        self.assertEqual(root.width(), sheet_width)
+                        self.assertEqual(panel.x(), 550 if side_by_side else 14)
+                        self.assertEqual(panel.x() + panel.width(), sheet_width - 14)
+                        self.assertEqual(panel.height(), min(872, work_area.height()) - 48)
+                    else:
+                        self.assertEqual(root.width(), 964)
+                        self.assertEqual(
+                            (panel.x(), panel.y(), panel.width(), panel.height()),
+                            (550, 34, 400, 824),
+                        )
                     self.assertEqual(main_content_host.width(), duty_main_width)
                     self.assertTrue(QMetaObject.invokeMethod(panel, "close", Qt.DirectConnection))
                     QTest.qWait(180)
@@ -34047,10 +34163,7 @@ if return_code != 0 or loaded:
                         wait_for(control_name).height(),
                         duty_workbook_browse.height(),
                     )
-                self.assertLess(
-                    wait_for("dutySheetStatusBar").y(),
-                    wait_for("dutySheetRunButton").y(),
-                )
+                self.assertLessEqual(wait_for("dutySheetStatusBar").y(), wait_for("dutySheetRunButton").y())
                 duty_run_button = wait_for("dutySheetRunButton")
                 self.assertLessEqual(
                     duty_run_button.mapToScene(QPointF(0, duty_run_button.height())).y(),
@@ -34109,9 +34222,12 @@ if return_code != 0 or loaded:
                 wait_until(
                     lambda: not duty_confirmation.property("visible")
                     and root.findChild(QObject, "dutySheetDialog").property("visible")
-                    and root.width() == 964,
+                    and root.width() == sheet_width,
                     "勤務表完成後側邊面板不應收合",
                 )
+                if not side_by_side:
+                    click(wait_for_visible("toolPanelBackButton"))
+                    wait_until(lambda: main_content_host.isVisible(), "點擊返回後應顯示值班主頁")
                 self.assertEqual(daily_completion_label.property("text"), "已完成 1 / 2")
                 self.assertFalse(duty_quick_button.property("statusLightOn"))
                 self.assertTrue(daily_vehicle_quick_button.property("statusLightOn"))

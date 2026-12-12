@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -8,6 +10,12 @@ ToolSidePanel {
     id: dutySheetDialog
     required property var controller
     property alias workbookPath: dutyWorkbookField.text
+    readonly property bool wideLayout: width >= 600
+    readonly property bool compactLayout: height < 790
+    readonly property int cardPadding: compactLayout ? 6 : 12
+    readonly property int fieldSpacing: compactLayout ? 4 : 8
+    topPadding: compactLayout ? 8 : 14
+    bottomPadding: topPadding
     property string personnelDeductionEditingId: ""
     signal browseWorkbookRequested
     objectName: "dutySheetDialog"
@@ -46,21 +54,77 @@ ToolSidePanel {
     }
 
     AppleDialog {
-        id: brigadeReportedDialog
-        objectName: "brigadeReportedDialog"
+        id: brigadeFormHistoryDialog
+        objectName: "brigadeFormHistoryDialog"
         parent: dutySheetDialog.hostWindow.contentItem
         anchors.centerIn: parent
-        width: Math.min(window.width - 72, 440)
-        modal: true
-        property string recordId: ""
-        title: "確認已自行送出"
-        standardButtons: Dialog.Yes | Dialog.No
-        acceptText: "記錄已送出"
-        onAccepted: dutySheetDialog.controller.markBrigadeFormReported(recordId)
-        contentItem: Label {
-            text: "請確認你已在 Google 表單核對並按下提交。此處僅記錄人員回報，無法代替 Google 的送出確認。"
-            color: window.ink
-            wrapMode: Text.Wrap
+        width: Math.min(window.width - 72, 520)
+        title: "表單紀錄"
+        standardButtons: Dialog.Close
+
+        contentItem: ScrollView {
+            id: brigadeFormHistoryScroll
+            implicitHeight: Math.min(brigadeFormHistoryContent.implicitHeight,
+                                     dutySheetDialog.hostWindow.height - 180)
+            contentWidth: availableWidth
+            clip: true
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+            ColumnLayout {
+                id: brigadeFormHistoryContent
+                width: brigadeFormHistoryScroll.availableWidth
+                spacing: 8
+
+                Label {
+                    objectName: "brigadeFormStatusText"
+                    Layout.fillWidth: true
+                    visible: text.length > 0
+                    text: dutySheetDialog.controller.brigadeFormStatus
+                    textFormat: Text.PlainText
+                    color: window.ink
+                    wrapMode: Text.Wrap
+                }
+                Label {
+                    objectName: "brigadeFormDetailsText"
+                    Layout.fillWidth: true
+                    visible: text.length > 0
+                    text: dutySheetDialog.controller.brigadeFormDetails
+                    textFormat: Text.PlainText
+                    color: window.muted
+                    wrapMode: Text.WrapAnywhere
+                }
+                Repeater {
+                    objectName: "brigadeFormHistoryRepeater"
+                    model: dutySheetDialog.controller.brigadeFormHistory
+                    ColumnLayout {
+                        id: brigadeHistoryRow
+                        required property var modelData
+                        required property int index
+                        objectName: "brigadeFormHistoryRow_" + index
+                        Layout.fillWidth: true
+                        spacing: 4
+                        Rectangle {
+                            Layout.fillWidth: true
+                            implicitHeight: Design.borderWidth
+                            color: Design.divider
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: brigadeHistoryRow.modelData.target_date + " · " + brigadeHistoryRow.modelData.status_text
+                            textFormat: Text.PlainText
+                            color: window.ink
+                            wrapMode: Text.Wrap
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: brigadeHistoryRow.modelData.recorded_at.replace("T", " ").slice(0, 16)
+                            textFormat: Text.PlainText
+                            color: window.muted
+                            wrapMode: Text.Wrap
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -378,6 +442,8 @@ ToolSidePanel {
     }
 
     contentItem: ToolPanelContent {
+        spacing: dutySheetDialog.compactLayout ? 6 : 10
+
         ToolPanelHeader {
             text: "勤務表登打"
             canClose: dutySheetDialog.canClose
@@ -400,22 +466,34 @@ ToolSidePanel {
 
             ColumnLayout {
                 width: dutySheetSettingsScroll.availableWidth
-                spacing: 10
+                spacing: dutySheetDialog.compactLayout ? 6 : 10
 
                 ToolFormCard {
+                    verticalPadding: dutySheetDialog.cardPadding
                     contentItem: ColumnLayout {
-                        spacing: 8
+                        spacing: dutySheetDialog.fieldSpacing
 
-                        ToolSectionTitle {
-                            text: "來源檔案及日期設定"
+                        RowLayout {
+                            ToolSectionTitle {
+                                text: "來源檔案及日期設定"
+                            }
+                            AppleCheckBox {
+                                id: dutyNotificationCheck
+                                objectName: "dutyNotificationCheck"
+                                text: "發送截圖"
+                                checked: dutySheetDialog.controller.notificationEnabled
+                                enabled: !dutySheetDialog.controller.isRunning
+                                onToggled: dutySheetDialog.controller.setNotificationEnabled(checked)
+                            }
                         }
                         GridLayout {
                             Layout.fillWidth: true
-                            columns: 3
-                            rowSpacing: 8
+                            columns: dutySheetDialog.wideLayout ? 6 : 3
+                            rowSpacing: dutySheetDialog.fieldSpacing
                             columnSpacing: 8
 
                             ToolFieldLabel {
+                                Layout.preferredWidth: 38
                                 text: "Excel"
                             }
                             AppleTextField {
@@ -434,18 +512,27 @@ ToolSidePanel {
                             }
 
                             ToolFieldLabel {
+                                Layout.preferredWidth: 34
                                 text: "日期"
                             }
                             RowLayout {
-                                Layout.fillWidth: true
+                                Layout.fillWidth: !dutySheetDialog.wideLayout
                                 Layout.columnSpan: 2
                                 spacing: 4
 
+                                ToolDateStepButton {
+                                    objectName: "dutyPreviousDateButton"
+                                    text: "<"
+                                    enabled: !dutySheetDialog.controller.isRunning
+                                             && !dutySheetDialog.hostWindow.backend.readOnlyAcceptance
+                                    onClicked: dutyDateField.text = window.shiftSlashDate(dutyDateField.text, -1)
+                                }
                                 AppleTextField {
                                     id: dutyDateField
                                     objectName: "dutyDateField"
                                     compact: true
                                     Layout.preferredWidth: Design.toolDateFieldWidth
+                                    horizontalAlignment: Text.AlignHCenter
                                     text: dutySheetDialog.controller.targetDate
                                     onTextChanged: {
                                         if (!dutySheetDialog.personnelDeductionEditingId) {
@@ -460,29 +547,11 @@ ToolSidePanel {
                                     }
                                 }
                                 ToolDateStepButton {
-                                    objectName: "dutyPreviousDateButton"
-                                    text: "<"
-                                    enabled: !dutySheetDialog.controller.isRunning
-                                             && !dutySheetDialog.hostWindow.backend.readOnlyAcceptance
-                                    onClicked: dutyDateField.text = window.shiftSlashDate(dutyDateField.text, -1)
-                                }
-                                ToolDateStepButton {
                                     objectName: "dutyNextDateButton"
                                     text: ">"
                                     enabled: !dutySheetDialog.controller.isRunning
                                              && !dutySheetDialog.hostWindow.backend.readOnlyAcceptance
                                     onClicked: dutyDateField.text = window.shiftSlashDate(dutyDateField.text, 1)
-                                }
-                                AppleCheckBox {
-                                    id: dutyNotificationCheck
-                                    objectName: "dutyNotificationCheck"
-                                    text: "發送截圖"
-                                    checked: dutySheetDialog.controller.notificationEnabled
-                                    enabled: !dutySheetDialog.controller.isRunning
-                                    onToggled: dutySheetDialog.controller.setNotificationEnabled(checked)
-                                }
-                                Item {
-                                    Layout.fillWidth: true
                                 }
                             }
                         }
@@ -490,19 +559,41 @@ ToolSidePanel {
                 }
 
                 ToolFormCard {
+                    verticalPadding: dutySheetDialog.cardPadding
                     contentItem: ColumnLayout {
-                        spacing: 8
+                        spacing: dutySheetDialog.fieldSpacing
 
-                        ToolSectionTitle {
-                            text: "主力車設定"
+                        RowLayout {
+                            id: dutyVehicleButtons
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            ToolSectionTitle {
+                                text: "主力車設定"
+                            }
+                            ToolAddButton {
+                                objectName: "dutyVehicleAddButton"
+                                text: "新增車輛"
+                                enabled: !dutySheetDialog.controller.isRunning
+                                         && !dutySheetDialog.hostWindow.backend.readOnlyAcceptance
+                                onClicked: dutyVehicleAddDialog.open()
+                            }
+                            ToolRemoveButton {
+                                objectName: "dutyVehicleRemoveButton"
+                                text: "移除車輛"
+                                enabled: !dutySheetDialog.controller.isRunning
+                                         && !dutySheetDialog.hostWindow.backend.readOnlyAcceptance
+                                onClicked: dutyVehicleRemoveDialog.open()
+                            }
                         }
                         GridLayout {
                             Layout.fillWidth: true
-                            columns: 2
-                            rowSpacing: 8
+                            columns: dutySheetDialog.wideLayout ? 4 : 2
+                            rowSpacing: dutySheetDialog.fieldSpacing
                             columnSpacing: 10
 
                             ToolFieldLabel {
+                                Layout.preferredWidth: 60
                                 text: "攻擊車"
                             }
                             AppleComboBox {
@@ -510,12 +601,14 @@ ToolSidePanel {
                                 objectName: "dutyAttackCombo"
                                 compact: true
                                 Layout.fillWidth: true
+                                Layout.preferredWidth: 0
                                 editable: true
                                 enabled: !dutySheetDialog.controller.isRunning
                                 model: dutySheetDialog.controller.attackOptions
                                 currentIndex: Math.max(0, model.indexOf(dutySheetDialog.controller.attack))
                             }
                             ToolFieldLabel {
+                                Layout.preferredWidth: 60
                                 text: "中繼車"
                             }
                             AppleComboBox {
@@ -523,12 +616,14 @@ ToolSidePanel {
                                 objectName: "dutyStopCombo"
                                 compact: true
                                 Layout.fillWidth: true
+                                Layout.preferredWidth: 0
                                 editable: true
                                 enabled: !dutySheetDialog.controller.isRunning
                                 model: dutySheetDialog.controller.stopOptions
                                 currentIndex: Math.max(0, model.indexOf(dutySheetDialog.controller.stop))
                             }
                             ToolFieldLabel {
+                                Layout.preferredWidth: 60
                                 text: "救護 1 車"
                             }
                             AppleComboBox {
@@ -536,12 +631,14 @@ ToolSidePanel {
                                 objectName: "dutyAmb1Combo"
                                 compact: true
                                 Layout.fillWidth: true
+                                Layout.preferredWidth: 0
                                 editable: true
                                 enabled: !dutySheetDialog.controller.isRunning
                                 model: dutySheetDialog.controller.ambOptions
                                 currentIndex: Math.max(0, model.indexOf(dutySheetDialog.controller.amb1))
                             }
                             ToolFieldLabel {
+                                Layout.preferredWidth: 60
                                 text: "救護 2 車"
                             }
                             AppleComboBox {
@@ -549,113 +646,11 @@ ToolSidePanel {
                                 objectName: "dutyAmb2Combo"
                                 compact: true
                                 Layout.fillWidth: true
+                                Layout.preferredWidth: 0
                                 editable: true
                                 enabled: !dutySheetDialog.controller.isRunning
                                 model: dutySheetDialog.controller.ambOptions
                                 currentIndex: Math.max(0, model.indexOf(dutySheetDialog.controller.amb2))
-                            }
-                        }
-                        GridLayout {
-                            Layout.fillWidth: true
-                            columns: 2
-                            columnSpacing: 10
-
-                            Item {
-                                Layout.preferredWidth: Design.toolFieldLabelWidth
-                            }
-                            RowLayout {
-                                id: dutyVehicleButtons
-                                Layout.fillWidth: true
-                                spacing: 8
-
-                                ToolAddButton {
-                                    objectName: "dutyVehicleAddButton"
-                                    Layout.fillWidth: true
-                                    Layout.preferredWidth: 0
-                                    text: "新增車輛"
-                                    enabled: !dutySheetDialog.controller.isRunning
-                                             && !dutySheetDialog.hostWindow.backend.readOnlyAcceptance
-                                    onClicked: dutyVehicleAddDialog.open()
-                                }
-                                ToolRemoveButton {
-                                    objectName: "dutyVehicleRemoveButton"
-                                    Layout.fillWidth: true
-                                    Layout.preferredWidth: 0
-                                    text: "移除車輛"
-                                    enabled: !dutySheetDialog.controller.isRunning
-                                             && !dutySheetDialog.hostWindow.backend.readOnlyAcceptance
-                                    onClicked: dutyVehicleRemoveDialog.open()
-                                }
-                            }
-                        }
-                    }
-                }
-
-                ToolFormCard {
-                    objectName: "brigadeFormHistoryCard"
-                    contentItem: ColumnLayout {
-                        spacing: 8
-                        ToolSectionTitle { text: "大隊勤休及戰力表" }
-                        Label {
-                            objectName: "brigadeFormStatusText"
-                            Layout.fillWidth: true
-                            text: dutySheetDialog.controller.brigadeFormStatus
-                            textFormat: Text.PlainText
-                            color: window.ink
-                            wrapMode: Text.Wrap
-                        }
-                        Label {
-                            objectName: "brigadeFormDetailsText"
-                            Layout.fillWidth: true
-                            visible: text.length > 0
-                            text: dutySheetDialog.controller.brigadeFormDetails
-                            textFormat: Text.PlainText
-                            color: window.muted
-                            wrapMode: Text.WrapAnywhere
-                        }
-                        Repeater {
-                            objectName: "brigadeFormHistoryRepeater"
-                            model: dutySheetDialog.controller.brigadeFormHistory
-                            ColumnLayout {
-                                id: brigadeHistoryRow
-                                required property var modelData
-                                required property int index
-                                objectName: "brigadeFormHistoryRow_" + index
-                                Layout.fillWidth: true
-                                spacing: 4
-                                Rectangle {
-                                    Layout.fillWidth: true
-                                    implicitHeight: Design.borderWidth
-                                    color: Design.divider
-                                }
-                                Label {
-                                    Layout.fillWidth: true
-                                    text: brigadeHistoryRow.modelData.target_date + " · " + brigadeHistoryRow.modelData.status_text
-                                    textFormat: Text.PlainText
-                                    color: window.ink
-                                    wrapMode: Text.Wrap
-                                }
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    Label {
-                                        Layout.fillWidth: true
-                                        text: brigadeHistoryRow.modelData.recorded_at.replace("T", " ").slice(0, 16)
-                                        textFormat: Text.PlainText
-                                        color: window.muted
-                                        wrapMode: Text.Wrap
-                                    }
-                                    AppleButton {
-                                        objectName: "brigadeFormReportedButton_" + brigadeHistoryRow.index
-                                        visible: brigadeHistoryRow.modelData.can_report
-                                        enabled: !dutySheetDialog.hostWindow.backend.readOnlyAcceptance
-                                        implicitHeight: Design.toolSmallButtonHeight
-                                        text: "回報已送出"
-                                        onClicked: {
-                                            brigadeReportedDialog.recordId = brigadeHistoryRow.modelData.id;
-                                            brigadeReportedDialog.open();
-                                        }
-                                    }
-                                }
                             }
                         }
                     }
@@ -664,8 +659,9 @@ ToolSidePanel {
                 ToolFormCard {
                     id: dutyPersonnelDeductionCard
                     objectName: "dutyPersonnelDeductionCard"
+                    verticalPadding: dutySheetDialog.cardPadding
                     contentItem: ColumnLayout {
-                        spacing: 8
+                        spacing: dutySheetDialog.fieldSpacing
 
                         RowLayout {
                             Layout.fillWidth: true
@@ -697,7 +693,7 @@ ToolSidePanel {
                                 required property int index
                                 objectName: "dutyPersonnelDeductionRow_" + index
                                 Layout.fillWidth: true
-                                spacing: 8
+                                spacing: dutySheetDialog.fieldSpacing
 
                                 Rectangle {
                                     Layout.fillWidth: true
@@ -708,12 +704,16 @@ ToolSidePanel {
                                     Layout.fillWidth: true
                                     spacing: 8
 
-                                    ColumnLayout {
+                                    GridLayout {
                                         Layout.fillWidth: true
-                                        spacing: 4
+                                        Layout.minimumWidth: 0
+                                        columns: dutySheetDialog.wideLayout ? 2 : 1
+                                        columnSpacing: 12
+                                        rowSpacing: 4
 
                                         Label {
                                             Layout.fillWidth: true
+                                            Layout.minimumWidth: 0
                                             text: personnelDeductionRow.modelData.people.join("、")
                                                   + " · " + personnelDeductionRow.modelData.reason
                                             textFormat: Text.PlainText
@@ -722,9 +722,9 @@ ToolSidePanel {
                                             wrapMode: Text.WrapAnywhere
                                         }
                                         Label {
-                                            Layout.fillWidth: true
+                                            Layout.fillWidth: !dutySheetDialog.wideLayout
                                             text: personnelDeductionRow.modelData.start_date
-                                                  + "–" + personnelDeductionRow.modelData.end_date
+                                                  + " – " + personnelDeductionRow.modelData.end_date
                                             textFormat: Text.PlainText
                                             font.pixelSize: Design.captionSize
                                             color: window.muted
@@ -758,22 +758,38 @@ ToolSidePanel {
                 }
             }
         }
-        ToolStatusBar {
-            objectName: "dutySheetStatusBar"
-            text: dutySheetDialog.controller.statusText
-            onDetailsRequested: function(message) {
-                dutySheetDialog.hostWindow.showErrorDetails("勤務表登打錯誤", message)
-            }
-        }
         ToolFormCard {
+            objectName: "dutySheetCompletionCard"
+            verticalPadding: dutySheetDialog.cardPadding
             visible: dutySheetDialog.controller.completionReport.length > 0
                      || dutySheetDialog.controller.completionReportPending
 
-            ColumnLayout {
-                anchors.fill: parent
+            contentItem: ColumnLayout {
+                spacing: dutySheetDialog.compactLayout ? 4 : 6
 
-                ToolSectionTitle {
-                    text: "群組回報"
+                RowLayout {
+                    Layout.fillWidth: true
+                    ToolSectionTitle {
+                        text: "群組回報"
+                        Layout.fillWidth: false
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        text: dutySheetDialog.controller.completionReportPending
+                              ? "無法確認前一日符合條件的幹部，請人工核對前一日勤務資料。"
+                              : "請幹部核對後再貼到值班台群組。"
+                        color: window.muted
+                        font.pixelSize: Design.captionSize
+                        horizontalAlignment: Text.AlignRight
+                        wrapMode: Text.Wrap
+                    }
+                    AppleButton {
+                        objectName: "copyDutySheetCompletionReport"
+                        text: "複製回報"
+                        implicitHeight: Design.toolSmallButtonHeight
+                        visible: dutySheetDialog.controller.completionReport.length > 0
+                        onClicked: dutySheetDialog.controller.copyCompletionReport()
+                    }
                 }
 
                 Label {
@@ -787,35 +803,42 @@ ToolSidePanel {
                     visible: text.length > 0
                 }
 
-                Label {
-                    Layout.fillWidth: true
-                    text: dutySheetDialog.controller.completionReportPending
-                          ? "無法確認前一日符合條件的幹部，請人工核對前一日勤務資料。"
-                          : "請幹部核對後再貼到值班台群組。"
-                    color: window.muted
-                    font.pixelSize: Design.captionSize
-                    wrapMode: Text.Wrap
-                }
-
-                AppleButton {
-                    objectName: "copyDutySheetCompletionReport"
-                    Layout.alignment: Qt.AlignRight
-                    text: "複製回報"
-                    visible: dutySheetDialog.controller.completionReport.length > 0
-                    onClicked: dutySheetDialog.controller.copyCompletionReport()
-                }
             }
         }
-        ToolRunButton {
-            objectName: "dutySheetRunButton"
+        GridLayout {
             Layout.fillWidth: true
-            text: dutySheetDialog.controller.isRunning ? "啟動中..." : "啟動登打"
-            enabled: !dutySheetDialog.controller.isRunning
-                     && dutySheetDialog.hostWindow.backend.sessionController.actorNo.trim().length > 0
-                     && !dutySheetDialog.hostWindow.backend.readOnlyAcceptance
-            onClicked: {
-                if (!dutySheetDialog.hostWindow.backend.readOnlyAcceptance) {
-                    dutySheetDialog.controller.prepareRun(dutyWorkbookField.text, dutyDateField.text, dutyAttackCombo.currentText, dutyStopCombo.currentText, dutyAmb1Combo.currentText, dutyAmb2Combo.currentText, dutySheetDialog.controller.notificationEnabled)
+            columns: dutySheetDialog.wideLayout ? 3 : 2
+            columnSpacing: 8
+            rowSpacing: 8
+
+            ToolStatusBar {
+                objectName: "dutySheetStatusBar"
+                Layout.columnSpan: dutySheetDialog.wideLayout ? 1 : 2
+                Layout.minimumWidth: 0
+                Layout.preferredHeight: dutySheetDialog.wideLayout ? Design.toolRunButtonHeight : implicitHeight
+                text: dutySheetDialog.controller.statusText
+                onDetailsRequested: function(message) {
+                    dutySheetDialog.hostWindow.showErrorDetails("勤務表登打錯誤", message)
+                }
+            }
+            AppleButton {
+                objectName: "brigadeFormHistoryButton"
+                text: "表單紀錄"
+                implicitHeight: Design.toolRunButtonHeight
+                onClicked: brigadeFormHistoryDialog.open()
+            }
+            ToolRunButton {
+                objectName: "dutySheetRunButton"
+                Layout.fillWidth: !dutySheetDialog.wideLayout
+                Layout.preferredWidth: 170
+                text: dutySheetDialog.controller.isRunning ? "啟動中..." : "啟動登打"
+                enabled: !dutySheetDialog.controller.isRunning
+                         && dutySheetDialog.hostWindow.backend.sessionController.actorNo.trim().length > 0
+                         && !dutySheetDialog.hostWindow.backend.readOnlyAcceptance
+                onClicked: {
+                    if (!dutySheetDialog.hostWindow.backend.readOnlyAcceptance) {
+                        dutySheetDialog.controller.prepareRun(dutyWorkbookField.text, dutyDateField.text, dutyAttackCombo.currentText, dutyStopCombo.currentText, dutyAmb1Combo.currentText, dutyAmb2Combo.currentText, dutySheetDialog.controller.notificationEnabled)
+                    }
                 }
             }
         }

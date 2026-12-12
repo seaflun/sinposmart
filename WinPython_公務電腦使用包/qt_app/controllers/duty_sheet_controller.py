@@ -95,7 +95,7 @@ class DutySheetController(QObject):
         self._brigade_window_rects: dict[str, tuple[int, int, int, int] | None] = {}
         self._brigade_run_previews: dict[int, tuple[str, Future]] = {}
         self._run_form_left_rect: tuple[int, int, int, int] | None = None
-        self._brigade_form_status = "尚無大隊表單紀錄。"
+        self._brigade_form_status = ""
         self._brigade_form_details = ""
         self._brigade_form_history: list[dict] = []
         self._shutdown_admission = False
@@ -180,7 +180,7 @@ class DutySheetController(QObject):
 
     @Property(str, notify=stateChanged)
     def brigadeFormStatus(self) -> str:
-        return self._brigade_form_status
+        return self._brigade_form_status or ("" if self._brigade_form_history else "尚無大隊表單紀錄。")
 
     @Property(str, notify=stateChanged)
     def brigadeFormDetails(self) -> str:
@@ -569,28 +569,10 @@ class DutySheetController(QObject):
                     text = "視窗已中斷，送出狀態未確認"
                 elif row["status"] == "queued" and not queued:
                     text = "程式已重啟，表單尚未開啟"
-                history.append({**row, "status_text": text, "can_report": row["status"] in ("pending", "unknown")})
+                history.append({**row, "status_text": text})
             self._brigade_form_history = history
         except (DutySheetValidationError, KeyError, TypeError):
             self._brigade_form_status = "大隊表單紀錄無法讀取，請確認共用資料夾。"
-
-    @Slot(str, result=bool)
-    def markBrigadeFormReported(self, record_id: str) -> bool:
-        if self._read_only_acceptance or self._shutdown_admission:
-            return False
-        row = next((item for item in self._brigade_form_history if item["id"] == record_id), None)
-        if not row or not row["can_report"]:
-            return False
-        try:
-            self._service.record_brigade_form_event(record_id, row["target_date"], "reported")
-            self._refresh_brigade_form_history()
-        except DutySheetValidationError as exc:
-            self._brigade_form_status = str(exc)
-            self.stateChanged.emit()
-            return False
-        self._brigade_form_status = "已記錄人員自行回報送出。"
-        self.stateChanged.emit()
-        return True
 
     def _set_brigade_form_details(self, draft: dict) -> None:
         comparisons = draft.get("comparisons", [])

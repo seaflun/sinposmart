@@ -4886,6 +4886,81 @@ try {
             field.clear.assert_not_called()
             field.send_keys.assert_not_called()
 
+    def test_duty_sheet_recalculates_known_vba_role_counts_in_the_copy(self) -> None:
+        from io import BytesIO
+        from types import SimpleNamespace
+
+        module = legacy_duty_sheet_module()
+        role_edge = 'MATCH("最低人數",$5:$5,0)'
+        role_args = f'E6:INDEX(6:6,{role_edge}-1),$AM$6:INDEX($AM:$AM,{role_edge})'
+        original_formula = (
+            f'=IF(C6="","",CountDutyByRole({role_args},"幹部")&"+"'
+            f'&CountDutyByRole({role_args},"隊員"))'
+        )
+        other_formula = '=CountDutyByRole(E7:M7,AM6:AM14,"幹部")'
+        recognized = SimpleNamespace(Formula=original_formula)
+        other = SimpleNamespace(Formula=other_formula)
+        worksheet = mock.Mock()
+        worksheet.Range.side_effect = {
+            "AH6:AH36": SimpleNamespace(Formula=((original_formula,), (other_formula,), *((None,),) * 29)),
+            "AM6:AM14": SimpleNamespace(Value2=(
+                (" 幹部 ",), ("幹部",), ("隊員",), (" 隊員 ",), ("實習生",), (None,), ("司機",), ("幹部",), ("隊員",),
+            )),
+            "E6:M6": SimpleNamespace(Value2=((None, "請假", "", " ", None, "", "", 0, "休假"),)),
+            "AH6": recognized,
+            "AH7": other,
+        }.__getitem__
+        worksheet.Evaluate.side_effect = {
+            role_edge: 14,
+            "SUMPRODUCT(--ISERROR(AM6:AM14))": 0,
+            "SUMPRODUCT(--ISERROR(E6:M6))": 0,
+        }.__getitem__
+        workbook = mock.Mock()
+        workbook.Worksheets.return_value = worksheet
+        excel = mock.Mock()
+        excel.Workbooks.Open.return_value = workbook
+        calculation_state = mock.PropertyMock(side_effect=(1, 0, 1, 0))
+        type(excel).CalculationState = calculation_state
+        pythoncom = SimpleNamespace(
+            CoInitialize=mock.Mock(), CoUninitialize=mock.Mock(), PumpWaitingMessages=mock.Mock(), com_error=RuntimeError,
+        )
+        client = SimpleNamespace(DispatchEx=mock.Mock(return_value=excel))
+
+        def save_calculation(destination):
+            values = module.openpyxl.Workbook()
+            values.active.title = "輪休基準表"
+            values.active["AH6"] = "1+3" if recognized.Formula == '=IF(C6="","","1+3")' else "#NAME?"
+            values.save(destination)
+            values.close()
+
+        workbook.SaveCopyAs.side_effect = save_calculation
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "duty.xlsx"
+            source = module.openpyxl.Workbook()
+            source.active.title = "輪休基準表"
+            source.active["AH6"] = original_formula
+            source.save(path)
+            source.close()
+            original = path.read_bytes()
+            with (
+                mock.patch.dict(sys.modules, {"pythoncom": pythoncom, "win32com": SimpleNamespace(client=client),
+                                              "win32com.client": client}),
+                mock.patch.object(module.time, "sleep"),
+            ):
+                calculated = module.recalculate_duty_workbook(path)
+            self.assertEqual(path.read_bytes(), original)
+
+        snapshot = module.openpyxl.load_workbook(BytesIO(calculated), data_only=True)
+        try:
+            self.assertEqual(snapshot["輪休基準表"]["AH6"].value, "1+3")
+        finally:
+            snapshot.close()
+        self.assertEqual(other.Formula, other_formula)
+        self.assertEqual(excel.AutomationSecurity, 3)
+        self.assertEqual(excel.CalculateFullRebuild.call_count, 2)
+        self.assertEqual(calculation_state.call_count, 4)
+        workbook.Close.assert_called_once_with(SaveChanges=False)
+
     def test_duty_sheet_reports_invalid_saved_formula_results_before_checking_assignments(self) -> None:
         module = legacy_duty_sheet_module()
         workbook = module.openpyxl.Workbook()
@@ -9863,16 +9938,20 @@ process.stdout.write(JSON.stringify(result));
             with self.subTest(rows=rows), self.assertRaisesRegex(RuntimeError, "附記.*未執行登打"):
                 self._resolve_dom(rows)
 
-    def _automation_preflight(self, resolver, *, workbook_leader=False):
+    def _automation_preflight(self, resolver, *, workbook_leader=False, commander_number="04"):
         module, workbook, sheet = self._sheet()
         sheet.title = "1號"
         for column, value in {3: "20", 6: "16,28", 11: "8,9", 14: "2"}.items():
             sheet.cell(10, column, value)
         on_duty = ["2", "8", "9", "16", "20", "28"]
         if workbook_leader:
-            sheet["AZ19"], sheet["BB19"] = "指揮官", 2
-            sheet["AZ20"], sheet["BB20"] = "帶隊官", 4
-            sheet["C34"] = "代理主管：04"
+            sheet["BF8"], sheet["BG8"] = "班別", "番號"
+            sheet["BE22"] = "指揮官"
+            sheet["BF22"] = "K" if commander_number is not None else None
+            sheet["BG22"] = commander_number
+            sheet["BE23"], sheet["BF23"], sheet["BG23"] = "帶隊官", "L", 2
+            sheet["BC11"], sheet["BD11"], sheet["BE11"] = "12-14", "K", "02"
+            sheet["C34"] = "代理主管：05"
             sheet["N10"] = 5
             sheet["B33"], sheet["C33"], sheet["N33"] = "07-08", 4, 2
             sheet["F33"], sheet["K33"] = "16,28", "8,9"
@@ -9932,10 +10011,15 @@ process.stdout.write(JSON.stringify(result));
 
     def test_annotation_form_uses_the_same_daily_commander_as_the_website(self):
         field = {"field_id": "_areMEMO", "frame_path": [0]}
-        calls, error, _driver = self._automation_preflight([field, field], workbook_leader=True)
-        error.assert_called_once_with("offline-stop-before-save")
-        self.assertEqual(calls.config.call_args.args[3], 2)
-        self.assertEqual(calls.fill.call_args.args[1]["_areMEMO"], "當日帶隊官：02\n當日扣除人力狀況：22(TP訓)")
+        for commander_number, expected, annotation in (("04", 4, "04"), (None, "", "待確認")):
+            with self.subTest(commander_number=commander_number):
+                calls, error, _driver = self._automation_preflight(
+                    [field, field], workbook_leader=True, commander_number=commander_number,
+                )
+                error.assert_called_once_with("offline-stop-before-save")
+                self.assertEqual(calls.config.call_args.args[3], expected)
+                self.assertEqual(calls.fill.call_args.args[1]["_areMEMO"],
+                                 f"當日帶隊官：{annotation}\n當日扣除人力狀況：22(TP訓)")
 
 
 class DutyAmbulanceSplitTests(unittest.TestCase):

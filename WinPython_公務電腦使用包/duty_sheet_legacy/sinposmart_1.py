@@ -29,6 +29,7 @@ if str(PACKAGE_DIR) not in sys.path:
     sys.path.insert(0, str(PACKAGE_DIR))
 
 from app_core.diagnostics_service import sanitize_diagnostic_value
+from app_core.duty_sheet_service import daily_commander_from_role_summary
 from duty_rehearsal import (
     build_driver,
     login as shared_duty_login,
@@ -607,6 +608,63 @@ class DutyWorkbookRecalculationError(RuntimeError):
     """A source issue that can be explained without exposing raw Excel errors."""
 
 
+def restore_duty_role_counts_in_copy(roster):
+    """Use the known CountDutyByRole rule with values from the recalculated roster."""
+    find_boundary = 'MATCH("最低人數",$5:$5,0)'
+    matching_rows = []
+    for row, (formula,) in enumerate(roster.Range("AH6:AH36").Formula, start=6):
+        if not isinstance(formula, str):
+            continue
+        ranges = f'E{row}:INDEX({row}:{row},{find_boundary}-1),$AM$6:INDEX($AM:$AM,{find_boundary})'
+        original = (
+            f'=IF(C{row}="","",CountDutyByRole({ranges},"幹部")&"+"'
+            f'&CountDutyByRole({ranges},"隊員"))'
+        )
+        if formula.strip().casefold().replace("@countdutybyrole(", "countdutybyrole(") == original.casefold():
+            matching_rows.append(row)
+    if not matching_rows:
+        return False
+
+    boundary = roster.Evaluate(find_boundary)
+    if not isinstance(boundary, (int, float)) or not 5 < boundary <= 16384:
+        return False
+    duty_end = get_column_letter(int(boundary) - 1)
+    role_range = f"AM6:AM{int(boundary)}"
+    if roster.Evaluate(f"SUMPRODUCT(--ISERROR({role_range}))") != 0:
+        return False
+    role_values = roster.Range(role_range).Value2
+    if not isinstance(role_values, tuple):
+        role_values = ((role_values,),)
+    roles = [str(value).strip(" ") if value is not None else "" for value, in role_values]
+
+    changed = False
+    for row in matching_rows:
+        duty_range = f"E{row}:{duty_end}{row}"
+        if roster.Evaluate(f"SUMPRODUCT(--ISERROR({duty_range}))") != 0:
+            continue
+        duty_values = roster.Range(duty_range).Value2
+        duty_values = duty_values[0] if isinstance(duty_values, tuple) else (duty_values,)
+        on_duty_roles = [
+            role for duty, role in zip(duty_values, roles, strict=True)
+            if duty is None or (isinstance(duty, str) and not duty.strip(" "))
+        ]
+        cadres = on_duty_roles.count("幹部")
+        crew = sum(role not in {"", "幹部", "實習生"} for role in on_duty_roles)
+        roster.Range(f"AH{row}").Formula = f'=IF(C{row}="","","{cadres}+{crew}")'
+        changed = True
+    return changed
+
+
+def calculate_and_wait_for_excel(excel, pump_messages):
+    excel.CalculateFullRebuild()
+    deadline = time.monotonic() + 60
+    while excel.CalculationState != 0:  # xlDone
+        if time.monotonic() >= deadline:
+            raise DutyWorkbookRecalculationError("Excel 計算尚未完成，請稍後再登打勤務表。")
+        pump_messages()
+        time.sleep(0.1)
+
+
 def recalculate_duty_workbook(excel_path):
     """Calculate a local copy with desktop Excel and return its saved values."""
     import pythoncom
@@ -639,7 +697,13 @@ def recalculate_duty_workbook(excel_path):
             workbook = excel.Workbooks.Open(
                 str(source_copy), UpdateLinks=0, ReadOnly=True, IgnoreReadOnlyRecommended=True, AddToMru=False
             )
-            excel.CalculateFullRebuild()
+            calculate_and_wait_for_excel(excel, pythoncom.PumpWaitingMessages)
+            try:
+                roster = workbook.Worksheets("輪休基準表")
+            except pythoncom.com_error:
+                roster = None
+            if roster is not None and restore_duty_role_counts_in_copy(roster):
+                calculate_and_wait_for_excel(excel, pythoncom.PumpWaitingMessages)
             workbook.SaveCopyAs(str(calculated_copy))
             calculated = calculated_copy.read_bytes()
         finally:
@@ -2727,7 +2791,9 @@ def start_automation(
             slot = str(sheet.cell(row=r, column=ex_map["時間"]).value or "").strip()
             blank_commander_slots.append(slot or f"第 {r} 列")
         cmd_all.extend(int(number) for number in commanders if 1 <= int(number) <= 5)
-    daily_commander = min(cmd_all) if cmd_all else ""
+    daily_commander = daily_commander_from_role_summary(sheet, normal_on_duty)
+    if daily_commander is None:
+        daily_commander = min(cmd_all) if cmd_all else ""
 
     out_names, out_excel_cols = [], []
     for c in range(ex_map["值班"] + 1, ex_map["休息_Excel"]):

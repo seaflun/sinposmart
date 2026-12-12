@@ -212,8 +212,10 @@ class ScheduleRepository:
             elif title.strip() == "分隊長":
                 station_chiefs.append((number, f"分隊長{name.strip()}"))
         candidates = squad_leaders or station_chiefs
-        if squad_leaders and not station_chiefs:
-            candidates = [leader for leader in squad_leaders if commanders is not None and leader[0] not in commanders]
+        if len(squad_leaders) > 1 and not station_chiefs:
+            if commanders is None:
+                return ""
+            candidates = [leader for leader in squad_leaders if leader[0] not in commanders]
         return min(candidates)[1] if candidates else ""
 
     def current_duty_identity(self, now: datetime | None = None) -> dict | None:
