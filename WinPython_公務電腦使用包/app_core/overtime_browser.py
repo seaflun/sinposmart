@@ -1,5 +1,8 @@
 """Read-only duty and personal attendance adapters for the duty desktop."""
 import calendar
+import ctypes
+from ctypes import wintypes
+import subprocess
 from collections import defaultdict
 from datetime import datetime
 import json
@@ -7,10 +10,152 @@ from pathlib import Path
 import re
 from urllib.parse import urlsplit
 
+from selenium import webdriver
+from selenium.webdriver.chrome.service import Service as ChromeService
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import Select, WebDriverWait
 
 from app_core.overtime import Person
+
+
+# Match the rescue Worker's Windows service (ambulance_bot/chrome_startup.py).
+# Keep it in the duty package; never import executable code from a heartbeat path.
+class _StartupInfo(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("lpReserved", wintypes.LPWSTR), ("lpDesktop", wintypes.LPWSTR), ("lpTitle", wintypes.LPWSTR),
+        ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
+        ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD),
+        ("dwXCountChars", wintypes.DWORD), ("dwYCountChars", wintypes.DWORD),
+        ("dwFillAttribute", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+        ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD),
+        ("lpReserved2", ctypes.c_void_p),
+        ("hStdInput", wintypes.HANDLE), ("hStdOutput", wintypes.HANDLE), ("hStdError", wintypes.HANDLE),
+    ]
+
+
+class _ProcessInformation(ctypes.Structure):
+    _fields_ = [
+        ("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
+        ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD),
+    ]
+
+
+class _DesktopProcess:
+    """The process operations Selenium's Windows Service uses on ChromeDriver."""
+
+    stdin = stdout = stderr = None
+
+    def __init__(self, args: list[str], desktop: str):
+        import _winapi
+
+        create_process = ctypes.WinDLL("kernel32", use_last_error=True).CreateProcessW
+        create_process.argtypes = (
+            wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
+            wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
+            ctypes.POINTER(_StartupInfo), ctypes.POINTER(_ProcessInformation),
+        )
+        create_process.restype = wintypes.BOOL
+        startup = _StartupInfo(cb=ctypes.sizeof(_StartupInfo), lpDesktop=desktop)
+        process = _ProcessInformation()
+        command_line = ctypes.create_unicode_buffer(subprocess.list2cmdline(args))
+        if not create_process(
+            args[0], command_line, None, None, False, subprocess.CREATE_NO_WINDOW,
+            None, None, ctypes.byref(startup), ctypes.byref(process),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        _winapi.CloseHandle(process.hThread)
+        self._winapi = _winapi
+        self._handle = process.hProcess
+        self._exit_code: int | None = None
+        self.args = args
+        self.pid = process.dwProcessId
+
+    def poll(self) -> int | None:
+        try:
+            return self.wait(0)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self._handle is not None:
+            infinite = self._winapi.INFINITE
+            millis = infinite if timeout is None else min(max(0, int(timeout * 1000)), infinite - 1)
+            if self._winapi.WaitForSingleObject(self._handle, millis) == self._winapi.WAIT_TIMEOUT:
+                raise subprocess.TimeoutExpired(self.args, timeout)
+            self._exit_code = self._winapi.GetExitCodeProcess(self._handle)
+            self._winapi.CloseHandle(self._handle)
+            self._handle = None
+        return self._exit_code
+
+    def terminate(self) -> None:
+        if self.poll() is None:
+            try:
+                self._winapi.TerminateProcess(self._handle, 1)
+            except OSError:
+                if self.poll() is None:
+                    raise
+
+    kill = terminate
+
+
+class _BackgroundChromeService(ChromeService):
+    def __init__(self) -> None:
+        self.process = None
+        self._desktop = None
+        self._close_desktop = None
+        super().__init__()
+
+    def _start_process(self, path: str) -> None:
+        import uuid
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        create_desktop = user32.CreateDesktopW
+        create_desktop.argtypes = (
+            wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p,
+            wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        )
+        create_desktop.restype = wintypes.HANDLE
+        self._close_desktop = user32.CloseDesktop
+        self._close_desktop.argtypes = (wintypes.HANDLE,)
+        self._close_desktop.restype = wintypes.BOOL
+        name = "SinpoSmartWorker-" + uuid.uuid4().hex
+        # DESKTOP_CREATEWINDOW is required by CreateDesktopW. The desktop stays inactive.
+        self._desktop = create_desktop(name, None, None, 0, 0x0002, None)
+        if not self._desktop:
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.process = _DesktopProcess([path, *self.command_line_args()], name)
+
+    def stop(self) -> None:
+        try:
+            super().stop()
+        finally:
+            if self._desktop:
+                self._close_desktop(self._desktop)
+                self._desktop = None
+
+
+def background_driver():
+    """ChromeDriver and Chrome stay on an inactive desktop even during startup."""
+    options = webdriver.ChromeOptions()
+    for flag in ("--headless=new", "--no-first-run", "--no-default-browser-check",
+                 "--disable-popup-blocking", "--window-size=1280,900",
+                 "--disable-backgrounding-occluded-windows", "--disable-background-timer-throttling",
+                 "--disable-renderer-backgrounding"):
+        options.add_argument(flag)
+    service = _BackgroundChromeService()
+    try:
+        driver = webdriver.Chrome(service=service, options=options)
+    except BaseException:
+        service.stop()
+        raise
+    try:
+        driver.set_page_load_timeout(45)
+        driver.set_script_timeout(45)
+        return driver
+    except BaseException:
+        driver.quit()
+        raise
 
 
 def parse_base(rows, days):
@@ -121,8 +266,8 @@ def query_statistics(driver, people, year, month):
 
 def collect(year, month, credentials, path, progress, cancelled):
     import rest_time_automation as rt
-    from duty_rehearsal import build_driver, login, open_ap
-    driver = build_driver(headless=True, write_diagnostics=False)
+    from duty_rehearsal import login, open_ap
+    driver = background_driver()
     try:
         if cancelled():
             return []
@@ -283,12 +428,11 @@ def open_menu(browser, label, allowed, depth=0):
 
 def personal(root, name, year, month, wanted, progress, cancelled):
     """Use the duty GUI login in a separate browser for this employee only."""
-    from duty_rehearsal import build_driver
     from selenium.common.exceptions import StaleElementReferenceException
     from app_core.login_verifier import run_oa_login
     account, password = worker_login(root, name)
     prefix = f"{year+1911}-{month:02}-"
-    driver = build_driver(headless=True, write_diagnostics=False)
+    driver = background_driver()
     try:
         if cancelled():
             return {}

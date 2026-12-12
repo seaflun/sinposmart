@@ -223,11 +223,11 @@ class TestOvertime(unittest.TestCase):
         from app_core.overtime_browser import personal
         driver=Mock()
         with patch("app_core.overtime_browser.worker_login",return_value=("demo","test")), \
-                patch("duty_rehearsal.build_driver",return_value=driver) as build, \
+                patch("app_core.overtime_browser.background_driver",return_value=driver) as build, \
                 patch("app_core.login_verifier.run_oa_login",side_effect=RuntimeError("stop")) as login:
             with self.assertRaises(RuntimeError):
                 personal("sample","甲",115,11,{4},lambda message:None,lambda:False)
-            build.assert_called_once_with(headless=True,write_diagnostics=False)
+            build.assert_called_once_with()
             login.assert_called_once()
             self.assertEqual(login.call_args.args,(driver,"demo","test"))
             self.assertEqual(login.call_args.kwargs["submit_limit"],1)
@@ -237,9 +237,81 @@ class TestOvertime(unittest.TestCase):
         from unittest.mock import Mock, patch
         from qt_app.overtime_dialog import OvertimeAgent
         agent = Mock()
-        agent.enabled.return_value = False
-        with patch("qt_app.overtime_dialog.threading.Thread") as thread:
+        agent.host.readOnlyAcceptance = False
+        agent.host._operational_sync_service.heartbeat_enabled = True
+        agent.thread = None
+        with patch("qt_app.overtime_dialog.duty_worker_root", return_value=None), \
+                patch("qt_app.overtime_dialog.threading.Thread") as thread:
             OvertimeAgent.poll(agent)
             thread.assert_not_called()
-        agent.settings.value.return_value = ""
-        self.assertFalse(OvertimeAgent.enabled(agent))
+            agent.leaders.assert_not_called()
+
+    def test_desk_uses_reported_worker_path_only_in_background(self):
+        import threading
+        from unittest.mock import Mock, patch
+        from qt_app.overtime_dialog import OvertimeAgent
+        agent=Mock()
+        agent.thread=None
+        agent.host.readOnlyAcceptance=False
+        agent.host._operational_sync_service.heartbeat_enabled=True
+        agent.leaders.return_value={"甲":("demo","test")}
+        root=Path.cwd()
+        caller=threading.get_ident()
+        seen=[]
+
+        def process_one(send,auth,folder,workbook,cancelled):
+            seen.append((threading.get_ident()!=caller,folder,cancelled()))
+
+        with patch("qt_app.overtime_dialog.duty_worker_root",return_value=root), \
+                patch("qt_app.overtime_dialog.execute_one",side_effect=process_one):
+            OvertimeAgent.poll(agent)
+            agent.thread.join(3)
+            self.assertEqual(seen,[(True,root,False)])
+            agent.host.readOnlyAcceptance=True
+            OvertimeAgent.poll(agent)
+            agent.leaders.assert_called_once()
+
+    def test_only_fresh_local_duty_worker_is_eligible(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+        import json
+        from qt_app.overtime_dialog import duty_worker_root
+        now = datetime.now(timezone.utc)
+        root = Path.cwd().resolve()
+        heartbeat = dict(worker_id="sinposmart-duty-desk", package_path=str(root),
+                         observed_at=now.isoformat(), state="idle", pid=123)
+        with patch("qt_app.overtime_dialog.local_fixed_drive",return_value=True), \
+                patch.object(Path,"read_text") as read, patch.object(Path,"is_file",return_value=True):
+            read.return_value=json.dumps(heartbeat)
+            self.assertEqual(duty_worker_root(),root)
+            for override in ({"worker_id":"private"}, {"state":"stopping"}, {"pid":0},
+                             {"package_path":"relative"}, {"package_path":"//server/share"},
+                             {"observed_at":(now-timedelta(seconds=60)).isoformat()}):
+                read.return_value=json.dumps(heartbeat | override)
+                self.assertIsNone(duty_worker_root())
+            for malformed in ("[]","{","null"):
+                read.return_value=malformed
+                self.assertIsNone(duty_worker_root())
+            read.side_effect=FileNotFoundError
+            self.assertIsNone(duty_worker_root())
+
+    def test_background_driver_never_falls_back_to_visible_chrome(self):
+        from unittest.mock import patch
+        from app_core.overtime_browser import background_driver, _BackgroundChromeService
+        with patch("app_core.overtime_browser.webdriver.Chrome",side_effect=OSError("desktop")) as factory:
+            with self.assertRaises(OSError):
+                background_driver()
+            factory.assert_called_once()
+            args=factory.call_args.kwargs
+            self.assertIsInstance(args["service"],_BackgroundChromeService)
+            self.assertIn("--headless=new",args["options"].arguments)
+
+    def test_base_uses_isolated_browser_and_closes_on_failure(self):
+        from unittest.mock import Mock, patch
+        from app_core.overtime_browser import collect
+        driver=Mock()
+        with patch("app_core.overtime_browser.background_driver",return_value=driver), \
+                patch("duty_rehearsal.login",side_effect=RuntimeError("stop")):
+            with self.assertRaises(RuntimeError):
+                collect(115,11,("demo","test"),None,lambda message:None,lambda:False)
+            driver.quit.assert_called_once()

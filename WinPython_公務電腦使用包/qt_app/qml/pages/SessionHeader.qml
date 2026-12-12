@@ -76,14 +76,6 @@ ColumnLayout {
                     font.pixelSize: Design.windowTitleSize
                     font.bold: true
                 }
-                AppleButton {
-                    objectName: "overtimeReceiverSettings"
-                    text: "超勤接單設定"
-                    tone: "review"
-                    font.pixelSize: Design.captionSize
-                    visible: !sessionHeader.backend.readOnlyAcceptance && sessionHeader.backend.sessionController.isLoggedIn
-                    onClicked: sessionHeader.backend.configureOvertime()
-                }
                 SettingsButton {
                     objectName: "settingsTab"
                     visible: !sessionHeader.backend.readOnlyAcceptance

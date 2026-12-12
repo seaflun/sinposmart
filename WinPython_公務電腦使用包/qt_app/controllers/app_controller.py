@@ -503,10 +503,6 @@ class AppController(QObject):
             self._heartbeat_timer.start()
             QTimer.singleShot(0, lambda: self._pulse_gui_heartbeat(starting=True))
 
-    @Slot()
-    def configureOvertime(self) -> None:
-        self._overtime_agent.configure()
-
     def _pulse_gui_heartbeat(self, *, starting: bool = False, stopping: bool = False) -> None:
         if self._heartbeat_stopped or self._heartbeat_reporter is None:
             return

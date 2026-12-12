@@ -1,14 +1,13 @@
-"""Local duty GUI opt-in and background processing for NAS overtime requests."""
+"""Automatic duty desk discovery and background processing for NAS overtime requests."""
 from dataclasses import asdict, fields
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-import platform
+import json
+import os
 import threading
 import time
 
-from PySide6.QtCore import QObject, QSettings, QTimer
-from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox,
-                               QFileDialog, QFormLayout, QLabel, QLineEdit, QPushButton)
+from PySide6.QtCore import QObject, QTimer
 
 from app_core.overtime import Person, audit, defaults, pending_days, reports, rest_days
 
@@ -147,11 +146,43 @@ def execute_one(send, auth, root, workbook, cancelled):
     send(dict(ticket, action="done", result=result))
 
 
+def local_fixed_drive(path):
+    if os.name != "nt" or not path.is_absolute() or len(path.drive) != 2:
+        return False
+    import ctypes
+    return ctypes.windll.kernel32.GetDriveTypeW(path.anchor) == 3  # DRIVE_FIXED
+
+
+def duty_worker_root():
+    """Use the duty desk Worker heartbeat from this Windows user's local profile."""
+    local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    try:
+        if not local_fixed_drive(local):
+            return None
+        path = local / "AmbulanceReturnBot" / "worker_heartbeat.json"
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        if (not isinstance(payload, dict) or payload.get("worker_id") != "sinposmart-duty-desk"
+                or payload.get("state") != "idle" or type(payload.get("pid")) is not int
+                or payload["pid"] <= 0):
+            return None
+        observed = datetime.fromisoformat(payload["observed_at"])
+        if not -5 <= (datetime.now(timezone.utc) - observed).total_seconds() <= 45:
+            return None
+        root = Path(payload["package_path"])
+        if not root.is_absolute() or str(root).startswith(("\\\\", "//")) or not local_fixed_drive(root):
+            return None
+        root = root.resolve()
+        if local_fixed_drive(root) and (root / "worker_gui.py").is_file():
+            return root
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, OverflowError):
+        pass
+    return None
+
+
 class OvertimeAgent(QObject):
     def __init__(self, host):
         super().__init__(host)
         self.host = host
-        self.settings = QSettings("SinpoSmart", "Overtime")
         self.timer = QTimer(self)
         self.timer.setInterval(15000)
         self.timer.timeout.connect(self.poll)
@@ -177,61 +208,20 @@ class OvertimeAgent(QObject):
                     leaders[name] = auth
         return leaders
 
-    def enabled(self):
-        return self.settings.value("publicPC", "") == platform.node() and bool(platform.node())
-
-    def configure(self):
-        if self.host.readOnlyAcceptance or not self.host.sessionController.isLoggedIn:
-            return
-        dialog = QDialog()
-        dialog.setWindowTitle("超勤業務 · 公務機接單設定")
-        dialog.setMinimumWidth(480)
-        layout = QFormLayout(dialog)
-        layout.setSpacing(14)
-        enable = QCheckBox("指定這台公務機接收網站查詢")
-        enable.setChecked(self.enabled())
-        layout.addRow(enable)
-        layout.addRow("已儲存幹部", QLabel("、".join(self.leaders()) or "請更新今日名冊"))
-        folder = QLineEdit(self.settings.value("worker", ""))
-        browse = QPushButton("選擇 Worker 安裝資料夾")
-        browse.clicked.connect(lambda: folder.setText(
-            QFileDialog.getExistingDirectory(dialog, "選取含 worker_gui.py 的本機資料夾") or folder.text()))
-        layout.addRow(browse, folder)
-        hint = QLabel("使用值班台勤務表路徑。重新整理今日名冊後，請在網站選擇幹部。")
-        hint.setWordWrap(True)
-        layout.addRow(hint)
-        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Save).setText("儲存")
-        buttons.button(QDialogButtonBox.Cancel).setText("取消")
-        layout.addRow(buttons)
-        buttons.rejected.connect(dialog.reject)
-
-        def save():
-            path = folder.text().strip()
-            if enable.isChecked() and (not path or path.startswith(("//","\\\\"))
-                                       or not (Path(path)/"worker_gui.py").is_file()):
-                hint.setText("請確認幹部與公務機本機 Worker 安裝資料夾。")
-                return
-            self.stop.set()
-            self.settings.setValue("publicPC", platform.node() if enable.isChecked() else "")
-            self.settings.setValue("worker", path)
-            dialog.accept()
-        buttons.accepted.connect(save)
-        self.host.sessionController.sessionChanged.connect(dialog.reject)
-        dialog.exec()
-
     def poll(self):
         host = self.host
         service = host._operational_sync_service
-        if (not self.enabled() or host.readOnlyAcceptance or service.heartbeat_enabled is not True
+        if (host.readOnlyAcceptance or service.heartbeat_enabled is not True
                 or self.thread and self.thread.is_alive() or not host._daily_tools_idle()):
+            return
+        root = duty_worker_root()
+        if root is None:
             return
         auth = self.leaders()
         if not auth:
             return
         sheet = host._duty_sheet_controller
         path, resolver = sheet.workbookPath, sheet._service
-        root = self.settings.value("worker", "")
         stop = self.stop = threading.Event()
 
         def workbook(year, month):
