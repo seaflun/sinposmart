@@ -1,0 +1,245 @@
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "WinPython_公務電腦使用包"))
+from app_core.overtime import audit, defaults, Person, classify, quota
+
+
+class TestOvertime(unittest.TestCase):
+    def test_rules(self):
+        self.assertEqual([quota(defaults(116), n) for n in (9,10,19,20)], [1,2,2,3])
+        self.assertEqual(quota(defaults(115), None), 2)
+
+    def test_transfer(self):
+        p = Person("甲", "隊員", ["休0", "休4", "休4", "⊙", "⊙"], [""]*5)
+        p.plan = {1:2, 2:4, 3:4}
+        self.assertIn("待補", audit(p, defaults(115))[0])
+        p.moves = [(1,2,2,"出勤")]
+        self.assertIn("已補", audit(p, defaults(115))[0])
+        p.moves.append((1,3,2,"出勤"))
+        self.assertIn("無效", audit(p, defaults(115))[0])
+
+    def test_missing(self):
+        self.assertIn("待", classify(2, [], []))
+        self.assertIn("補休", classify(2, [(2,0)], []))
+        self.assertIn("超勤", classify(2, [(2,0)], [(2,"超勤加班費")]))
+        self.assertIn("待", classify(2, [(2,1)], []))
+
+    def test_extract(self):
+        from app_core.overtime_browser import parse_base, attach_stats
+        rows = [(["新坡分隊","隊員","甲","2","4"], ["休0","休4","○\n停1"]), ([], ["","","停1"])]
+        people = parse_base(rows, 3)
+        attach_stats(people, [["115/11/03","新坡分隊","隊員","甲","1","0"]],115,11)
+        self.assertEqual(people[0].stats, {3:[(1,0)]})
+        with self.assertRaises(ValueError):
+            parse_base(rows[:1], 3)
+        with self.assertRaises(ValueError):
+            attach_stats(people, [["115/12/03","新坡分隊","隊員","甲","1","1"]],115,11)
+
+    def test_own_row(self):
+        from app_core.overtime_browser import approved
+        period = "2026-11-09 08:00 ~ 2026-11-09 11:00"
+        rows = [["新坡分隊","隊員",name,"",period,"3","3","火警",use]
+                for name,use in [("乙","補休"),("甲","超勤加班費")]]
+        self.assertEqual(approved(rows, "甲", "2026-11-09"), [(3,"超勤加班費","08:00–11:00","火警")])
+        self.assertEqual(approved(rows, "丙", "2026-11-09"), [])
+
+    def test_no_double_spend_or_plan_only_credit(self):
+        from app_core.overtime import rest_days
+        p = Person("甲","隊員",["休0","休4","休2"], [""]*3)
+        p.plan = {1:2, 2:4, 3:4}
+        gaps, capacity, notes = rest_days(p, defaults(115))
+        self.assertEqual(gaps, {1:2})
+        self.assertEqual(capacity, {2:2})
+        self.assertIn("原排4", notes[3])
+        p.moves = [(1,2,2,"火警")]
+        self.assertIn("無效", audit(p, defaults(115))[0])
+
+    def test_exceptions(self):
+        from app_core.overtime import pending_days, reports
+        p = Person("甲","隊員",["○\n停1","○\n停2","休2"],["停1","停2","公10"])
+        p.stats = {2:[(2,0)]}
+        self.assertEqual(pending_days(p), {1})
+        p.approvals[2] = [(2,"超勤加班費","08–10","會議")]
+        self.assertIn("用途不符", reports(p,11,defaults(115))[2])
+        self.assertIn("公假", reports(p,11,defaults(115))[1])
+        p.approvals[1] = [(1,"補休","08–09","交班")]
+        self.assertEqual(pending_days(p), set())
+
+    def test_annual_and_officer(self):
+        p = Person("甲","小隊長",["休2","休6","⊙"], [""]*3, plan={1:4,2:6})
+        p.active = 9
+        p.moves = [(1,2,2,"救護")]
+        result, lines = audit(p, defaults(116))
+        self.assertIn("已補足", result)
+        self.assertIn("月補 1／1", result)
+        self.assertIn("救護", lines[0])
+
+    def test_excel_original_kept(self):
+        from openpyxl import Workbook
+        from unittest.mock import patch
+        from app_core.overtime_browser import read_schedule
+        wb = Workbook()
+        wb.active.title = "輪休表"
+        wb.active["A4"] = 7
+        wb.active["A5"] = "測試員"
+        wb.active["D2"] = 115
+        wb.active["E2"] = 11
+        for day, count in [(1,2),(2,4),(3,4)]:
+            sheet = wb.create_sheet(f"{day}號")
+            sheet["C5"] = "休息"
+            for h in range(count):
+                sheet.cell(10+h, 2, f"{8+h}-{9+h}")
+                sheet.cell(10+h, 3, "7")
+        p = Person("測試員","隊員",["休0","休4","休4"],[""]*3)
+        with patch("openpyxl.load_workbook", return_value=wb):
+            read_schedule([p], "synthetic.xlsm", 115, 11)
+        self.assertEqual(p.plan, {1:2,2:4,3:4})
+        self.assertEqual(p.number, "7")
+        self.assertIn("候選日 2、3", audit(p, defaults(115))[1][0])
+
+    def test_three_delays_one_day(self):
+        p = Person("甲","隊員",["休0","休0","休0","休8","休4"],[""]*5,
+                   plan={1:2,2:2,3:2,4:8,5:4})
+        p.moves = [(day,4,2,"火警") for day in (1,2,3)]
+        status, lines = audit(p, defaults(115))
+        self.assertIn("已補足", status)
+        self.assertEqual(len(lines), 3)
+
+    def test_worker_only_one(self):
+        import json
+        from unittest.mock import patch, Mock
+        from app_core.overtime_browser import worker_login
+        accounts = [{"name":"甲","user_id":"synthetic","password_dpapi":"fake"}]
+        repo = Mock()
+        repo.unprotect_password.return_value = "test"
+        with patch("app_core.credential_repository.create_default_credential_repository", return_value=repo), \
+                patch.object(Path, "is_file", return_value=True), patch.object(Path, "read_text") as read:
+            read.return_value = json.dumps({"accounts": accounts})
+            self.assertEqual(worker_login("mock", "甲"), ("synthetic","test"))
+            read.return_value = json.dumps({"accounts": accounts*2})
+            for name in ("甲","乙"):
+                with self.assertRaises(ValueError):
+                    worker_login("mock", name)
+        repo.unprotect_password.assert_called_once_with("fake")
+
+    def test_remote_flow(self):
+        import json
+        from unittest.mock import patch
+        from qt_app.overtime_dialog import execute_one, process
+        p = Person("甲","隊員",["休0","休4","休4","○停1"]+["○"]*26, ["","","","停1"]+[""]*26, plan={1:2,2:4,3:4})
+        task = dict(month="115-11", action="query", job="j", lease="l",leader="乙")
+        sent = []
+
+        def send(payload):
+            sent.append(payload)
+            return {"task":task}
+
+        with patch("qt_app.overtime_dialog.collect",return_value=[p]) as fetch, \
+                patch("qt_app.overtime_dialog.personal",return_value={}) as auto:
+            execute_one(send, {"甲":("other","other"),"乙":("x","private-value")}, "mock", lambda y,m:None, lambda:False)
+            self.assertEqual(fetch.call_args.args[2],("x","private-value"))
+            auto.assert_called_once()
+            self.assertEqual(auto.call_args.args[1:5],("甲",115,11,{4}))
+        self.assertEqual(sent[-1]["action"],"done")
+        self.assertNotIn("private-value",json.dumps(sent))
+        task.update(action="missing", previous=json.loads(json.dumps(sent[-1]["result"])))
+        self.assertEqual(task["previous"]["people"][0]["pending"],[4])
+        with patch("qt_app.overtime_dialog.personal",return_value={4:[(1,"補休","08–09","交班")]}):
+            execute_one(send, None, "mock", None, lambda:False)
+        task.update(action="review",index=0, rule=defaults(115), active=30,
+                    moves=[[1,2,2,"火警"]],previous=json.loads(json.dumps(sent[-1]["result"])))
+        result = process(task,None,"",None,None,lambda:False)["people"][0]
+        self.assertIn("已補足",result["summary"])
+        self.assertEqual(result["pending"],[])
+        for report in result["reports"]:
+            self.assertIn("本人核准 補休1小時",report)
+        task["previous"]["people"][0]["stats"] = {"4": [[1, 0]]}
+        same = process(task,None,"",None,None,lambda:False)["people"][0]
+        self.assertNotIn("統計與本人用途不符", same["reports"][2])
+        task["moves"] *= 2
+        with self.assertRaises(ValueError):
+            process(task,None,"",None,None,lambda:False)
+
+    def test_query_checks_one_person_once_and_never_switches_leaders(self):
+        from unittest.mock import patch
+        from qt_app.overtime_dialog import process
+        task = dict(month="115-11",action="query",leader="乙")
+        person = Person("甲","隊員",["停1","停2","停1","停2"],["停1","停2","停1","停2"],
+                        stats={2:[(2,1)],3:[(1,1)],4:[(2,0)]},
+                        details={4:[("停休","08–09","1","出勤")]})
+        args = (None,lambda y,m:None,lambda msg:None,lambda:False)
+        with patch("qt_app.overtime_dialog.collect",return_value=[person]) as fetch, \
+                patch("qt_app.overtime_dialog.personal",return_value={1:[(1,"補休","08–09","出勤")]}) as lookup:
+            with self.assertRaises(ValueError):
+                process(task,{"丙":("x","y")},*args)
+            fetch.assert_not_called()
+            out=process(task,{"乙":("x","y")},*args)
+            self.assertEqual(lookup.call_args.args[4],{1,2,4})
+            self.assertEqual(out["people"][0]["pending"],[2,4])
+            person.warnings.append("統計查詢未確認")
+            process(task,{"乙":("x","y")},*args)
+            lookup.assert_called_once()
+
+    def test_cancel_during_portal_wait(self):
+        from unittest.mock import patch
+        from qt_app.overtime_dialog import execute_one
+        actions = []
+
+        def send(payload):
+            actions.append(payload["action"])
+            if actions.count("progress") > 1:
+                raise RuntimeError("job cancelled")
+            return {"task": dict(job="j", lease="l", action="query", month="115-11",leader="乙")}
+
+        def query(year, month, auth, path, progress, stopped):
+            progress("驗證碼")
+            self.assertTrue(stopped())
+            return []
+
+        with patch("qt_app.overtime_dialog.collect", side_effect=query), \
+                patch("qt_app.overtime_dialog.time.monotonic", side_effect=[0, 1, 7]):
+            execute_one(send, {"乙":("x","y")}, None, lambda y,m: None, lambda: False)
+        self.assertEqual(actions, ["claim","progress","progress"])
+
+    def test_portal_menu_only_clicks_one_exact_match_on_allowed_site(self):
+        from unittest.mock import Mock
+        from app_core.overtime_browser import open_menu, is_flow
+        browser, link = Mock(), Mock()
+        link.text = "已結案文件列表"
+        browser.find_elements.side_effect = lambda by,sel: [] if "iframe" in sel else [link]
+        browser.execute_script.return_value = "https://invalid.example/EIP/"
+        self.assertFalse(open_menu(browser,link.text,is_flow))
+        link.click.assert_not_called()
+        browser.execute_script.return_value = "https://flow.tyfd.gov.tw/EIP/"
+        self.assertTrue(open_menu(browser,link.text,is_flow))
+        browser.find_elements.side_effect = lambda by,sel: [] if "iframe" in sel else [link,link]
+        self.assertFalse(open_menu(browser,link.text,is_flow))
+        link.click.assert_called_once()
+
+    def test_personal_uses_existing_login_once_in_background(self):
+        from unittest.mock import Mock, patch
+        from app_core.overtime_browser import personal
+        driver=Mock()
+        with patch("app_core.overtime_browser.worker_login",return_value=("demo","test")), \
+                patch("duty_rehearsal.build_driver",return_value=driver) as build, \
+                patch("app_core.login_verifier.run_oa_login",side_effect=RuntimeError("stop")) as login:
+            with self.assertRaises(RuntimeError):
+                personal("sample","甲",115,11,{4},lambda message:None,lambda:False)
+            build.assert_called_once_with(headless=True,write_diagnostics=False)
+            login.assert_called_once()
+            self.assertEqual(login.call_args.args,(driver,"demo","test"))
+            self.assertEqual(login.call_args.kwargs["submit_limit"],1)
+            driver.quit.assert_called_once()
+
+    def test_private_pc_disabled(self):
+        from unittest.mock import Mock, patch
+        from qt_app.overtime_dialog import OvertimeAgent
+        agent = Mock()
+        agent.enabled.return_value = False
+        with patch("qt_app.overtime_dialog.threading.Thread") as thread:
+            OvertimeAgent.poll(agent)
+            thread.assert_not_called()
+        agent.settings.value.return_value = ""
+        self.assertFalse(OvertimeAgent.enabled(agent))

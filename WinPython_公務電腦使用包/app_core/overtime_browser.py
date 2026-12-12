@@ -1,0 +1,357 @@
+"""Read-only duty and personal attendance adapters for the duty desktop."""
+import calendar
+from collections import defaultdict
+from datetime import datetime
+import json
+from pathlib import Path
+import re
+from urllib.parse import urlsplit
+
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import Select, WebDriverWait
+
+from app_core.overtime import Person
+
+
+def parse_base(rows, days):
+    people = []
+    if not rows or len(rows) % 2:
+        raise ValueError("雙列不完整")
+    for (meta, top), (second, lower) in zip(rows[::2], rows[1::2]):
+        if (len(meta) < 5 or meta[0] != "新坡分隊" or not meta[2] or len(top) != days
+                or len(lower) != days or (second and second[0] == "新坡分隊")):
+            raise ValueError("基準表單位或日期不符")
+        p = Person(meta[2], meta[1], top, lower)
+        p.workdays = int(meta[3]) if meta[3].isdigit() else None
+        p.rest_total = int(meta[4]) if meta[4].isdigit() else None
+        people.append(p)
+    if len(set(p.name for p in people)) != len(people):
+        raise ValueError("同名人員需人工比對")
+    return people
+
+
+def attach_stats(people, rows, year, month):
+    results = defaultdict(list)
+    for row in rows:
+        dt, unit, _, name, total, paid = row
+        y, m, d = map(int, dt.split("/"))
+        if unit != "新坡分隊" or (y, m) != (year, month) or not 1 <= d <= calendar.monthrange(y+1911, m)[1]:
+            raise ValueError("統計範圍錯誤")
+        if name not in {p.name for p in people}:
+            raise ValueError("統計人員無法對應")
+        results[name, d].append((int(total), int(paid) if paid.isdigit() else None))
+    for p in people:
+        p.stats = {d: v for (name, d), v in results.items() if name == p.name}
+
+
+def read_schedule(people, path, year, month):
+    import openpyxl
+    import rest_time_automation as rt
+    rt.validate_workbook_year_month(Path(path), year, month)
+    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    try:
+        roster = next(sheet for sheet in wb if "輪休" in sheet.title)
+        numbers, names = list(roster.iter_rows(min_row=4, max_row=5, values_only=True))
+        index = {}
+        for p in people:
+            ids = [str(int(a)) for a, n in zip(numbers, names)
+                   if str(n).strip() == p.name and str(a).isdigit()]
+            if len(ids) != 1 or ids[0] in index:
+                raise ValueError("輪休表人員無法唯一對應")
+            index[ids[0]] = p
+        for day in range(1, len(people[0].top)+1):
+            if f"{day}號" not in wb.sheetnames:
+                continue
+            sheet = wb[f"{day}號"]
+            col = next((i for row in sheet.iter_rows(min_row=5, max_row=7, values_only=True)
+                        for i, value in enumerate(row, 1) if "休息" in str(value or "")), None)
+            if not col:
+                continue
+            slots = defaultdict(set)
+            for row in sheet.iter_rows(min_row=10, max_row=33, max_col=max(col, 2), values_only=True):
+                slot = rt.parse_slot(str(row[1]))
+                if slot:
+                    for no in rt.split_numbers(row[col-1]):
+                        slots[no].add(slot)
+            for no, spans in slots.items():
+                if no in index:
+                    index[no].plan[day] = sum(e.hours for e in rt.group_rest_entries(
+                        {day: list(spans)}, len(people[0].top)))
+        for no, p in index.items():
+            p.number = no
+    finally:
+        wb.close()
+
+
+def table_rows(driver):
+    return driver.execute_script("""
+        return Array.from(document.querySelectorAll('tr')).filter(r => r.offsetWidth &&
+          !r.querySelector('table') && !r.querySelector('#_btnInsert')).map(r => Array.from(r.cells, c => {
+            const input = c.querySelector('input[type=text], input:not([type]), textarea');
+            const select = c.querySelector('select');
+            return (select?.selectedOptions[0]?.text || input?.value || c.innerText).trim();
+          }));
+    """)
+
+
+def query_statistics(driver, people, year, month):
+    from duty_rehearsal import open_ap
+    open_ap(driver, "wap119.RPS105102")
+    wait = WebDriverWait(driver, 20)
+    wait.until(lambda b: "人員停休統計表" in b.find_element(By.TAG_NAME, "body").text)
+    for wanted in (str(year), f"{month:02}"):
+        choices = [Select(e) for e in driver.find_elements(By.TAG_NAME, "select") if e.is_displayed()]
+        matches = [s for s in choices if wanted in [o.text.strip() for o in s.options]]
+        if len(matches) != 1:
+            raise ValueError("統計年月選單不明")
+        matches[0].select_by_visible_text(wanted)
+    query, = [e for e in driver.find_elements(By.CSS_SELECTOR, 'input[value="查詢"],input[name="_btnQuery"]')
+              if e.is_displayed() and e.get_attribute("value").strip() == "查詢"]
+    query.click()
+    wait.until(lambda b: "查詢完成" in b.find_element(By.TAG_NAME, "body").text)
+    rows = table_rows(driver)
+    header = ["申請日期","單位","職稱","姓名","停休時數","報支時數"]
+    if header not in rows:
+        raise ValueError("未確認統計欄位")
+    data = [row for row in rows if row and re.fullmatch(r"\d{3}/\d{2}/\d{2}", row[0])]
+    if not data:
+        raise ValueError("查無統計列")
+    attach_stats(people, data, year, month)
+
+
+def collect(year, month, credentials, path, progress, cancelled):
+    import rest_time_automation as rt
+    from duty_rehearsal import build_driver, login, open_ap
+    driver = build_driver(headless=True, write_diagnostics=False)
+    try:
+        if cancelled():
+            return []
+        progress("登入勤務系統")
+        login(driver, *credentials)
+        if cancelled():
+            return []
+        open_ap(driver, rt.DUTY_BASE_AP)
+        rt.wait_for_main_table(driver)
+        if rt.extract_base_month_from_text(rt.current_page_text(driver)) != (year, month):
+            rt.select_base_month(driver, year, month, acknowledge_alerts=True)
+        if rt.extract_base_month_from_text(rt.current_page_text(driver)) != (year, month):
+            raise ValueError("基準表月份未確認")
+        days = calendar.monthrange(year+1911, month)[1]
+        rows = driver.execute_script("""
+            return Array.from(document.querySelectorAll('tr')).filter(r=>r.offsetWidth &&
+              !r.querySelector('table') && r.querySelectorAll('textarea').length>=28).map(r=>{
+              const cells=Array.from(r.cells);
+              return [cells.slice(0,5).map(c=>(c.querySelector('input[type=text],input:not([type])')?.value
+                  || c.innerText).trim()), Array.from(r.querySelectorAll('textarea'),e=>e.value.trim())];
+            });
+        """)
+        people = parse_base(rows, days)
+        main = driver.current_window_handle
+        links = [e.text.strip() for e in driver.find_elements(By.CSS_SELECTOR, "a._name")]
+        for p in people:
+            if cancelled():
+                return []
+            if links.count(p.name) != 1:
+                p.warnings.append("無個人連結，請核對封存資料")
+                continue
+            progress("核對個人明細　" + p.name)
+            try:
+                rt.open_person_popup(driver, rt.PersonLink(p.name, "", links.index(p.name)))
+                text = re.sub(r"\s+", "", driver.find_element(By.TAG_NAME, "body").text)
+                if (not re.search(r"姓名[:：]?" + re.escape(p.name) + r"月份", text)
+                        or f"{year}{month:02}" not in text):
+                    raise ValueError("個人月份不符")
+                for row in table_rows(driver):
+                    if len(row) < 7 or not row[2].isdigit() or not row[1] or not 1 <= int(row[2]) <= days:
+                        continue
+                    _, kind, day, start, end, h, reason = row[:7]
+                    if kind == "停休" and len(row) > 7 and row[7] not in ("通過", "核准"):
+                        p.warnings.append(f"{day}日停休審核狀態待核")
+                        continue
+                    p.details.setdefault(int(day), []).append((kind, start+"–"+end, h, reason))
+            except Exception:
+                p.warnings.append("個人明細未完整讀取")
+            finally:
+                if driver.current_window_handle != main:
+                    driver.close()
+                driver.switch_to.window(main)
+        if cancelled():
+            return []
+        progress("比對人員停休統計表")
+        try:
+            query_statistics(driver, people, year, month)
+        except Exception:
+            for p in people:
+                p.warnings.append("統計查詢未確認，請重新查詢或核對本人單")
+    finally:
+        driver.quit()
+    if path:
+        progress("讀取 Excel 原排休息")
+        try:
+            read_schedule(people, path, year, month)
+        except Exception:
+            for p in people:
+                p.plan.clear()
+                p.warnings.append("Excel 年月、名冊或班表不符，未採用原排時數")
+    return people
+
+
+def approved(rows, name, date):
+    result = []
+    for row in rows:
+        if len(row) != 9 or row[0] != "新坡分隊" or row[2] != name or not row[4].startswith(date+" "):
+            continue
+        start, end = [datetime.strptime(x.strip(), "%Y-%m-%d %H:%M") for x in row[4].split("~")]
+        if row[5] != row[6] or (end-start).total_seconds() != int(row[6])*3600:
+            raise ValueError("時數需人工核對")
+        result.append((int(row[6]), row[8], f"{start:%H:%M}–{end:%H:%M}", row[7]))
+    return result
+
+
+def worker_login(root, name):
+    from app_core.credential_repository import create_default_credential_repository
+    folder = Path(root).resolve()
+    if not root or str(folder).startswith("\\\\") or not (folder / "worker_gui.py").is_file():
+        raise ValueError("請指定公務機的 Worker 安裝資料夾")
+    path = folder / "local_data" / "DutyAutomation" / "saved_login.json"
+    if not path.resolve().is_relative_to(folder):
+        raise ValueError("非本機 Worker")
+    accounts = json.loads(path.read_text(encoding="utf-8-sig"))["accounts"]
+    account, = [a for a in accounts if name and str(a.get("name") or a.get("person_name") or "").strip() == name]
+    password = create_default_credential_repository().unprotect_password(account.get("password_dpapi", ""))
+    if not password or not account.get("user_id"):
+        raise ValueError("無本人入口網帳密")
+    return account["user_id"], password
+
+
+def is_flow(url):
+    u = urlsplit(url)
+    return u.scheme == "https" and u.netloc == "flow.tyfd.gov.tw" and u.path.startswith("/EIP/")
+
+
+def find_frame(driver, marker, depth=0, read=None):
+    if depth > 4:
+        return False
+    if is_flow(driver.execute_script("return location.href")) and driver.execute_script(
+            "return document.body.innerText.includes(arguments[0])", marker):
+        result = read(driver) if read else True
+        if result:
+            return result
+    for frame in driver.find_elements(By.CSS_SELECTOR, "frame,iframe"):
+        driver.switch_to.frame(frame)
+        result = find_frame(driver, marker, depth+1, read)
+        if result:
+            return result
+        driver.switch_to.parent_frame()
+    return False
+
+
+def documents(driver, name, prefix, wanted):
+    rows = driver.find_elements(By.CSS_SELECTOR, "tr")
+    found = {}
+    for row in rows:
+        cells = row.find_elements(By.XPATH, "./td")
+        if len(cells) != 8:
+            continue
+        doc, unit, person, kind, reason, period, status = [c.text.strip() for c in cells[:7]]
+        if unit != "新坡分隊" or person != name or kind != "加班(停休)" or status != "核准":
+            continue
+        if not period.startswith(prefix) or not period[8:10].isdigit() or int(period[8:10]) not in wanted:
+            continue
+        buttons = cells[-1].find_elements(By.CSS_SELECTOR, "input[type=image],a,button")
+        if doc and len(buttons) == 1 and cells[-1].is_displayed():
+            found[doc] = (period[:10], buttons[0])
+    return found
+
+
+def open_menu(browser, label, allowed, depth=0):
+    if depth > 4 or not allowed(browser.execute_script("return location.href")):
+        return False
+    controls = browser.find_elements(By.CSS_SELECTOR, "a,button,[onclick],input[type=button]")
+    matches = [e for e in controls if e.is_displayed() and e.is_enabled() and
+               label in (e.text.strip(), e.get_attribute("title"), e.get_attribute("value"))]
+    if len(matches) == 1:
+        matches[0].click()
+        return True
+    for frame in browser.find_elements(By.CSS_SELECTOR, "frame,iframe"):
+        browser.switch_to.frame(frame)
+        if open_menu(browser, label, allowed, depth+1):
+            return True
+        browser.switch_to.parent_frame()
+    return False
+
+
+def personal(root, name, year, month, wanted, progress, cancelled):
+    """Use the duty GUI login in a separate browser for this employee only."""
+    from duty_rehearsal import build_driver
+    from selenium.common.exceptions import StaleElementReferenceException
+    from app_core.login_verifier import run_oa_login
+    account, password = worker_login(root, name)
+    prefix = f"{year+1911}-{month:02}-"
+    driver = build_driver(headless=True, write_diagnostics=False)
+    try:
+        if cancelled():
+            return {}
+        def check_session():
+            if cancelled():
+                raise InterruptedError
+
+        progress("查核本人差勤")
+        run_oa_login(driver, account, password, attempts=3, submit_limit=1, before_submit=check_session)
+        check_session()
+        wait = WebDriverWait(driver, 30, ignored_exceptions=(StaleElementReferenceException,))
+
+        opened = set()
+
+        def oa(url):
+            return urlsplit(url).scheme == "https" and urlsplit(url).netloc == "oa.tyfd.gov.tw"
+
+        def ready(browser):
+            if cancelled():
+                raise InterruptedError
+            for handle in browser.window_handles:
+                browser.switch_to.window(handle)
+                url = browser.current_url
+                if oa(url) and "oa" not in opened and not browser.find_elements(By.ID, "login_name"):
+                    if open_menu(browser, "差勤系統", oa):
+                        opened.add("oa")
+                        return False
+                if not is_flow(url):
+                    continue
+                opened.add("oa")
+                records = find_frame(browser, "已結案文件列表",
+                                     read=lambda frame: documents(frame, name, prefix, wanted))
+                if records:
+                    return records
+                browser.switch_to.default_content()
+                if "flow" not in opened and open_menu(browser, "已結案文件列表", is_flow):
+                    opened.add("flow")
+                    return False
+            return False
+
+        selected = wait.until(ready)
+        results = defaultdict(list)
+        for doc in list(selected):
+            if cancelled():
+                return {}
+            dt, view = wait.until(ready)[doc]
+            view.click()
+
+            def loaded(browser):
+                if cancelled():
+                    raise InterruptedError
+                browser.switch_to.default_content()
+                return find_frame(browser, "用途別") and "加班(停休)申請單" in browser.find_element(By.TAG_NAME, "body").text
+
+            WebDriverWait(driver, 20, ignored_exceptions=(StaleElementReferenceException,)).until(loaded)
+            rows = table_rows(driver)
+            if not is_flow(driver.current_url):
+                raise ValueError("本人單來源未確認")
+            evidence = approved(rows, name, dt)
+            if evidence:
+                results[int(dt[-2:])].extend(evidence)
+            back, = driver.find_elements(By.CSS_SELECTOR, 'input[value="回列表頁"]')
+            back.click()
+        return dict(results)
+    finally:
+        driver.quit()

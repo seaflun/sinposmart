@@ -26,7 +26,7 @@ _NAS_LAN_PORT = 8080
 NAS_LAN_ORIGIN = f"http://{_NAS_LAN_HOST}:{_NAS_LAN_PORT}"
 _OVERLAY_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _NAS_API_PATHS = {"/api/credential-sync", "/api/sinposmart/events", "/api/sinposmart/civilpower-roster",
-                  "/api/sinposmart/identity", "/api/sinposmart/heartbeat"}
+                  "/api/sinposmart/identity", "/api/sinposmart/heartbeat", "/api/sinposmart/overtime"}
 
 
 class CredentialSyncError(RuntimeError):

@@ -286,6 +286,24 @@ class OperationalSyncService:
     def heartbeat_enabled(self) -> bool:
         return bool(self._heartbeat_endpoint and self._heartbeat_token)
 
+    def overtime_request(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if not self.heartbeat_enabled:
+            raise RuntimeError("公務機未連線")
+        data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if len(data) > 1048576:
+            raise ValueError("超勤回覆過大")
+        request = urllib.request.Request(
+            self._heartbeat_endpoint + "/overtime", data=data, method="POST",
+            headers={"X-Credential-Sync-Token": self._heartbeat_token, "Content-Type": "application/json"})
+        with open_sync_request(request, timeout=10) as response:
+            raw = response.read(1200001)
+        if len(raw) > 1200000:
+            raise ValueError("超勤回覆過大")
+        result = json.loads(raw)
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            raise ValueError("超勤查詢未確認")
+        return result
+
     def _notice_credentials_request(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
         if not self.heartbeat_enabled:
             return None

@@ -486,6 +486,9 @@ class AppController(QObject):
         self._tray_controller.setStopGuard(self._stop_block_reason)
         self._tray_controller.stateChanged.connect(self._stop_alarms_on_quit)
         self._update_controller.setStopGuard(self._stop_block_reason)
+        from qt_app.overtime_dialog import OvertimeAgent
+
+        self._overtime_agent = OvertimeAgent(self)
         self._heartbeat_stopped = False
         self._heartbeat_reporter = None
         self._heartbeat_timer = QTimer(self)
@@ -499,6 +502,10 @@ class AppController(QObject):
             )
             self._heartbeat_timer.start()
             QTimer.singleShot(0, lambda: self._pulse_gui_heartbeat(starting=True))
+
+    @Slot()
+    def configureOvertime(self) -> None:
+        self._overtime_agent.configure()
 
     def _pulse_gui_heartbeat(self, *, starting: bool = False, stopping: bool = False) -> None:
         if self._heartbeat_stopped or self._heartbeat_reporter is None:
@@ -1798,6 +1805,8 @@ class AppController(QObject):
             and session_generation == self._synced_session_generation
         ):
             return
+        if hasattr(self, "_overtime_agent"):
+            self._overtime_agent.stop.set()
         if previous_actor_no or previous_user_id:
             self._duty_execution_controller.close_entry_session()
         self._automatic_verified_context = None
@@ -3854,6 +3863,8 @@ class AppController(QObject):
 
     @Slot()
     def shutdown(self) -> None:
+        self._overtime_agent.timer.stop()
+        self._overtime_agent.stop.set()
         self._alarm_controller.shutdown()
         self._login_failure_exit_timer.stop()
         if not self._heartbeat_stopped:
