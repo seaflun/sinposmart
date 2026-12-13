@@ -251,6 +251,37 @@ class TestOvertime(unittest.TestCase):
             read.side_effect=TimeoutError
             self.assertEqual(check(),"通報讀取不完整")
 
+    def test_attachment_only_never_logs_into_personal_portal(self):
+        from unittest.mock import patch
+        from qt_app import overtime_dialog as q
+        p=Person("甲","隊員",["公3"],["公10"],"3")
+        p.details={1:[["公假","09–12","3","課程"]]}
+        p.notices={1:[dict(state="工時待確認",hours=[])]}
+        old={"people":[q.snapshot(p,12,defaults(115))],"month":"115-12"}
+        with patch.object(q,"personal") as login,patch.object(q,"collect") as duty,patch(
+                "app_core.overtime_browser.supplement_signed_hours") as scan:
+            q.process(dict(action="signed",index=0,day=1,month="115-12",previous=old),{},None,None,lambda x:None,lambda:False)
+            scan.assert_called_once()
+            login.assert_not_called()
+            duty.assert_not_called()
+
+    def test_signed_notice_rejects_unread_ambiguous_and_wrong_day(self):
+        from app_core.overtime_browser import signed_record, signed_schedule
+        ref=dict(month="115-11",tab=27,title="事故安全官複訓")
+        row=dict(date="115-11-27",subject=ref["title"],isUnread=False)
+        self.assertIs(signed_record([row],ref),row)
+        self.assertIsNone(signed_record([dict(row,isUnread=True)],ref))
+        self.assertIsNone(signed_record([row,row],ref))
+        self.assertIsNone(signed_record([dict(row,date="115-11-26")],ref))
+        pages=["115年度事故安全官複訓，115年12月4日及11日。工時計算為7小時。","",
+               "本案得核予工時時段為9至12時、13時至17時，並設定傳閱。"]
+        for d in (4,11):
+            self.assertEqual(signed_schedule(pages,"事故安全官複訓",115,12,d),(3,["09-12","13-17"]))
+        self.assertFalse(signed_schedule(pages,"事故安全官複訓",115,12,5))
+        self.assertFalse(signed_schedule(pages,"其他人員訓練",115,12,4))
+        self.assertFalse(signed_schedule(pages+["核予工時時段為8至12時。"],"事故安全官複訓",115,12,4))
+        self.assertFalse(signed_schedule(pages[:1],"事故安全官複訓",115,12,4))
+
     def test_notice_matching(self):
         from app_core.overtime_browser import notice_match
         source = ("115-11",25,10,"a"*36,"115年度化災搶救基礎班","第二梯次12月8日至10日，每日6時至19時公假。工時計算：每日8時至12時、13時至17時。")

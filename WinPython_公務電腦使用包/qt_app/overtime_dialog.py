@@ -88,6 +88,21 @@ def process(task, auth, root, workbook, progress, cancelled):
     rule.update({key: saved[key] for key in rule if key in saved})
     action = task["action"]
     queried = old.get("queried")
+    if action=="signed":
+        from app_core.overtime_browser import supplement_signed_hours
+        index,day = task["index"], task["day"]
+        p = restore_person(old["people"][index])
+        entries = [e for e in p.details[day] if "公假" in e[0]]
+        if not entries or len(p.notices[day])!=1 or p.notices[day][0]["state"]!="工時待確認":
+            raise ValueError("invalid")
+        progress(("notice",0,1,str(p.number)))
+        try:
+            supplement_signed_hours([(p,day,entries)],year,month,cancelled)
+        except InterruptedError:
+            raise
+        except Exception:
+            raise ValueError("signed_unavailable") from None
+        return old
     if action=="duty":
         from app_core.credential_repository import create_default_credential_repository
         index = task["index"]
@@ -462,7 +477,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy"):
     except Exception as error:
         if lease_lost:
             return
-        code = "closed" if cancelled() else str(error) if str(error) in ("invalid","account","book","identity","attendance") else "unavailable"
+        code = "closed" if cancelled() else str(error) if str(error) in ("invalid","account","book","identity","attendance","signed_unavailable") else "unavailable"
         from app_core.overtime_browser import BaseReadError, LoginFailure
         if isinstance(error,LoginFailure) and not cancelled():
             code = error.code
@@ -506,7 +521,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.14.0153"
+WORKER_VERSION = "2026.12.14.0205"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
@@ -670,6 +685,7 @@ def query_main(version):
     sync_key = NoticeCollectionService._default_sync_key()
     notices = NoticeCollectionService(Path(sys.argv[1]), sync_key_lookup=lambda: sync_key)
     overtime_browser.notice_link = notices.monthly_spreadsheet_url
+    overtime_browser.notice_root = Path(sys.argv[1])
     os.environ.pop("SINPOSMART_NOTICE_COLLECTION_SYNC_KEY",None)
     # Keep the sync token out of descendant browser processes.
     os.environ.pop("SINPOSMART_CREDENTIAL_SYNC_TOKEN",None)

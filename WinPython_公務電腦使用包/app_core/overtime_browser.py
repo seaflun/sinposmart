@@ -1180,6 +1180,158 @@ def notice_match(rows, year, month, day, reason, entries):
     return dict(ref,state=status)
 
 
+notice_root = None
+
+
+def signed_record(rows, ref):
+    stamp = f"{ref['month']}-{ref['tab']:02}"
+    normalize = lambda v: "".join(v.split())
+    matches = [r for r in rows if r.get("date")==stamp
+               and normalize(r.get("subject",""))==normalize(ref["title"])]
+    if len(matches)==1 and matches[0].get("isUnread") is False:
+        return matches[0]
+
+
+def signed_schedule(pages, reason, year, month, day):
+    key = training_key(reason)
+    text = "".join(pages)
+    if len(key)<4 or key not in training_key(text) or re.search("取消辦理|停止辦理|延期辦理",text):
+        return None
+    dates = re.sub(r"日(?:及|、)(?=\d{1,2}日)", "、", text)
+    if day not in training_dates(dates,year,month):
+        return None
+    schedules = {}
+    for number,page in enumerate(pages,1):
+        for part in re.findall(r"(?:核予|核給)工時時段(?:為|[:：])[^。；，\n]{1,100}",page):
+            slots = notice_hours(part,1)
+            if not slots or "第" in part:
+                return None
+            schedules[tuple(slots)] = number
+    if len(schedules)!=1:
+        return None
+    slots,number = next(iter(schedules.items()))
+    if len(slots)>12 or any(x[3:]>y[:2] for x,y in zip(slots,slots[1:])):
+        return None
+    totals = {int(x) for x in re.findall(r"工時計算為(\d+)小時",text)}
+    if totals and totals!={sum(int(t[3:])-int(t[:2]) for t in slots)}:
+        return None
+    return number,list(slots)
+
+
+def signed_pdf_pages(raw):
+    from PySide6.QtCore import QBuffer, QIODevice
+    from PySide6.QtPdf import QPdfDocument
+    if not raw.startswith(b"%PDF-") or len(raw)>8388608:
+        return []
+    stream = QBuffer()
+    stream.setData(raw)
+    stream.open(QIODevice.ReadOnly)
+    pdf = QPdfDocument(None)
+    try:
+        pdf.load(stream)
+        if pdf.status()!=QPdfDocument.Status.Ready or not 1<=pdf.pageCount()<=25:
+            return []
+        return [re.sub(r"\s+","",pdf.getAllText(i).text()) for i in range(pdf.pageCount())]
+    finally:
+        pdf.close()
+        stream.close()
+
+
+_SIGNED_DOCUMENT = """
+const [id,title,done]=arguments;
+(async()=>{
+  const origin="https://oa.tyfd.gov.tw";
+  if(location.origin!==origin || !/^\\d+$/.test(id))return;
+  async function read(url,limit){
+    const res=await fetch(url,{mode:"same-origin",redirect:"error",cache:"no-store",credentials:"same-origin",
+      signal:AbortSignal.timeout(8500)});
+    if(!res.ok || Number(res.headers.get("Content-Length"))>limit)throw Error();
+    const reader=res.body.getReader(), parts=[];
+    let length=0;
+    while(true){
+      const {value,done}=await reader.read();
+      if(done)break;
+      if((length+=value.length)>limit){await reader.cancel();throw Error();}
+      parts.push(value);
+    }
+    return new Blob(parts);
+  }
+  const html=await read(origin+"/bulletin/bulletin.php?action=bulletin_read&id="+id,2097152);
+  const template=document.createElement("template");
+  template.innerHTML=await html.text();
+  const doc=template.content, heading=doc.querySelector("h1")?.textContent?.split("公告對象")[0];
+  if(!heading || heading.replace(/\\s/g,"")!==title.replace(/\\s/g,""))return;
+  const frame=doc.querySelector(".knowledgeContent iframe#content");
+  if(!frame || new URL(frame.getAttribute("src"),origin).searchParams.get("id")!==id)return;
+  const rows=[...doc.querySelectorAll("table.new_table_style tr")].filter(row=>
+    row.cells[0]?.textContent.trim()==="簽准文");
+  if(rows.length!==1)return;
+  const links=rows[0].querySelectorAll("a[href]");
+  if(links.length!==1 || !/\\/PDF\\.png$/i.test(links[0].querySelector("img")?.getAttribute("src")||""))return;
+  const url=new URL(links[0].getAttribute("href"),origin);
+  if(url.origin!==origin||url.pathname!=="/download_file.php"||url.username||url.password||url.hash||
+     [...url.searchParams.keys()].sort().join(",")!=="f,g")return;
+  const pdf=await read(url.href,8388608);
+  if(await pdf.slice(0,5).text()!=="%PDF-")return;
+  const data=new Uint8Array(await pdf.arrayBuffer());
+  let s="";
+  for(let i=0;i<data.length;i+=16384)s+=String.fromCharCode(...data.subarray(i,i+16384));
+  return btoa(s);
+})().then(v=>done(v||null),()=>done(null));
+"""
+
+
+def supplement_signed_hours(work,year,month,cancelled):
+    import base64
+    from app_core.credential_repository import create_default_credential_repository
+    from app_core.notice_collection_browser import NoticeBrowser, FIXED_NOTICE_ACCOUNT
+    candidates = []
+    for p,day,entries in work:
+        refs = p.notices[day]
+        if len(refs)==1 and refs[0]["state"]=="工時待確認" and entries and not refs[0]["hours"]:
+            candidates.append((refs[0],day,entries))
+    if not candidates:
+        return
+    repo = create_default_credential_repository()
+    store = repo.notice_repository()
+    saved = (store if store.path.exists() or getattr(store,"uses_shared_storage",False) else repo).load()
+    if saved.invalid_file or not saved.can_persist:
+        return
+    password, = [v["password"] for v in saved.accounts if v.get("user_id")==FIXED_NOTICE_ACCOUNT and v.get("password")]
+    browser = NoticeBrowser(notice_root,driver_factory=background_driver)
+    cache = {}
+    try:
+        for ref,day,entries in candidates:
+            if cancelled():
+                raise InterruptedError
+            stamp = f"{ref['month']}-{ref['tab']:02}"
+            key = (stamp,ref["title"])
+            if key not in cache:
+                if len(cache)>=5:
+                    break
+                cache[key] = []
+                rows = browser._scan_with_login(password,cancelled,read_filter=2,date_range=(stamp,stamp))
+                row = signed_record(rows,ref)
+                if not row:
+                    continue
+                browser._validated_content_url(row)
+                browser._assert_identity(browser._snapshot())
+                browser._check_cancel(cancelled)
+                payload = browser._driver.execute_async_script(_SIGNED_DOCUMENT,row["noticeId"],ref["title"])
+                browser._assert_identity(browser._snapshot())
+                if payload:
+                    cache[key]=signed_pdf_pages(base64.b64decode(payload,validate=True))
+            approved = signed_schedule(cache[key],entries[0][3],year,month,day)
+            if not approved:
+                continue
+            number,slots = approved
+            actual = sorted(e[1].replace("–","-").replace(":00","") for e in entries)
+            ref.update(state="符合" if actual==slots else "工時不符",hours=slots,
+                       excerpt=f"簽准文第 {number} 頁核准工時 "+"、".join(slots))
+    finally:
+        browser.close()
+
+
 def check_notices(people, year, month, progress, cancelled):
     if notice_link is None:
         return
@@ -1225,3 +1377,12 @@ def check_notices(people, year, month, progress, cancelled):
         for ref in p.notices[day]:
             if incomplete and ref["state"] in ("查無通報","符合"):
                 ref["state"] = "通報讀取不完整"
+    if notice_root and not incomplete:
+        try:
+            supplement_signed_hours(work,year,month,cancelled)
+        except InterruptedError:
+            raise
+        except Exception:
+            # An unavailable mailbox or unreadable PDF must leave the original review open.
+            if cancelled():
+                raise InterruptedError from None
