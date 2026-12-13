@@ -130,6 +130,20 @@ class TestOvertime(unittest.TestCase):
         self.assertEqual(query([record("13 18:00","15 07:59")],{13:"公14",14:"公"}),
                          {13:["18-翌日 08"],14:["08-翌日 07:59"]})
 
+    def test_fire_day_start_date_on_approved_range(self):
+        from app_core.overtime_browser import public_periods
+        def query(period,wanted):
+            rows = [["1","新坡分隊","甲","公假","",period,"核准",""]]
+            return public_periods(rows,"甲",115,12,wanted)
+        course = "2026-12-07 06:00 ~ 2026-12-10 19:00"
+        wanted = {7:"公2",8:"公11 公2",9:"公11 公2",10:"公11"}
+        self.assertEqual(query(course,wanted),{7:["翌日 06-08"],8:["08-19","翌日 06-08"],
+                                               9:["08-19","翌日 06-08"],10:["08-19"]})
+        self.assertEqual(query("2026-12-16 07:00 ~ 2026-12-17 18:00",{16:"公1",17:"公10"}),
+                         {16:["翌日 07-08"],17:["08-18"]})
+        self.assertNotIn(7,query(course,wanted | {8:"公11"}))
+        self.assertNotIn(7,query(course,wanted | {6:"公2"}))
+
     def test_notice_corrected_and_missing(self):
         from app_core import overtime_browser as browser
         from unittest.mock import patch

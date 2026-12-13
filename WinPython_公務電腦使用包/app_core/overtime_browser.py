@@ -476,11 +476,18 @@ def _leave_minutes(start,end):
     return int((end-start).total_seconds()/60) + int(end.hour==7 and end.minute==59)
 
 
-def _daily_parts(a,b,year,month,wanted):
+def _daily_parts(a,b,year,month,wanted,*,fire_start=False):
     # Only split a multi-date range if every day independently agrees with the
     # approved clock pair. A full-day label or missing day cannot prove recurrence.
     if a.date()==b.date() or a.time()>=b.time():
         return []
+    if fire_start:
+        # Some forms label the first pre-08:00 segment with its duty date.
+        # Only accept this interpretation if all labels on every day match.
+        if (a.hour>=8 or b.hour<=8 or a.day<=1 or a.day-1 in wanted
+                or (a.year,a.month)!=(year+1911,month)):
+            return []
+        a += timedelta(days=1)
     parts = []
     expected = defaultdict(list)
     for offset in range((b.date()-a.date()).days+1):
@@ -522,12 +529,17 @@ def public_periods(rows, name, year, month, wanted, warnings=None):
         if not a < b <= a+timedelta(days=62):
             continue
         daily = _daily_parts(a,b,year,month,wanted)
+        shifted = not daily and _daily_parts(a,b,year,month,wanted,fire_start=True)
+        if shifted:
+            daily = shifted
         for anchor,x,y in daily or _duty_parts(a,b):
             if (anchor.year,anchor.month)==(year+1911,month) and anchor.day in wanted:
                 groups[anchor.day][doc,x,y] = (x,y)
         if warnings is not None and (a.year,a.month)==(year+1911,month):
             label = f"公假核准區間 {a:%m/%d %H:%M}～{b:%m/%d %H:%M}"
-            if daily:
+            if shifted:
+                label += "（起日按消防日，依差勤每日時數核對分段）"
+            elif daily:
                 label += "（依差勤每日時數核對分段）"
             if label not in warnings:
                 warnings.append(label)
