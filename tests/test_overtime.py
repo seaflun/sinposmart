@@ -138,6 +138,40 @@ class TestOvertime(unittest.TestCase):
         self.assertEqual(match(9,rows[:1])["state"],"工時不符")
         self.assertEqual(match(12,rows)["state"],"查無通報")
 
+    def test_completed_records_with_all_forms_preselected(self):
+        from unittest.mock import MagicMock, patch
+        from app_core import overtime_browser as browser
+        driver = MagicMock()
+        driver.window_handles = ["flow"]
+        driver.current_url = "https://example.invalid/"
+        body = driver.find_element.return_value
+        body.text = "新坡分隊 甲 2026-12-13 已結案文件列表 文件代號 簽核狀態"
+        start, end, submit = MagicMock(), MagicMock(), MagicMock()
+        start.get_attribute.return_value = "2026-11-01"
+        end.get_attribute.return_value = "2026-12-31"
+
+        def elements(by, selector):
+            self.assertNotIn("label", selector)
+            if "_sdate" in selector:
+                return [start]
+            if "_edate" in selector:
+                return [end]
+            if "_Button_Submit" in selector:
+                return [submit]
+            if "Page" in selector or selector == "tr":
+                return []
+            return [MagicMock()]
+
+        driver.find_elements.side_effect = elements
+        row = ["1", "新坡分隊", "甲", "公假", "", "2026-12-01 08:00 ~ 18:00", "核准", ""]
+        with patch.object(browser, "is_flow", return_value=True), patch.object(browser, "table_rows", return_value=[row]):
+            for wanted in ({}, {2: 1}):
+                periods = {}
+                browser.completed_records(driver, "甲", 115, 12, wanted, lambda: None, {1: "公10"}, periods)
+                self.assertEqual(periods, {1: ["08-18"]})
+                submit.click.assert_called_once()
+                submit.reset_mock()
+
     def test_public_leave_from_approved_list(self):
         from app_core.overtime_browser import public_periods
         def row(doc, kind, start, end, name="甲", state="核准"):

@@ -599,25 +599,8 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
             field = lookup("main", lambda: unique(selector))
             field.clear()
             field.send_keys(value, "\ue004")
-        stage = "差勤申請單與核准篩選"
-        form = None
-        labels = ["核准"]
-        if wanted:
-            labels.append("停休申請單")
-        if leave:
-            form = next((s for s in ("請假申請單","請假單","請假","公假申請單","請假申請","一般請假單")
-                         if unique_label(driver, s)), None)
-            if form:
-                labels.append(form)
-            elif not wanted:
-                raise PortalError("未找到請假申請單篩選")
-        for label in labels:
-            tag = lookup("main", lambda: unique_label(driver, label))
-            checkbox = driver.find_element(By.ID, tag.get_attribute("for"))
-            if not checkbox.is_selected():
-                tag.click()
-            if not checkbox.is_selected():
-                raise ValueError
+        # 保留已完成文件預設全選，從結果逐筆核對本人、假別與核准狀態。
+        stage = "本人已完成文件查詢"
         submit = lookup("main", lambda: unique("input[id$='_Button_Submit'][value='確定']"))
         if tuple(unique(s).get_attribute("value") for s in selectors) != dates:
             raise PortalError("送件期間回讀不符")
@@ -638,7 +621,7 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
 
         for page in range(1, 101):
             lookup("main", listing)
-            if leave and form:
+            if leave:
                 leave_rows.extend(table_rows(driver))
             selected = documents(driver, name, prefix, wanted)
             for doc in selected:
@@ -678,12 +661,6 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
         raise
     except Exception as exc:
         raise PortalError(stage+"未完成") from exc
-
-
-def unique_label(driver, label):
-    matches = [e for e in driver.find_elements(By.CSS_SELECTOR, "label[for]")
-               if e.is_displayed() and e.text.strip() == label]
-    return matches[0] if len(matches) == 1 else None
 
 
 def personal(root, name, year, month, wanted, progress, cancelled, leave=None, public_leave=None):
