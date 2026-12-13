@@ -16,7 +16,6 @@ class Person:
     stats: dict = field(default_factory=dict)
     approvals: dict = field(default_factory=dict)
     moves: list = field(default_factory=list)
-    active: int | None = None
     warnings: list = field(default_factory=list)
     workdays: int | None = None
     rest_total: int | None = None
@@ -25,15 +24,7 @@ class Person:
 def defaults(year):
     new = year >= 116
     return dict(member=2, officer=4 if new else 2, extra=0 if new else 2,
-                low=1 if new else 2, mid=2, high=3 if new else 2, first=10, second=20)
-
-
-def quota(rule, active):
-    if rule["low"] == rule["mid"] == rule["high"]:
-        return rule["low"]
-    if active is None:
-        return None
-    return rule["high" if active >= rule["second"] else "mid" if active >= rule["first"] else "low"]
+                monthly=3 if new else 2)
 
 
 def hours(text, symbol):
@@ -100,9 +91,8 @@ def audit(p, rule):
     missing = sum(gaps.values()) - sum(used.values())
     summary = [f"待補 {missing} 小時" if missing else ("已補足" if gaps else "未見一般班缺額")]
     count = sum("⊙" in c for c in p.top)
-    q = quota(rule, p.active)
-    summary.append(f"月補 {count}／{q if q is not None else '待填在職日'}" +
-                   (" 待核" if count != q else ""))
+    q = rule["monthly"]
+    summary.append(f"⊙ 月輪休 {count}／{q} 天" + (" 待核" if count != q else ""))
     if extra and max(spare.values(), default=0) < extra:
         summary.append("固定加休待核")
     if p.role not in ("隊員", "分隊長", "小隊長", "副分隊長", "副小隊長"):
@@ -150,6 +140,11 @@ def pending_days(p):
     return pending
 
 
+# 勤務基準表「日」選單。連休前綴及時數可以與其他時段同列。
+def known_leave(cell):
+    return not cell.strip() or bool(re.fullmatch(r"(?:連?(?:差假|[○⊙△補停病事公外榮喪產婚特差出●生家娩流陪前休其□安勤延路❤原器災疫消]\ufe0f?)\d*\s*)+", cell.strip()))
+
+
 def reports(p, month, rule):
     summary, transfers = audit(p, rule)
     leave, stops, other = [], [], []
@@ -162,10 +157,10 @@ def reports(p, month, rule):
                 continue
             public = "公假" in kind
             seen.add(public)
-            (leave if public else other).append(f"{label} {kind}{h}（{period}） {reason or '事由待補'}")
+            (leave if public else other).append(f"{label} {kind}{h}（{period}） {reason or ('事由待補' if public else '')}")
         if True not in seen and re.search("[公●□路]", upper + lower):
             leave.append(f"{label} 公假類 {lower or upper}，事由待補")
-        if False not in seen and re.search(r"[^公停休○⊙□●路連\d\s]", lower or upper):
+        if False not in seen and not known_leave(lower or upper):
             other.append(f"{label} {lower or upper}，假別或事由待核")
         if "停" not in upper + lower and day not in p.stats and day not in p.approvals:
             continue

@@ -3,13 +3,54 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "WinPython_公務電腦使用包"))
-from app_core.overtime import audit, defaults, Person, classify, quota
+from app_core.overtime import audit, defaults, Person, classify
 
 
 class TestOvertime(unittest.TestCase):
+    def test_collect_handles_monthly_base_notice(self):
+        from unittest.mock import Mock, patch
+        from selenium.common.exceptions import UnexpectedAlertPresentException
+        from app_core.overtime_browser import collect
+        driver = Mock()
+        driver.execute_script.side_effect = [True, "目前編輯月份為: 115年12月", "目前編輯月份為: 115年12月",
+                                             [(["新坡分隊","隊員","甲","1","2"], ["△"]*31), ([], [""]*31)]]
+        driver.find_elements.return_value = []
+        with patch("app_core.overtime_browser.background_driver", return_value=driver), \
+                patch("duty_rehearsal.login"), patch("rest_time_automation.open_ap", side_effect=UnexpectedAlertPresentException()), \
+                patch("rest_time_automation.acknowledge_base_page_alert", side_effect=[True, False]) as notice, \
+                patch("app_core.overtime_browser.query_statistics"):
+            result = collect(115, 12, ("demo","mock"), None, lambda text:None, lambda:False)
+        self.assertEqual(result[0].name, "甲")
+        self.assertEqual(notice.call_count, 2)
+
+    def test_fixed_monthly_workbook(self):
+        from unittest.mock import patch
+        from qt_app.overtime_dialog import fixed_workbook
+        with patch("pathlib.Path.is_file", side_effect=[OSError(), True]):
+            self.assertEqual(fixed_workbook(115, 12).parts[-3:], ("115", "12月", "新坡勤務表115年12月.xlsm"))
+        with patch("pathlib.Path.is_file", return_value=False):
+            self.assertIsNone(fixed_workbook(115, 11))
+
+    def test_daily_codes_and_identity(self):
+        from app_core.overtime import reports, pending_days
+        from app_core.overtime_browser import parse_base
+        top = ["△", "補", "△8", "連補", "❤", "消", "補9\n補3", "差假"]
+        row = ["新坡分隊", "隊員", "測 試", "0", "0"]
+        person, = parse_base([(row, top), ([], [""]*8)], 8)
+        self.assertEqual(person.name, "測試")
+        self.assertFalse(pending_days(person))
+        self.assertNotIn("假別或事由待核", reports(person, 12, defaults(115))[1])
+        person.top[:2] = ["公", "未知"]
+        self.assertIn("事由待補", reports(person, 12, defaults(115))[1])
+        self.assertIn("假別或事由待核", reports(person, 12, defaults(115))[1])
+        row[2] = "tyfd00000"
+        with self.assertRaises(ValueError):
+            parse_base([(row, top), ([], [""]*8)], 8)
+
     def test_rules(self):
-        self.assertEqual([quota(defaults(116), n) for n in (9,10,19,20)], [1,2,2,3])
-        self.assertEqual(quota(defaults(115), None), 2)
+        self.assertEqual(defaults(116)["monthly"], 3)
+        self.assertEqual(defaults(117)["monthly"], 3)
+        self.assertEqual(defaults(115)["monthly"], 2)
 
     def test_transfer(self):
         p = Person("甲", "隊員", ["休0", "休4", "休4", "⊙", "⊙"], [""]*5)
@@ -69,11 +110,10 @@ class TestOvertime(unittest.TestCase):
 
     def test_annual_and_officer(self):
         p = Person("甲","小隊長",["休2","休6","⊙"], [""]*3, plan={1:4,2:6})
-        p.active = 9
         p.moves = [(1,2,2,"救護")]
         result, lines = audit(p, defaults(116))
         self.assertIn("已補足", result)
-        self.assertIn("月補 1／1", result)
+        self.assertIn("⊙ 月輪休 1／3", result)
         self.assertIn("救護", lines[0])
 
     def test_excel_original_kept(self):
@@ -93,7 +133,7 @@ class TestOvertime(unittest.TestCase):
                 sheet.cell(10+h, 2, f"{8+h}-{9+h}")
                 sheet.cell(10+h, 3, "7")
         p = Person("測試員","隊員",["休0","休4","休4"],[""]*3)
-        with patch("openpyxl.load_workbook", return_value=wb):
+        with patch("openpyxl.load_workbook", return_value=wb), patch("pathlib.Path.stat"), patch("pathlib.Path.read_bytes", return_value=b""):
             read_schedule([p], "synthetic.xlsm", 115, 11)
         self.assertEqual(p.plan, {1:2,2:4,3:4})
         self.assertEqual(p.number, "7")
@@ -148,11 +188,16 @@ class TestOvertime(unittest.TestCase):
         self.assertEqual(task["previous"]["people"][0]["pending"],[4])
         with patch("qt_app.overtime_dialog.personal",return_value={4:[(1,"補休","08–09","交班")]}):
             execute_one(send, None, "mock", None, lambda:False)
-        task.update(action="review",index=0, rule=defaults(115), active=30,
+        task.update(action="review",index=0,
                     moves=[[1,2,2,"火警"]],previous=json.loads(json.dumps(sent[-1]["result"])))
         result = process(task,None,"",None,None,lambda:False)["people"][0]
         self.assertIn("已補足",result["summary"])
         self.assertEqual(result["pending"],[])
+        annual = dict(action="rules", month="115-11", previous=task["previous"],
+                      rule=dict(defaults(115), monthly=4))
+        team = process(annual, None, "", None, None, lambda:False)
+        self.assertIn("月輪休 0／4", team["people"][0]["summary"])
+        self.assertEqual(team["people"][0]["moves"], task["previous"]["people"][0]["moves"])
         for report in result["reports"]:
             self.assertIn("本人核准 補休1小時",report)
         task["previous"]["people"][0]["stats"] = {"4": [[1, 0]]}

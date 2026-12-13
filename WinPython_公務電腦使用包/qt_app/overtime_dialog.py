@@ -36,10 +36,24 @@ def snapshot(p, month, rule):
                 reports=list(reports(p, month, rule)), gaps=gaps, capacity=capacity, notes=notes)
 
 
+def fixed_workbook(year, month):
+    for address in ("10.18.65.30", "100.114.126.58"):
+        root = Path(rf"\\{address}\nas\公務同仁用資料夾\☆★勤務表家★☆")
+        candidate = root / str(year) / f"{month}月" / f"新坡勤務表{year}年{month}月.xlsm"
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
 def process(task, auth, root, workbook, progress, cancelled):
     year, month = map(int, task["month"].split("-"))
     old = task.get("previous") or {}
-    rule = old.get("rule") or defaults(year)
+    rule = defaults(year)
+    saved = task.get("rule") or old.get("rule") or {}
+    rule.update({key: saved[key] for key in rule if key in saved})
     action = task["action"]
     queried = old.get("queried")
     if action == "query":
@@ -54,7 +68,6 @@ def process(task, auth, root, workbook, progress, cancelled):
         for p in people:
             previous = prior.get(p.name)
             if previous and previous.number == p.number and previous.role == p.role:
-                p.active = previous.active
                 if (previous.top, previous.lower, previous.plan) == (p.top, p.lower, p.plan):
                     p.moves = previous.moves
                     p.approvals = previous.approvals
@@ -65,13 +78,12 @@ def process(task, auth, root, workbook, progress, cancelled):
         action = "missing"
     else:
         people = [restore_person(raw) for raw in old["people"]]
-    if action not in ("review", "verify", "missing"):
+    if action not in ("rules", "review", "verify", "missing"):
         raise ValueError("invalid")
-    if action == "review":
-        rule = task["rule"]
-        p = people[task["index"]]
-        p.active, p.moves = task["active"], task["moves"]
-        if any("無效" in audit(person, rule)[0] for person in people):
+    if action in ("rules", "review"):
+        if action == "review":
+            people[task["index"]].moves = task["moves"]
+        if action == "review" and "無效" in audit(people[task["index"]], rule)[0]:
             raise ValueError("invalid")
     elif action in ("verify","missing"):
         for p in people if action == "missing" else [people[task["index"]]]:
@@ -225,9 +237,12 @@ class OvertimeAgent(QObject):
         stop = self.stop = threading.Event()
 
         def workbook(year, month):
+            fixed = fixed_workbook(year, month)
+            if fixed:
+                return fixed
             try:
                 saved = path or resolver.load_defaults().workbook_path
-                return resolver.resolve_automatic_workbook(saved, f"{year:03}{month:02}01")
+                return resolver.resolve_automatic_workbook(saved, f"{year:03}{month:02}01", record_selection=False)
             except Exception:
                 return None
 

@@ -166,7 +166,11 @@ def parse_base(rows, days):
         if (len(meta) < 5 or meta[0] != "新坡分隊" or not meta[2] or len(top) != days
                 or len(lower) != days or (second and second[0] == "新坡分隊")):
             raise ValueError("基準表單位或日期不符")
-        p = Person(meta[2], meta[1], top, lower)
+        name = "".join(meta[2].split())
+        if not (re.fullmatch(r"[\u3400-\u9fff\U00020000-\U000323afA-Za-z·・]{1,30}", name)
+                and re.search(r"[\u3400-\u9fff\U00020000-\U000323af]", name)):
+            raise ValueError("基準表姓名欄異常")
+        p = Person(name, meta[1], top, lower)
         p.workdays = int(meta[3]) if meta[3].isdigit() else None
         p.rest_total = int(meta[4]) if meta[4].isdigit() else None
         people.append(p)
@@ -182,6 +186,7 @@ def attach_stats(people, rows, year, month):
         y, m, d = map(int, dt.split("/"))
         if unit != "新坡分隊" or (y, m) != (year, month) or not 1 <= d <= calendar.monthrange(y+1911, m)[1]:
             raise ValueError("統計範圍錯誤")
+        name = "".join(name.split())
         if name not in {p.name for p in people}:
             raise ValueError("統計人員無法對應")
         results[name, d].append((int(total), int(paid) if paid.isdigit() else None))
@@ -192,17 +197,25 @@ def attach_stats(people, rows, year, month):
 def read_schedule(people, path, year, month):
     import openpyxl
     import rest_time_automation as rt
-    rt.validate_workbook_year_month(Path(path), year, month)
-    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    from io import BytesIO
+    source = Path(path)
+    before = source.stat().st_mtime_ns
+    content = source.read_bytes()
+    if source.stat().st_mtime_ns != before:
+        raise ValueError("讀取期間勤務表已變更")
+    wb = openpyxl.load_workbook(BytesIO(content), data_only=True, read_only=True, keep_links=False)
     try:
+        if rt.workbook_date_info(wb)[:2] != (year, month):
+            raise ValueError("Excel 年月不符")
         roster = next(sheet for sheet in wb if "輪休" in sheet.title)
         numbers, names = list(roster.iter_rows(min_row=4, max_row=5, values_only=True))
         index = {}
         for p in people:
             ids = [str(int(a)) for a, n in zip(numbers, names)
-                   if str(n).strip() == p.name and str(a).isdigit()]
+                   if "".join(str(n).split()) == p.name and str(a).isdigit()]
             if len(ids) != 1 or ids[0] in index:
-                raise ValueError("輪休表人員無法唯一對應")
+                p.warnings.append("Excel 輪休表姓名或番號無法唯一對應")
+                continue
             index[ids[0]] = p
         for day in range(1, len(people[0].top)+1):
             if f"{day}號" not in wb.sheetnames:
@@ -234,7 +247,8 @@ def table_rows(driver):
           !r.querySelector('table') && !r.querySelector('#_btnInsert')).map(r => Array.from(r.cells, c => {
             const input = c.querySelector('input[type=text], input:not([type]), textarea');
             const select = c.querySelector('select');
-            return (select?.selectedOptions[0]?.text || input?.value || c.innerText).trim();
+            if (select?.offsetWidth) return (select.selectedOptions[0]?.text || '').trim();
+            return c.innerText.trim() || (input?.offsetWidth ? input.value.trim() : '');
           }));
     """)
 
@@ -266,7 +280,7 @@ def query_statistics(driver, people, year, month):
 
 def collect(year, month, credentials, path, progress, cancelled):
     import rest_time_automation as rt
-    from duty_rehearsal import login, open_ap
+    from duty_rehearsal import login
     driver = background_driver()
     try:
         if cancelled():
@@ -275,8 +289,7 @@ def collect(year, month, credentials, path, progress, cancelled):
         login(driver, *credentials)
         if cancelled():
             return []
-        open_ap(driver, rt.DUTY_BASE_AP)
-        rt.wait_for_main_table(driver)
+        rt.open_duty_base_table(driver)
         if rt.extract_base_month_from_text(rt.current_page_text(driver)) != (year, month):
             rt.select_base_month(driver, year, month, acknowledge_alerts=True)
         if rt.extract_base_month_from_text(rt.current_page_text(driver)) != (year, month):
@@ -286,22 +299,28 @@ def collect(year, month, credentials, path, progress, cancelled):
             return Array.from(document.querySelectorAll('tr')).filter(r=>r.offsetWidth &&
               !r.querySelector('table') && r.querySelectorAll('textarea').length>=28).map(r=>{
               const cells=Array.from(r.cells);
-              return [cells.slice(0,5).map(c=>(c.querySelector('input[type=text],input:not([type])')?.value
-                  || c.innerText).trim()), Array.from(r.querySelectorAll('textarea'),e=>e.value.trim())];
+              const meta=cells.slice(0,5).map((c,i)=>{
+                if(i<3)return c.innerText.trim();
+                const field=c.querySelector('input[type=text],input:not([type])');
+                return (field?.offsetWidth ? field.value : c.innerText).trim();
+              });
+              return [meta, Array.from(r.querySelectorAll('textarea'),e=>e.value.trim())];
             });
         """)
         people = parse_base(rows, days)
         main = driver.current_window_handle
-        links = [e.text.strip() for e in driver.find_elements(By.CSS_SELECTOR, "a._name")]
+        links = ["".join(e.text.split()) for e in driver.find_elements(By.CSS_SELECTOR, "a._name")]
         for p in people:
             if cancelled():
                 return []
             if links.count(p.name) != 1:
-                p.warnings.append("無個人連結，請核對封存資料")
+                if re.search("[公●□路停]", "".join(p.top + p.lower)):
+                    p.warnings.append("個人連結重複" if p.name in links else "此帳號未顯示個人明細連結")
                 continue
             progress("核對個人明細　" + p.name)
             try:
-                rt.open_person_popup(driver, rt.PersonLink(p.name, "", links.index(p.name)))
+                link = rt.find_person_link(driver, "", target_name=p.name, strict_target_name=True)
+                rt.open_person_popup(driver, link)
                 text = re.sub(r"\s+", "", driver.find_element(By.TAG_NAME, "body").text)
                 if (not re.search(r"姓名[:：]?" + re.escape(p.name) + r"月份", text)
                         or f"{year}{month:02}" not in text):
@@ -325,19 +344,27 @@ def collect(year, month, credentials, path, progress, cancelled):
         progress("比對人員停休統計表")
         try:
             query_statistics(driver, people, year, month)
-        except Exception:
+        except Exception as exc:
+            known = {"查無統計列", "未確認統計欄位", "統計年月選單不明", "統計人員無法對應", "統計範圍錯誤"}
+            reason = str(exc) if str(exc) in known else "請核對本人單"
             for p in people:
-                p.warnings.append("統計查詢未確認，請重新查詢或核對本人單")
+                p.warnings.append("統計查詢未確認，" + reason)
     finally:
         driver.quit()
     if path:
         progress("讀取 Excel 原排休息")
         try:
             read_schedule(people, path, year, month)
+        except OSError:
+            for p in people:
+                p.warnings.append("無法讀取 Excel 勤務表，請確認網路及權限")
         except Exception:
             for p in people:
                 p.plan.clear()
                 p.warnings.append("Excel 年月、名冊或班表不符，未採用原排時數")
+    else:
+        for p in people:
+            p.warnings.append("找不到當月 Excel 勤務表，請確認固定目錄與讀取權限")
     return people
 
 
