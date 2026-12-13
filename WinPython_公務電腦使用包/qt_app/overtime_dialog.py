@@ -2,6 +2,8 @@
 from dataclasses import asdict, fields
 from datetime import datetime, timezone
 from pathlib import Path
+import base64
+import hashlib
 import json
 import os
 import threading
@@ -34,6 +36,26 @@ def snapshot(p, month, rule):
     gaps, capacity, notes = rest_days(p, rule)
     return dict(asdict(p), pending=sorted(pending_days(p)), summary=summary,
                 reports=list(reports(p, month, rule)), gaps=gaps, capacity=capacity, notes=notes)
+
+
+def receive_book(send, task):
+    content = bytearray()
+    digest = None
+    try:
+        while True:
+            part = send(dict(action="book", job=task["job"], lease=task["lease"], offset=len(content)))
+            chunk = base64.b64decode(part["chunk"], validate=True)
+            if digest is None:
+                digest, size = part["digest"], part["size"]
+            if not chunk or part["digest"] != digest or part["size"] != size or not 0 < size <= 16*1024*1024:
+                raise ValueError
+            content.extend(chunk)
+            if len(content) >= size:
+                if len(content) != size or hashlib.sha256(content).hexdigest() != digest:
+                    raise ValueError
+                return bytes(content)
+    except Exception as exc:
+        raise ValueError("book") from exc
 
 
 def fixed_workbook(year, month):
@@ -123,7 +145,7 @@ def process(task, auth, root, workbook, progress, cancelled):
 _team_cache = {}
 
 
-def run_web_team(send, task, auth, cancelled):
+def run_web_team(send, task, auth, cancelled, workbook=None):
     from app_core.team_monthly import run_team, run_cleanup
     ticket = {k:task[k] for k in ("job","lease")}
     key = tuple(task[k] for k in ("job","month","leader","mode"))
@@ -151,7 +173,10 @@ def run_web_team(send, task, auth, cancelled):
         if not preview and (not prior or time.monotonic()-prior[0] > 1200):
             raise ValueError
         year, month = map(int, task["month"].split("-"))
-        path = fixed_workbook(year, month)
+        path = receive_book(send, task) if task.get("nasBook") else (workbook or fixed_workbook)(year, month)
+        digest = hashlib.sha256(path).digest() if isinstance(path, bytes) else None
+        if not preview and digest != prior[2]:
+            raise ValueError("book")
         if not path:
             text = "找不到當月 Excel 名冊，未執行。"
         else:
@@ -171,20 +196,21 @@ def run_web_team(send, task, auth, cancelled):
                 changes, text = run_team(auth[task["leader"]], path, year, month, task["mode"] == "correct",
                                          None if preview else prior[1], progress, check, ledger)
             if preview and changes and not cancelled():
-                _team_cache[key] = (time.monotonic(), changes)
+                _team_cache[key] = (time.monotonic(), changes, digest)
                 ready = True
-    except Exception:
-        text = ("預覽未完成，請確認幹部、勤務表及 Google 來源月份。" if preview else
+    except Exception as exc:
+        text = ("NAS 勤務表讀取失敗或已變動，請重新選檔並預覽。" if str(exc) == "book" else
+                "預覽未完成，請確認幹部、勤務表及 Google 來源月份。" if preview else
                 "預覽失效或作業中斷。請先回查已送出的資料，勿重送。")
     send(dict(ticket, action="team_result", text=text, ready=ready, **extra))
 
 
 def execute_one(send, auth, root, workbook, cancelled):
-    task = send({"action":"claim", "leaders":list(auth or {}), "daily":True, "team":True, "cleanup":True, "completedList":True}).get("task")
+    task = send({"action":"claim", "leaders":list(auth or {}), "daily":True, "team":True, "cleanup":True, "books":True, "completedList":True}).get("task")
     if not task:
         return
     if task["action"] in ("preview","confirm"):
-        return run_web_team(send, task, auth, cancelled)
+        return run_web_team(send, task, auth, cancelled, workbook)
     ticket = {k:task[k] for k in ("job","lease")}
     last = ""
     lease_lost = False
@@ -216,11 +242,13 @@ def execute_one(send, auth, root, workbook, cancelled):
     try:
         if cancelled():
             raise InterruptedError
+        if task.get("nasBook") and task["action"] == "query":
+            workbook = lambda year, month: receive_book(send, task)
         result = process(task, auth, root, workbook, progress, stopped)
     except Exception as error:
         if lease_lost:
             return
-        code = "closed" if cancelled() else str(error) if str(error) in ("invalid","account") else "unavailable"
+        code = "closed" if cancelled() else str(error) if str(error) in ("invalid","account","book") else "unavailable"
         send(dict(ticket, action="failed", code=code))
         return
     send(dict(ticket, action="done", result=result))

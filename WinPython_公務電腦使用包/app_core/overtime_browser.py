@@ -198,11 +198,14 @@ def read_schedule(people, path, year, month):
     import openpyxl
     import rest_time_automation as rt
     from io import BytesIO
-    source = Path(path)
-    before = source.stat().st_mtime_ns
-    content = source.read_bytes()
-    if source.stat().st_mtime_ns != before:
-        raise ValueError("讀取期間勤務表已變更")
+    if isinstance(path, bytes):
+        content = path
+    else:
+        source = Path(path)
+        before = source.stat().st_mtime_ns
+        content = source.read_bytes()
+        if source.stat().st_mtime_ns != before:
+            raise ValueError("讀取期間勤務表已變更")
     wb = openpyxl.load_workbook(BytesIO(content), data_only=True, read_only=True, keep_links=False)
     try:
         if rt.workbook_date_info(wb)[:2] != (year, month):

@@ -9,6 +9,19 @@ import rest_time_automation as rt
 
 
 class TestTeam(unittest.TestCase):
+    def test_receive_book(self):
+        import hashlib, base64
+        from qt_app.overtime_dialog import receive_book
+        raw = b"mock workbook"
+        digest = hashlib.sha256(raw).hexdigest()
+        def send(data):
+            offset = data["offset"]
+            return dict(chunk=base64.b64encode(raw[offset:offset+5]).decode(), size=len(raw), digest=digest)
+        task = dict(job="j", lease="l")
+        self.assertEqual(receive_book(send, task), raw)
+        with self.assertRaises(ValueError):
+            receive_book(lambda data: dict(send(data),digest="x"), task)
+
     def test_rotation_cleanup_only_exact_rest(self):
         row = rt.RestPopupRow(rt.RestEntry(1,1,8,1,8),0,Mock())
         stop = (("小時假","停休","1","10","12","2","交班","通過"),)

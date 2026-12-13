@@ -59,10 +59,13 @@ def roster(book):
 
 def source(path, year, month, correction):
     n = calendar.monthrange(year+1911, month)[1]
-    before = path.stat().st_mtime_ns
-    content = path.read_bytes()
-    if path.stat().st_mtime_ns != before:
-        raise ValueError("勤務表讀取期間已變動")
+    if isinstance(path, bytes):
+        content = path
+    else:
+        before = path.stat().st_mtime_ns
+        content = path.read_bytes()
+        if path.stat().st_mtime_ns != before:
+            raise ValueError("勤務表讀取期間已變動")
     book = openpyxl.load_workbook(io.BytesIO(content), data_only=True, keep_links=False,
                                   read_only=not correction)
     try:
@@ -349,7 +352,7 @@ def without_rest(top):
 
 
 def cleanup_members(path, year, month):
-    book = openpyxl.load_workbook(io.BytesIO(path.read_bytes()), read_only=True, data_only=True, keep_links=False)
+    book = openpyxl.load_workbook(io.BytesIO(path if isinstance(path, bytes) else path.read_bytes()), read_only=True, data_only=True, keep_links=False)
     try:
         if rt.workbook_date_info(book) != (year, month, calendar.monthrange(year+1911, month)[1]):
             raise ValueError
