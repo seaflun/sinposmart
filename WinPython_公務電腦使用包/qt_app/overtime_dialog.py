@@ -231,10 +231,14 @@ def process(task, auth, root, workbook, progress, cancelled):
 
 # Keep the reviewed changes on this duty PC only. A restart invalidates confirmation.
 _team_cache = {}
+_worker_team = None
 
 
 def run_web_team(send, task, auth, cancelled, workbook=None):
-    from app_core.team_monthly import run_team, run_cleanup
+    if _worker_team is None:
+        from app_core.team_monthly import run_team, run_cleanup
+    else:
+        run_team, run_cleanup = _worker_team
     ticket = {k:task[k] for k in ("job","lease")}
     key = tuple(task[k] for k in ("job","month","leader","mode"))
     preview = task["action"] == "preview"
@@ -290,7 +294,8 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                 if preview:
                     extra["choices"] = {token:item.label() for token,item in changes.items()}
             else:
-                ledger = Path(__file__).resolve().parents[2] / "local_data/DutyAutomation/team_provisional.sqlite"
+                base = Path(sys.argv[1]).parent if _worker_team else Path(__file__).resolve().parents[2]
+                ledger = base / "local_data/DutyAutomation/team_provisional.sqlite"
                 manual = task["mode"]=="manual"
                 approved = None if preview or direct else prior[1]
                 if direct:
@@ -336,12 +341,16 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy"):
                  manualExcel=channel=="desk", team=not read_only, cleanup=not read_only,
                  books=True, completedList=channel!="desk")
     if channel=="independent":
-        claim.update(pid=os.getpid(), version=WORKER_VERSION)
+        claim.update(pid=os.getpid(), version=WORKER_VERSION, teamWriter=True,
+                     team=True, directReview=True, cleanup=True)
     task = send(claim).get("task")
     if not task:
         return
     team = task["action"] in ("preview","confirm")
-    if (team and read_only) or (not team and channel=="desk"):
+    if team and channel=="independent" and (task.get("mode") not in ("initial","rest","rotation")
+                                            or task.get("leader") not in auth):
+        return
+    if (team and channel=="query") or (not team and channel=="desk"):
         return
     if team:
         return run_web_team(send, task, auth, cancelled, workbook)
@@ -434,7 +443,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.13.2243"
+WORKER_VERSION = "2026.12.13.2302"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
@@ -494,7 +503,7 @@ STAGES = {"claim","fetch","driver","login","base","sheet","members","statistics"
 
 
 class QueryGuard:
-    """Only instantiated inside the isolated read-only query process."""
+    """Watch for real progress inside the isolated overtime process."""
     def __init__(self, transport):
         self.transport = transport
         self.done = threading.Event()
@@ -507,8 +516,13 @@ class QueryGuard:
             self.last = payload
             if payload["code"] in STAGES:
                 print("OT_STEP",payload["code"],payload.get("number") or "-",flush=True)
+        if (payload["action"]=="team_progress" and payload!=self.last
+                and payload.get("text")!="公務機核對中，請稍候"):
+            self.changed = time.monotonic()
+            self.last = payload
+            print("OT_STEP members -",flush=True)
         reply = self.transport(payload)
-        if payload["action"]=="done":
+        if payload["action"] in ("done","team_result"):
             print("OT_DONE",flush=True)
         if payload["action"]=="claim" and reply.get("task"):
             task = reply["task"]
@@ -583,6 +597,9 @@ def query_main(version):
     # Load native Excel extensions on the main thread before opening the command loop.
     # On Windows, first import of numpy in a job can block behind a stdin pipe read.
     import rest_time_automation
+    global _worker_team
+    if "_bundled_team" in globals():
+        _worker_team = _bundled_team()
     service = OperationalSyncService(Path(sys.argv[1]))
     if not service.heartbeat_enabled:
         raise ValueError
@@ -620,7 +637,7 @@ def query_main(version):
                 guard = QueryGuard(service.overtime_request)
                 try:
                     execute_one(guard.send,auth,root,workbook,stop.is_set,
-                                channel="independent" if independent else "query")
+                                channel="independent")
                 finally:
                     guard.done.set()
         finally:

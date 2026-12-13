@@ -838,6 +838,24 @@ query_main(sys.argv[3])
             read.assert_not_called()
             driver.quit.assert_called_once()
 
+    def test_independent_team_routes(self):
+        from unittest.mock import patch
+        from qt_app import overtime_dialog as q
+        for mode in ("initial","rest","rotation"):
+            task = dict(action="confirm", mode=mode, leader="甲")
+            with patch.object(q,"run_web_team") as run:
+                for channel in ("query","independent"):
+                    q.execute_one(lambda data:{"task":task},{"甲":("id","pw")},None,None,
+                                  lambda:False,channel=channel)
+                run.assert_called_once()
+        guard = q.QueryGuard(lambda payload:{})
+        guard.send(dict(action="team_progress",text="核對 1 番"))
+        first = guard.changed
+        guard.send(dict(action="team_progress",text="公務機核對中，請稍候"))
+        self.assertEqual(first,guard.changed)
+        guard.send(dict(action="team_progress",text="核對 2 番"))
+        self.assertEqual(guard.last["text"],"核對 2 番")
+
     def test_independent_claim(self):
         from qt_app.overtime_dialog import execute_one
         sent=[]
@@ -850,7 +868,8 @@ query_main(sys.argv[3])
         self.assertFalse(sent[0]["daily"])
         self.assertFalse(sent[1]["team"])
         self.assertTrue(sent[1]["daily"])
-        self.assertFalse(sent[2]["team"])
+        self.assertTrue(sent[2]["team"] and sent[2]["teamWriter"] and sent[2]["directReview"])
+        self.assertTrue(sent[2]["cleanup"])
         self.assertTrue(sent[2]["daily"])
         self.assertTrue(sent[2]["completedList"])
         self.assertGreater(sent[2]["pid"],0)

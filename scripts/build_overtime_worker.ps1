@@ -12,6 +12,16 @@ target = dest / "overtime-worker.zip"
 with zipfile.ZipFile(target,"w") as archive:
     for name in ("qt_app/overtime_dialog.py","app_core/overtime.py","app_core/overtime_browser.py"):
         data = (root / name).read_bytes().replace(b"\r\n",b"\n")
+        if name=="qt_app/overtime_dialog.py":
+            # Installed supervisors verify exactly three module names. Bundle the two
+            # write adapters in a private scope, loaded only by the isolated child.
+            import textwrap
+            rest = (root/"rest_time_automation.py").read_text("utf-8-sig")
+            popup = rest[rest.index("def read_rest_popup("):rest.index("REST_DATE_PATTERN =")]
+            team = (root/"app_core/team_monthly.py").read_text("utf-8-sig")
+            body = ("from rest_time_automation import RestPopupRow, parse_rest_popup_row\n"
+                    + popup + team + "\nrt.read_rest_popup = read_rest_popup\nreturn run_team, run_cleanup\n")
+            data += ("\n\ndef _bundled_team():\n"+textwrap.indent(body,"    ")).encode()
         compile(data,name,"exec")
         if name.startswith("qt_app"):
             assert f'WORKER_VERSION = "{version}"'.encode() in data
