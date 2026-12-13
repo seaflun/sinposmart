@@ -881,6 +881,42 @@ query_main(sys.argv[3])
         self.assertEqual(sent[2]["number"],"28")
         self.assertNotIn("secret",str(sent))
 
+    def test_scoped_duty_refresh_saves_only_after_verified_login(self):
+        from unittest.mock import patch,Mock
+        from app_core.credential_repository import SavedAccountsSnapshot
+        from qt_app import overtime_dialog as q
+        from copy import deepcopy
+        p=Person("甲","隊員",["休2"],[""],"5")
+        task=dict(action="duty",month="115-12",index=0,previous={"people":[q.snapshot(p,12,defaults(115))]},
+                  refreshSource="a"*32,refreshUntil=9999999999)
+        saved=SavedAccountsSnapshot([dict(name="乙",user_id="other",password="same"),
+                                     dict(name="甲",user_id="id",password="old")],"other",True)
+        repo=Mock()
+        repo.load.return_value=deepcopy(saved)
+        def save(rows,last):
+            repo.load.return_value=SavedAccountsSnapshot(rows,last,True)
+            return True
+        repo.save.side_effect=save
+        def call():
+            return q.process(task,{},None,lambda *_:"book",lambda *_:None,lambda:False)
+        with patch("app_core.credential_repository.create_default_credential_repository",return_value=repo), \
+             patch("app_core.overtime_browser.worker_login",return_value=("id","new")), \
+             patch.object(q,"collect",return_value=[p]) as fetch:
+            with self.assertRaises(ValueError):
+                call()
+            fetch.assert_not_called()
+            with patch.object(q,"approved_refresh",return_value=True):
+                fetch.return_value=[Person("他人","隊員",["休2"],[""],"5")]
+                with self.assertRaisesRegex(ValueError,"identity"):
+                    call()
+                repo.save.assert_not_called()
+                fetch.return_value=[p]
+                call()
+                self.assertEqual(fetch.call_args.args[2],("id","new"))
+                self.assertEqual(repo.load().last_selected,"other")
+                self.assertEqual(repo.load().accounts[0],saved.accounts[0])
+                self.assertEqual(repo.load().accounts[1]["password"],"new")
+
     def test_person_duty_refresh_uses_only_self_and_keeps_personal_evidence(self):
         from unittest.mock import patch
         from qt_app import overtime_dialog as q

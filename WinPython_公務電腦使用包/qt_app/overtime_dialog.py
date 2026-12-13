@@ -80,6 +80,17 @@ def fixed_workbook(year, month):
     return None
 
 
+def approved_refresh(task, person):
+    # Only the operator-approved snapshot is eligible. Normal web jobs never carry this field.
+    source = task.get("refreshSource")
+    end = task.get("refreshUntil")
+    if (not isinstance(source,str) or not re.fullmatch("[0-9a-f]{32}",source)
+            or type(end)!=int or not time.time()<end<=time.time()+600):
+        return False
+    scope = "|".join((source,task["month"],str(person.number),person.name))
+    return hashlib.sha256(scope.encode()).hexdigest()=="24136694dfc2e5a1ba55c33cbc9769e2e33edf3f1defa2e3e3a69c705393b3c1"
+
+
 def process(task, auth, root, workbook, progress, cancelled):
     year, month = map(int, task["month"].split("-"))
     old = task.get("previous") or {}
@@ -107,7 +118,23 @@ def process(task, auth, root, workbook, progress, cancelled):
         from app_core.credential_repository import create_default_credential_repository
         index = task["index"]
         before = restore_person(old["people"][index])
-        credentials = saved_person(create_default_credential_repository().load(),before.name)
+        repo = create_default_credential_repository()
+        saved = repo.load()
+        credentials = saved_person(saved,before.name)
+        refresh = "refreshSource" in task
+        if refresh:
+            if not approved_refresh(task,before) or not credentials:
+                raise ValueError("account")
+            from app_core.overtime_browser import worker_login
+            try:
+                proposed = worker_login(root,before.name)
+            except Exception:
+                raise ValueError("account") from None
+            indices = [i for i,v in enumerate(saved.accounts)
+                       if v["user_id"].casefold()==proposed[0].casefold()]
+            if len(indices)!=1 or credentials[0].casefold()!=proposed[0].casefold() or not proposed[1]:
+                raise ValueError("identity")
+            credentials = proposed
         if not credentials:
             raise ValueError("account")
         path = workbook(year,month)
@@ -130,6 +157,22 @@ def process(task, auth, root, workbook, progress, cancelled):
                     fresh.notices[day] = before.notices[day]
         people = list(old["people"])
         people[index] = snapshot(fresh,month,rule)
+        if refresh:
+            if cancelled() or not approved_refresh(task,before):
+                raise InterruptedError
+            try:
+                if repo.load()!=saved:
+                    raise ValueError
+                updated = list(saved.accounts)
+                updated[indices[0]] = dict(updated[indices[0]],password=credentials[1],user_id=credentials[0])
+                if updated!=saved.accounts and not repo.save(updated,saved.last_selected):
+                    raise ValueError
+                check = repo.load()
+                if (check.invalid_file or check.accounts!=updated or check.last_selected!=saved.last_selected
+                        or saved_person(check,before.name)!=credentials):
+                    raise ValueError
+            except Exception:
+                raise ValueError("storage_check") from None
         progress(("finish",0,0,""))
         return dict(month=task["month"],queried=queried,rule=rule,people=people)
     if action == "query":
@@ -477,7 +520,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy"):
     except Exception as error:
         if lease_lost:
             return
-        code = "closed" if cancelled() else str(error) if str(error) in ("invalid","account","book","identity","attendance","signed_unavailable") else "unavailable"
+        code = "closed" if cancelled() else str(error) if str(error) in ("invalid","account","book","identity","attendance","signed_unavailable","storage_check") else "unavailable"
         from app_core.overtime_browser import BaseReadError, LoginFailure
         if isinstance(error,LoginFailure) and not cancelled():
             code = error.code
@@ -521,7 +564,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.14.0205"
+WORKER_VERSION = "2026.12.14.0213"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
