@@ -163,14 +163,20 @@ def process(task, auth, root, workbook, progress, cancelled):
                 raise InterruptedError
             if progress:
                 progress(("portal",index,len(checks),str(p.number or "")))
-            p.warnings = [s for s in p.warnings if not s.startswith(("本人補查","沿用上次本人單","公假時段待核"))]
+            p.warnings = [s for s in p.warnings if not s.startswith(("本人補查","沿用上次本人單","公假時段待核","公假核准區間"))]
             for d in leave:
                 p.public_leave.pop(d,None)
             try:
-                extra = (leave,p.public_leave) if leave else ()
+                # Include previously verified neighbours when checking a multi-day application.
+                periods = {}
+                all_leave = {d:r for d,r in enumerate(p.lower,1) if "公" in r} if leave else {}
+                sources = []
+                extra = (all_leave,periods,sources) if leave else ()
                 results = personal(root, p.name, year, month, days, progress, cancelled, *extra)
                 p.approvals.update(results)
+                p.public_leave.update({d:periods[d] for d in leave if d in periods})
                 absent = sorted(leave.keys() - p.public_leave.keys())
+                p.warnings.extend(s for s in sources if absent or "每日時數" in s)
                 if absent:
                     p.warnings.append("公假時段待核：" + "、".join(map(str,absent)) + " 日")
                 missing = days.difference(results)
@@ -395,7 +401,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.13.2141"
+WORKER_VERSION = "2026.12.13.2150"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

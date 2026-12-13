@@ -110,6 +110,26 @@ class TestOvertime(unittest.TestCase):
         result = public_periods(rows,"甲",115,12,{7:"公2",8:"公11 公2",9:"公11 公2",10:"公11"})
         self.assertEqual(result,{7:["翌日 06-08"],8:["08-19","翌日 06-08"],9:["08-19","翌日 06-08"],10:["08-19"]})
 
+    def test_approved_repeated_hours_and_last_minute(self):
+        from app_core.overtime_browser import public_periods
+        def record(a,b):
+            return ["a","新坡分隊","甲","公假","",f"2026-12-{a} ~ 2026-12-{b}","核准",""]
+        def query(rows, wanted):
+            return public_periods(rows,"甲",115,12,wanted)
+        self.assertEqual(query([record("17 07:00","17 07:59")],{16:"公1"}),{16:["翌日 07-07:59"]})
+        self.assertFalse(query([record("17 07:00","17 07:58")],{16:"公1"}))
+        days = {i:"公11" for i in range(14,19)}
+        block = [record("14 08:00","18 19:00")]
+        self.assertEqual(query(block,days),{i:["08-19"] for i in days})
+        self.assertNotIn(14,query(block,{14:"公11",18:"公11"}))
+        cross = [record("08 06:00","10 19:00")]
+        self.assertEqual(query(cross,{7:"公2",8:"公11 公2",9:"公11 公2",10:"公11"}),
+                         {7:["翌日 06-08"],8:["08-19","翌日 06-08"],9:["08-19","翌日 06-08"],10:["08-19"]})
+        self.assertEqual(query([record("08 08:00","08 19:00"),record("09 06:00","09 08:00")],
+                               {8:"公11 公2"}),{8:["08-19","翌日 06-08"]})
+        self.assertEqual(query([record("13 18:00","15 07:59")],{13:"公14",14:"公"}),
+                         {13:["18-翌日 08"],14:["08-翌日 07:59"]})
+
     def test_notice_corrected_and_missing(self):
         from app_core import overtime_browser as browser
         from unittest.mock import patch

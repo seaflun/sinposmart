@@ -463,7 +463,42 @@ class PortalError(RuntimeError):
     pass
 
 
-def public_periods(rows, name, year, month, wanted):
+def _duty_parts(a,b):
+    anchor = (a-timedelta(hours=8)).replace(hour=8,minute=0)
+    while anchor < b:
+        following = anchor + timedelta(days=1)
+        yield anchor,max(a,anchor),min(b,following)
+        anchor = following
+
+
+def _leave_minutes(start,end):
+    # The portal may record the last minute of the duty day inclusively.
+    return int((end-start).total_seconds()/60) + int(end.hour==7 and end.minute==59)
+
+
+def _daily_parts(a,b,year,month,wanted):
+    # Only split a multi-date range if every day independently agrees with the
+    # approved clock pair. A full-day label or missing day cannot prove recurrence.
+    if a.date()==b.date() or a.time()>=b.time():
+        return []
+    parts = []
+    expected = defaultdict(list)
+    for offset in range((b.date()-a.date()).days+1):
+        start = a+timedelta(days=offset)
+        end = start.replace(hour=b.hour,minute=b.minute)
+        for anchor,x,y in _duty_parts(start,end):
+            if (anchor.year,anchor.month)!=(year+1911,month):
+                return []
+            expected[anchor.day].append(_leave_minutes(x,y))
+            parts.append((anchor,x,y))
+    for day,minutes in expected.items():
+        labels = re.findall(r"公假?(\d*)",wanted.get(day,""))
+        if not all(labels) or sorted(60*int(h) for h in labels)!=sorted(minutes):
+            return []
+    return parts
+
+
+def public_periods(rows, name, year, month, wanted, warnings=None):
     """Only match the employee's approved leave, never derive times from the duty plan."""
     groups = defaultdict(dict)
     for row in rows:
@@ -486,13 +521,16 @@ def public_periods(rows, name, year, month, wanted):
             continue
         if not a < b <= a+timedelta(days=62):
             continue
-        # Split each approved application at the actual 08:00 duty boundary.
-        anchor = (a-timedelta(hours=8)).replace(hour=8,minute=0)
-        while anchor < b:
-            following = anchor + timedelta(days=1)
+        daily = _daily_parts(a,b,year,month,wanted)
+        for anchor,x,y in daily or _duty_parts(a,b):
             if (anchor.year,anchor.month)==(year+1911,month) and anchor.day in wanted:
-                groups[anchor.day][doc] = (max(a,anchor),min(b,following))
-            anchor = following
+                groups[anchor.day][doc,x,y] = (x,y)
+        if warnings is not None and (a.year,a.month)==(year+1911,month):
+            label = f"公假核准區間 {a:%m/%d %H:%M}～{b:%m/%d %H:%M}"
+            if daily:
+                label += "（依差勤每日時數核對分段）"
+            if label not in warnings:
+                warnings.append(label)
     result = {}
     for day, records in groups.items():
         spans = sorted(records.values())
@@ -501,14 +539,14 @@ def public_periods(rows, name, year, month, wanted):
         labels = re.findall(r"公假?(\d*)",wanted[day])
         if not labels or len(labels) not in (1,len(spans)):
             continue
-        minutes = [int((b-a).total_seconds()/60) for a,b in spans]
+        minutes = [_leave_minutes(a,b) for a,b in spans]
         if len(labels)==1:
             minutes = [sum(minutes)]
         if len(labels)>1 and all(labels):
             remaining = list(spans)
             spans = []
             for h in labels:
-                match = next((pair for pair in remaining if pair[1]-pair[0]==timedelta(hours=int(h))), None)
+                match = next((pair for pair in remaining if _leave_minutes(*pair)==60*int(h)), None)
                 if not match:
                     break
                 remaining.remove(match)
@@ -523,7 +561,7 @@ def public_periods(rows, name, year, month, wanted):
     return result
 
 
-def completed_records(driver, name, year, month, wanted, check, leave=None, public_leave=None):
+def completed_records(driver, name, year, month, wanted, check, leave=None, public_leave=None, warnings=None):
     from selenium.common.exceptions import StaleElementReferenceException, NoSuchFrameException
     wait = WebDriverWait(driver, 30, ignored_exceptions=(StaleElementReferenceException, NoSuchFrameException))
 
@@ -650,7 +688,7 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
                 more = [e for e in links if e.is_displayed() and e.text.strip() in ("下一頁", ">", "›", "下頁")]
             if not more:
                 if leave and public_leave is not None:
-                    public_leave.update(public_periods(leave_rows, name, year, month, leave))
+                    public_leave.update(public_periods(leave_rows, name, year, month, leave, warnings))
                 return dict(results)
             next_link, = more
             next_link.click()
@@ -663,7 +701,7 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
         raise PortalError(stage+"未完成") from exc
 
 
-def personal(root, name, year, month, wanted, progress, cancelled, leave=None, public_leave=None):
+def personal(root, name, year, month, wanted, progress, cancelled, leave=None, public_leave=None, warnings=None):
     from app_core.login_verifier import run_oa_login
 
     def check():
@@ -684,7 +722,7 @@ def personal(root, name, year, month, wanted, progress, cancelled, leave=None, p
             raise
         except Exception as exc:
             raise PortalError("入口網登入未完成") from exc
-        return completed_records(driver, name, year, month, wanted, check, leave, public_leave)
+        return completed_records(driver, name, year, month, wanted, check, leave, public_leave, warnings)
     finally:
         driver.quit()
 
