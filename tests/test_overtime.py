@@ -774,7 +774,7 @@ query_main(sys.argv[3])
         fresh.details={1:[["休息","12–14","2",""]]}
         fresh.stats={1:[(2,2)]}
         from copy import deepcopy
-        with patch.object(q,"collect",side_effect=lambda *a,**k:[deepcopy(fresh)]) as fetch, patch.object(q,"personal") as login, \
+        with patch("app_core.overtime_browser.collect",side_effect=lambda *a,**k:[deepcopy(fresh)]) as fetch, patch.object(q,"personal") as login, \
                 patch("app_core.credential_repository.create_default_credential_repository") as stores:
             saved=stores.return_value.load.return_value
             saved.invalid_file=False
@@ -810,6 +810,19 @@ query_main(sys.argv[3])
                 q.process(dict(action="verify",index=0,month="115-12",previous=old),{},None,None,None,lambda:False)
             read.assert_not_called()
             self.assertEqual(old["people"][0]["public_leave"],p.public_leave)
+
+    def test_read_only_rest_format_check(self):
+        from app_core.overtime_browser import rest_check
+        from unittest.mock import Mock
+        driver=Mock()
+        row=dict(fields=["6","08","08","0"],deleteButton=Mock())
+        driver.execute_script.return_value=[row]
+        self.assertEqual(rest_check(driver,115,12),"")
+        row["fields"].append("private")
+        detail=rest_check(driver,115,12)
+        self.assertIn("5 欄",detail)
+        self.assertNotIn("private",detail)
+        row["deleteButton"].click.assert_not_called()
 
     def test_person_duty_stops_before_reading_another_account(self):
         from unittest.mock import Mock,patch

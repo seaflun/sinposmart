@@ -17,9 +17,9 @@ from PySide6.QtCore import QObject, QTimer
 from app_core.overtime import Person, audit, defaults, pending_days, reports, rest_days
 
 
-def collect(*args):
+def collect(*args, **options):
     from app_core.overtime_browser import collect as query
-    return query(*args)
+    return query(*args, **options)
 
 
 def personal(*args):
@@ -432,7 +432,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.13.2228"
+WORKER_VERSION = "2026.12.13.2237"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

@@ -284,6 +284,34 @@ def query_statistics(driver, people, year, month, *, only_selected=False):
     attach_stats(people, data, year, month)
 
 
+def rest_check(driver, year, month):
+    """Read the desk parser's input. Never send free text, identifiers or controls."""
+    import rest_time_automation as rt
+    class Inspect:
+        rows = None
+        def execute_script(self, script):
+            self.rows = driver.execute_script(script)
+            return self.rows
+    probe = Inspect()
+    try:
+        rows = rt.read_rest_popup(probe,year,month)
+    except RuntimeError:
+        for item in probe.rows or []:
+            fields = item.get("fields",[])
+            try:
+                rt.parse_rest_popup_row(fields,year,month)
+            except (TypeError,ValueError):
+                shape = [s if re.fullmatch(r"(?:[0-9]{1,2}(?::00|時|日)?|小時|通過|核准|修改|刪除)",s)
+                         else "文字" for s in fields[:10]]
+                return f"休息明細格式待核（{len(fields)} 欄）" + "、".join(shape)
+        return "休息明細格式待核"
+    if rows is None:
+        return "休息明細缺少編輯欄位"
+    if any(r.recorded_hours==0 and r.delete_button is None for r in rows):
+        return "休0 缺少唯一刪除按鈕"
+    return ""
+
+
 def collect(year, month, credentials, path, progress, cancelled, selected=None, *, include_stats=False):
     import rest_time_automation as rt
     from duty_rehearsal import login
@@ -307,6 +335,14 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None, 
             rt.select_base_month(driver, year, month, acknowledge_alerts=True)
         if rt.extract_base_month_from_text(rt.current_page_text(driver)) != (year, month):
             raise ValueError("基準表月份未確認")
+        notice = ""
+        if include_stats:
+            try:
+                rt.select_base_month(driver,year,month,acknowledge_alerts=True)
+            except RuntimeError:
+                if rt.extract_base_month_from_text(rt.current_page_text(driver))!=(year,month):
+                    raise
+                notice = "月份重查未確認"
         days = calendar.monthrange(year+1911, month)[1]
         rows = driver.execute_script("""
             return Array.from(document.querySelectorAll('tr')).filter(r=>r.offsetWidth &&
@@ -356,6 +392,8 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None, 
                 if (not re.search(r"姓名[:：]?" + re.escape(p.name) + r"月份", text)
                         or f"{year}{month:02}" not in text):
                     raise ValueError("個人月份不符")
+                if include_stats:
+                    notice = "、".join(filter(None,[notice,rest_check(driver,year,month)]))
                 for row in table_rows(driver):
                     if len(row) < 7 or not row[2].isdigit() or not row[1] or not 1 <= int(row[2]) <= days:
                         continue
@@ -377,6 +415,8 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None, 
                 raise ValueError("unavailable")
             if not include_stats:
                 return people
+            if notice:
+                people[0].warnings.append(notice)
         progress("比對人員停休統計表")
         try:
             query_statistics(driver, people, year, month, only_selected=include_stats)
