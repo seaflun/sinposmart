@@ -439,6 +439,89 @@ class TestOvertime(unittest.TestCase):
             agent.supervisor.pulse.assert_called_once_with(host._operational_sync_service.overtime_request,{},agent.session_cancel)
             agent.leaders.assert_not_called()
 
+    def test_watchdog_pauses_and_recovers(self):
+        import threading
+        from unittest.mock import Mock, patch
+        from qt_app import overtime_dialog as q
+        def create(version, archive=None):
+            c=Mock(version=version, ticket=None, completed=False, stage="members", number="28",
+                   timed_out=False, cancel=None)
+            c.idle.is_set.return_value=True
+            c.proc.pid=123
+            c.proc.poll.return_value=None
+            return c
+        cancel=threading.Event()
+        import tempfile
+        directory=tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        state=Path(directory.name)/"guard.json"
+        s=q.QuerySupervisor(state)
+        control={}
+        send=Mock(return_value=control)
+        future="2099.01.01.0001"
+        with patch.object(q,"QueryProcess",side_effect=create) as start, patch.object(q,"worker_bundle",return_value=None):
+            s.tick(send,{},cancel)
+            control["release"]=dict(version=future,sha256="1"*64)
+            s.tick(send,{},cancel)
+            for n in range(3):
+                self.assertEqual(s.child.version, future if n<2 else q.WORKER_VERSION)
+                s.child.proc.poll.return_value=72
+                s.tick(send,{},cancel)
+            calls=start.call_count
+            s.tick(send,{},cancel)
+            self.assertEqual(start.call_count,calls)
+            report=send.call_args.args[0]
+            self.assertEqual(report["state"],"paused")
+            self.assertEqual(report["diagnostic"]["number"],"28")
+            s=q.QuerySupervisor(state)
+            s.tick(send,{},cancel)
+            self.assertEqual(start.call_count,calls)
+            self.assertEqual(s.blocked,future)
+            control["restart"]="manual"
+            s.tick(send,{},cancel)
+            self.assertTrue(s.child)
+            self.assertEqual(s.seen,"manual")
+
+    def test_guard_startup_failures_and_invalid_cache(self):
+        import tempfile, threading
+        from unittest.mock import Mock, patch
+        from qt_app import overtime_dialog as q
+        with tempfile.TemporaryDirectory() as folder:
+            archive=Path(folder)/("2099.01.01.0001-"+"0"*64+".zip")
+            archive.write_bytes(b"changed")
+            s=q.QuerySupervisor()
+            with self.assertRaises(ValueError):
+                s.start("2099.01.01.0001",archive)
+        send=Mock(return_value={})
+        with patch.object(q,"QueryProcess",side_effect=RuntimeError("private details")) as start:
+            for _ in range(5):
+                s.tick(send,{},threading.Event())
+            self.assertEqual(start.call_count,3)
+            self.assertEqual(send.call_args.args[0]["state"],"paused")
+            self.assertNotIn("private details",str(send.call_args_list))
+
+    def test_external_guard_real_frozen_child(self):
+        import threading, tempfile, os
+        from unittest.mock import patch
+        from qt_app import overtime_dialog as q
+        boot="""import sys,time
+print("OT_READY",flush=True)
+sys.stdin.buffer.readline()
+print("OT_STEP members 28",flush=True)
+time.sleep(60)
+"""
+        with patch.object(q,"_BOOT",boot), patch.object(q,"EXTERNAL_TIMEOUT",1):
+            child=q.QueryProcess(q.WORKER_VERSION)
+            try:
+                child.submit({"demo":["x","y"]},threading.Event())
+                child.proc.wait(timeout=7)
+                self.assertTrue(child.timed_out)
+                self.assertEqual((child.stage,child.number),("members","28"))
+            finally:
+                if child.proc.poll() is None:
+                    child.proc.terminate()
+                child.close()
+
     def test_worker_real_restart_and_zip_upgrade(self):
         import hashlib, io, os, tempfile, threading, zipfile
         from unittest.mock import patch
@@ -484,6 +567,8 @@ class TestOvertime(unittest.TestCase):
                 control["release"] = dict(version="2099.01.01.0002",sha256="0"*64)
                 s.tick(send,{},cancel)
                 self.assertTrue(s.failed)
+                self.assertEqual(s.failures,0)
+                self.assertFalse(s.blocked)
                 self.assertIs(s.child,active)
                 self.assertIsNone(active.proc.poll())
                 active.close()

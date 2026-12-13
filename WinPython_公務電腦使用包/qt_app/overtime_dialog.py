@@ -354,7 +354,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.13.1813"
+WORKER_VERSION = "2026.12.13.1950"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
@@ -409,6 +409,10 @@ query_main(sys.argv[3])
 """
 
 
+EXTERNAL_TIMEOUT = 240
+STAGES = {"claim","fetch","driver","login","base","sheet","members","statistics","portal","notice","finish","startup"}
+
+
 class QueryGuard:
     """Only instantiated inside the isolated read-only query process."""
     def __init__(self, transport):
@@ -421,10 +425,17 @@ class QueryGuard:
         if payload["action"]=="progress" and payload!=self.last:
             self.changed = time.monotonic()
             self.last = payload
+            if payload["code"] in STAGES:
+                print("OT_STEP",payload["code"],payload.get("number") or "-",flush=True)
         reply = self.transport(payload)
+        if payload["action"]=="done":
+            print("OT_DONE",flush=True)
         if payload["action"]=="claim" and reply.get("task"):
             task = reply["task"]
             self.ticket = dict(job=task["job"],lease=task["lease"])
+            # Private pipe only. Never include the lease in diagnostics or logs.
+            if re.fullmatch("[a-f0-9]{32}",task["job"]) and re.fullmatch("[a-f0-9]{48}",task["lease"]):
+                print("OT_CLAIM",task["job"],task["lease"],flush=True)
             self.changed = time.monotonic()
             threading.Thread(target=self.watch, daemon=True).start()
         return reply
@@ -535,17 +546,49 @@ class QueryProcess:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.idle = threading.Event()
         self.cancel = None
+        self.ticket = None
+        self.completed = self.timed_out = False
+        self.stage, self.number = "claim", ""
+        self.changed = time.monotonic()
+        self.lock = threading.Lock()
         threading.Thread(target=self._read,daemon=True).start()
         if not self.idle.wait(25) or self.proc.poll() is not None:
             self.close()
             raise RuntimeError("超勤程序啟動未確認")
+        threading.Thread(target=self._watch,daemon=True,name="Overtime-watch").start()
 
     def _read(self):
         with self.proc.stdout as stream:
-            for line in stream:
-                if line.strip() in (b"OT_READY",b"OT_IDLE"):
-                    self.idle.set()
-        self.idle.set()
+            for raw in stream:
+                line = raw.strip()
+                with self.lock:
+                    if (line==b"OT_READY" and self.cancel is None) or line==b"OT_IDLE":
+                        self.ticket = None
+                        self.idle.set()
+                    elif match := re.fullmatch(b"OT_CLAIM ([a-f0-9]{32}) ([a-f0-9]{48})",line):
+                        self.ticket = dict(job=match[1].decode(),lease=match[2].decode())
+                        self.changed = time.monotonic()
+                    elif match := re.fullmatch(b"OT_STEP ([a-z]+) (-|[1-9][0-9]{0,2})",line):
+                        stage = match[1].decode()
+                        if stage in STAGES:
+                            self.stage, self.number = stage, match[2].decode().strip("-")
+                            self.changed = time.monotonic()
+                    elif line==b"OT_DONE":
+                        self.completed = True
+                        self.ticket = None
+        # EOF is not an idle notification. The supervisor must observe the exit.
+
+    def _watch(self):
+        # Runs in the parent, independent of Qt ticks, HTTP and the child's GIL.
+        while self.proc.poll() is None:
+            time.sleep(1)
+            with self.lock:
+                if self.proc.poll() is not None or self.idle.is_set():
+                    continue
+                if time.monotonic()-self.changed >= EXTERNAL_TIMEOUT:
+                    self.timed_out = True
+                    self.proc.terminate()
+                    return
 
     def write(self, line):
         self.proc.stdin.write(line+b"\n")
@@ -553,7 +596,10 @@ class QueryProcess:
 
     def submit(self, auth, cancel):
         self.cancel = cancel
-        self.idle.clear()
+        with self.lock:
+            self.stage, self.number = "claim", ""
+            self.changed = time.monotonic()
+            self.idle.clear()
         self.write(json.dumps([auth, getattr(self,"saved_path","")]).encode("ascii"))
 
     def close(self):
@@ -569,7 +615,7 @@ class QueryProcess:
 
 
 class QuerySupervisor:
-    def __init__(self):
+    def __init__(self, state_path=None):
         self.saved_path = ""
         self.child = None
         self.closed = threading.Event()
@@ -577,6 +623,60 @@ class QuerySupervisor:
         self.seen = ""
         self.failed = ""
         self.retry = 0
+        self.active = (WORKER_VERSION,None)
+        self.fallback = self.active
+        self.blocked = ""
+        self.failures = 0
+        self.diagnostic = None
+        self.state_path = state_path
+        if state_path:
+            try:
+                state = json.loads(state_path.read_text("utf-8"))
+                if isinstance(state,dict) and type(state.get("failures")) is int and 0<=state["failures"]<=3:
+                    self.failures = state["failures"]
+                    if isinstance(state.get("blocked"),str) and re.fullmatch(r"20\d\d\.\d\d\.\d\d\.\d{4}",state["blocked"]):
+                        self.blocked = state["blocked"]
+            except (OSError,ValueError):
+                pass
+
+    def save_state(self):
+        if self.state_path:
+            try:
+                self.state_path.parent.mkdir(parents=True,exist_ok=True)
+                temp = self.state_path.with_suffix(".stage")
+                temp.write_text(json.dumps(dict(failures=self.failures,blocked=self.blocked)),"utf-8")
+                os.replace(temp,self.state_path)
+            except OSError:
+                pass  # Retain protection in memory even when local storage is unavailable.
+
+    @staticmethod
+    def start(version,path):
+        if path is not None:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            if path.name!=version+"-"+digest+".zip":
+                raise ValueError("超勤套件驗證失敗")
+        return QueryProcess(version,path)
+
+    def fault(self, version, reason, child=None):
+        self.failures = min(3,self.failures+1)
+        rollback = self.failures>=2 and version>self.fallback[0]
+        if rollback:
+            self.blocked = max(self.blocked,version)
+            self.active = self.fallback
+        self.save_state()
+        self.diagnostic = dict(version=version,stage=child.stage if child else "startup",event=os.urandom(8).hex(),
+                               number=child.number if child else "",reason=reason,
+                               failures=self.failures,rollback=rollback)
+
+    def heartbeat(self,send,state):
+        child = self.child
+        payload = dict(action="worker",pid=child.proc.pid if child else 0,
+                       version=child.version if child else self.active[0],state=state,seen=self.seen)
+        if self.diagnostic:
+            payload["diagnostic"] = self.diagnostic
+        if self.blocked:
+            payload["blocked"] = self.blocked
+        return send(payload)
 
     def pulse(self, send, auth, cancel):
         if self.closed.is_set() or self.thread and self.thread.is_alive():
@@ -596,37 +696,84 @@ class QuerySupervisor:
                 self.child.close()
 
     def tick(self, send, auth, cancel):
-        if not self.child or self.child.proc.poll() is not None:
-            if self.child:
-                self.child.close()
-            self.child = QueryProcess(WORKER_VERSION)
+        child = self.child
+        if child and child.completed:
+            if self.failures and not self.failed:
+                self.failures = 0
+                self.save_state()
+            child.completed = False
+        if child and child.proc.poll() is not None:
+            reason = "timeout" if child.timed_out or child.proc.returncode==72 else "exit"
+            self.fault(child.version,reason,child)
+            self.child = None
+            child.close()
+            if child.ticket:
+                try:
+                    send(dict(child.ticket,action="failed",code="stuck" if reason=="timeout" else "crash"))
+                except Exception:
+                    pass  # Server rejects expired leases and already completed jobs.
+        if self.failures>=3:
+            restart = self.heartbeat(send,"paused").get("restart","")
+            if not restart or restart==self.seen:
+                return
+            self.seen = restart
+            self.failures = 0
+            self.save_state()
+            self.failed = ""
+        if not self.child:
+            try:
+                self.child = self.start(*self.active)
+            except Exception:
+                self.fault(self.active[0],"startup")
+                self.heartbeat(send,"paused" if self.failures>=3 else "failed")
+                return
             self.failed = ""
         child = self.child
         idle = child.idle.is_set()
         if not idle and child.cancel and child.cancel.is_set():
             child.write(b"CANCEL")
         state = "busy" if not idle else "failed" if self.failed else "idle" if auth else "waiting"
-        control = send(dict(action="worker",pid=child.proc.pid,version=child.version,state=state,seen=self.seen))
+        control = self.heartbeat(send,state)
         if not idle or self.closed.is_set():
             return
         release = control.get("release") or {}
-        target = max(child.version,release.get("version",""))
+        latest = release.get("version","")
+        target = max(child.version,latest) if latest>self.blocked else child.version
         restart = control.get("restart","")
         if (restart and restart!=self.seen or target>child.version) and (
                 self.failed!=target+restart or time.monotonic()>=self.retry):
             try:
                 cache = Path(os.environ["LOCALAPPDATA"]) / "SinpoSmartOvertime" / "versions"
-                path = worker_bundle(release,cache) if target!=WORKER_VERSION else None
-                replacement = QueryProcess(target,path)
+                path = self.active[1] if target==child.version else worker_bundle(release,cache)
+            except Exception:
+                # A failed download is not evidence of a defective worker.
+                self.failed = target+restart
+                self.retry = time.monotonic()+300
+                return
+            try:
+                replacement = self.start(target,path)
             except Exception:
                 self.failed = target+restart
                 self.retry = time.monotonic()+300
+                if target>child.version:
+                    self.fallback = self.active
+                self.fault(target,"startup")
+                if self.blocked and target<=self.blocked:
+                    self.failed = ""
+                    self.seen = restart
+                if self.failures>=3:
+                    self.seen = restart
+                    self.heartbeat(send,"paused")
+                    return
             else:
+                if target>child.version:
+                    self.fallback = self.active
+                self.active = (target,path)
                 self.child = replacement
                 self.seen = restart
                 self.failed = ""
                 child.close()
-                send(dict(action="worker",pid=replacement.proc.pid,version=target,state="waiting",seen=restart))
+                self.heartbeat(send,"waiting")
                 return
         if auth and not cancel.is_set() and not self.closed.is_set():
             child.saved_path = self.saved_path
@@ -647,7 +794,8 @@ class OvertimeAgent(QObject):
         self.timer.timeout.connect(self.poll)
         self.stop = threading.Event()
         self.thread = None
-        self.supervisor = QuerySupervisor()
+        self.supervisor = QuerySupervisor(Path(os.environ.get("LOCALAPPDATA",Path.home())) /
+                                          "SinpoSmartOvertime" / "guard.json")
         self.session_cancel = threading.Event()
         self.worker_timer = QTimer(self)
         self.worker_timer.setInterval(10000)
