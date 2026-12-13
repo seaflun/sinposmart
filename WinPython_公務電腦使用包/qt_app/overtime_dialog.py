@@ -83,6 +83,32 @@ def process(task, auth, root, workbook, progress, cancelled):
     rule.update({key: saved[key] for key in rule if key in saved})
     action = task["action"]
     queried = old.get("queried")
+    if action=="duty":
+        from app_core.credential_repository import create_default_credential_repository
+        index = task["index"]
+        before = restore_person(old["people"][index])
+        credentials = saved_person(create_default_credential_repository().load(),before.name)
+        if not credentials:
+            raise ValueError("account")
+        path = workbook(year,month)
+        fresh, = collect(year,month,credentials,path,progress,cancelled,selected={before.name},include_stats=True)
+        if (fresh.name,fresh.number,fresh.role)!=(before.name,before.number,before.role) or not before.number:
+            raise ValueError("identity")
+        fresh.moves = before.moves
+        for day,value in enumerate(fresh.lower,1):
+            if value!=before.lower[day-1]:
+                continue
+            if day in before.public_leave:
+                fresh.public_leave[day] = before.public_leave[day]
+            if fresh.top[day-1]==before.top[day-1]:
+                if day in before.approvals:
+                    fresh.approvals[day] = before.approvals[day]
+                if day in before.notices and json.dumps(fresh.details.get(day))==json.dumps(before.details.get(day)):
+                    fresh.notices[day] = before.notices[day]
+        people = list(old["people"])
+        people[index] = snapshot(fresh,month,rule)
+        progress(("finish",0,0,""))
+        return dict(month=task["month"],queried=queried,rule=rule,people=people)
     if action == "query":
         if progress:
             progress(("fetch",0,0,""))
@@ -164,8 +190,6 @@ def process(task, auth, root, workbook, progress, cancelled):
             if progress:
                 progress(("portal",index,len(checks),str(p.number or "")))
             p.warnings = [s for s in p.warnings if not s.startswith(("本人補查","沿用上次本人單","公假時段待核","公假核准區間"))]
-            for d in leave:
-                p.public_leave.pop(d,None)
             try:
                 # Include previously verified neighbours when checking a multi-day application.
                 periods = {}
@@ -173,6 +197,11 @@ def process(task, auth, root, workbook, progress, cancelled):
                 sources = []
                 extra = (all_leave,periods,sources) if leave else ()
                 results = personal(root, p.name, year, month, days, progress, cancelled, *extra)
+                for d in leave:
+                    p.public_leave.pop(d,None)
+                if action=="verify":
+                    for d in days:
+                        p.approvals.pop(d,None)
                 p.approvals.update(results)
                 p.public_leave.update({d:periods[d] for d in leave if d in periods})
                 absent = sorted(leave.keys() - p.public_leave.keys())
@@ -186,6 +215,8 @@ def process(task, auth, root, workbook, progress, cancelled):
                 raise
             except Exception as exc:
                 from app_core.overtime_browser import PortalError
+                if action=="verify":
+                    raise ValueError("attendance") from None
                 p.warnings.append("本人補查：" + (str(exc) if isinstance(exc, PortalError) else "背景查詢未完成"))
     if cancelled():
         raise InterruptedError
@@ -299,7 +330,7 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
 def execute_one(send, auth, root, workbook, cancelled, channel="legacy"):
     read_only = channel in ("query","independent")
     claim = dict(action="claim", leaders=list(auth or {}), channel=channel,
-                 daily=channel!="desk", directReview=channel=="desk", teamRefresh=read_only,
+                 daily=channel!="desk", directReview=channel=="desk", teamRefresh=read_only, personDuty=read_only,
                  manualExcel=channel=="desk", team=not read_only, cleanup=not read_only,
                  books=True, completedList=channel!="desk")
     if channel=="independent":
@@ -356,13 +387,13 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy"):
     try:
         if cancelled():
             raise InterruptedError
-        if task.get("nasBook") and task["action"] == "query":
+        if task.get("nasBook") and task["action"] in ("query","duty"):
             workbook = lambda year, month: receive_book(send, task)
         result = process(task, auth, root, workbook, progress, stopped)
     except Exception as error:
         if lease_lost:
             return
-        code = "closed" if cancelled() else str(error) if str(error) in ("invalid","account","book") else "unavailable"
+        code = "closed" if cancelled() else str(error) if str(error) in ("invalid","account","book","identity","attendance") else "unavailable"
         send(dict(ticket, action="failed", code=code))
         return
     send(dict(ticket, action="done", result=result))
@@ -401,7 +432,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.13.2154"
+WORKER_VERSION = "2026.12.13.2228"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
@@ -504,6 +535,20 @@ class QueryGuard:
 AUTO_POLL = 15
 
 
+def saved_person(saved,name):
+    if not name or saved.invalid_file or not saved.can_persist:
+        return None
+    matches = []
+    for account in saved.accounts:
+        label = account.get("name") or re.sub(r"^\s*\d{1,2}\s*番\s*", "", account.get("display_name",""))
+        label = re.sub(r"^(?:分隊長|副分隊長|小隊長|副小隊長|隊員)\s+", "", label.strip())
+        if "".join(label.split())=="".join(name.split()):
+            matches.append(account)
+    if len(matches)==1 and matches[0].get("user_id") and matches[0].get("password"):
+        return (matches[0]["user_id"],matches[0]["password"])
+    return None
+
+
 def local_leaders(package):
     """Read only the current official roster and existing protected duty accounts."""
     from app_core.credential_repository import create_default_credential_repository
@@ -522,14 +567,9 @@ def local_leaders(package):
         if not number or not name or names.count(name)!=1 or person.get("role") not in {
                 "分隊長","副分隊長","小隊長","副小隊長"}:
             continue
-        matches = []
-        for account in saved.accounts:
-            label = account.get("name") or re.sub(r"^\s*\d{1,2}\s*番\s*", "", account.get("display_name",""))
-            label = re.sub(r"^(?:分隊長|副分隊長|小隊長|副小隊長|隊員)\s+", "", label.strip())
-            if "".join(label.split())=="".join(name.split()):
-                matches.append(account)
-        if len(matches)==1 and matches[0].get("user_id") and matches[0].get("password"):
-            leaders[name] = (matches[0]["user_id"],matches[0]["password"])
+        credentials = saved_person(saved,name)
+        if credentials:
+            leaders[name] = credentials
     return leaders
 
 

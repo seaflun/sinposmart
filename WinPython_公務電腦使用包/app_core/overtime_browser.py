@@ -256,7 +256,7 @@ def table_rows(driver):
     """)
 
 
-def query_statistics(driver, people, year, month):
+def query_statistics(driver, people, year, month, *, only_selected=False):
     from duty_rehearsal import open_ap
     open_ap(driver, "wap119.RPS105102")
     wait = WebDriverWait(driver, 20)
@@ -278,10 +278,13 @@ def query_statistics(driver, people, year, month):
     data = [row for row in rows if row and re.fullmatch(r"\d{3}/\d{2}/\d{2}", row[0])]
     if not data:
         raise ValueError("查無統計列")
+    if only_selected:
+        names = {p.name for p in people}
+        data = [r for r in data if len(r)==6 and "".join(r[3].split()) in names]
     attach_stats(people, data, year, month)
 
 
-def collect(year, month, credentials, path, progress, cancelled, selected=None):
+def collect(year, month, credentials, path, progress, cancelled, selected=None, *, include_stats=False):
     import rest_time_automation as rt
     from duty_rehearsal import login
     progress("啟動背景瀏覽器")
@@ -291,6 +294,11 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None):
             return []
         progress("登入勤務系統")
         login(driver, *credentials)
+        if include_stats:
+            from duty_rehearsal import query_authenticated_person_name
+            actual = rt.current_login_name(driver) or query_authenticated_person_name(driver,credentials[0])
+            if not actual or {"".join(actual.split())}!=selected:
+                raise ValueError("identity")
         if cancelled():
             return []
         progress("讀取勤務基準表")
@@ -367,10 +375,11 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None):
         if selected is not None:
             if any(p.warnings or not p.details for p in people):
                 raise ValueError("unavailable")
-            return people
+            if not include_stats:
+                return people
         progress("比對人員停休統計表")
         try:
-            query_statistics(driver, people, year, month)
+            query_statistics(driver, people, year, month, only_selected=include_stats)
         except Exception as exc:
             known = {"查無統計列", "未確認統計欄位", "統計年月選單不明", "統計人員無法對應", "統計範圍錯誤"}
             reason = str(exc) if str(exc) in known else "請核對本人單"

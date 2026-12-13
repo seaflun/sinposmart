@@ -761,6 +761,68 @@ query_main(sys.argv[3])
         self.assertEqual(sent[2]["number"],"28")
         self.assertNotIn("secret",str(sent))
 
+    def test_person_duty_refresh_uses_only_self_and_keeps_personal_evidence(self):
+        from unittest.mock import patch
+        from qt_app import overtime_dialog as q
+        p = Person("甲","隊員",["休0","公"],["","公10"],"2")
+        p.public_leave={2:["08-18"]}
+        other = Person("乙","隊員",["休2"]*2,[""]*2,"3")
+        rule=defaults(115)
+        old=dict(people=[q.snapshot(x,12,rule) for x in (other,p)],rule=rule,queried="before")
+        task=dict(action="duty",month="115-12",index=1,previous=old)
+        fresh=Person("甲","隊員",["休2","公"],["","公10"],"2")
+        fresh.details={1:[["休息","12–14","2",""]]}
+        fresh.stats={1:[(2,2)]}
+        from copy import deepcopy
+        with patch.object(q,"collect",side_effect=lambda *a,**k:[deepcopy(fresh)]) as fetch, patch.object(q,"personal") as login, \
+                patch("app_core.credential_repository.create_default_credential_repository") as stores:
+            saved=stores.return_value.load.return_value
+            saved.invalid_file=False
+            saved.accounts=[dict(name="甲",user_id="ok",password="test")]
+            call=lambda:q.process(task,{"幹部":("not","used")},None,lambda *_:"book",lambda *_:None,lambda:False)
+            saved.accounts*=2
+            with self.assertRaisesRegex(ValueError,"account"):
+                call()
+            fetch.assert_not_called()
+            saved.accounts.pop()
+            result=call()
+            self.assertEqual(fetch.call_args.args[2],("ok","test"))
+            self.assertEqual(fetch.call_args.kwargs,dict(selected={"甲"},include_stats=True))
+            login.assert_not_called()
+            self.assertEqual(result["people"][0],old["people"][0])
+            self.assertEqual(result["queried"],"before")
+            self.assertEqual(result["people"][1]["public_leave"],p.public_leave)
+            self.assertEqual(result["people"][1]["details"],fresh.details)
+            fresh.lower[1]="公8"
+            self.assertFalse(call()["people"][1]["public_leave"])
+            fresh.number="8"
+            with self.assertRaises(ValueError):
+                call()
+
+    def test_person_verify_failure_does_not_publish_empty_periods(self):
+        from unittest.mock import patch
+        from qt_app import overtime_dialog as q
+        p=Person("甲","隊員",["公"],["公10"],"2")
+        p.public_leave={1:["08-18"]}
+        old={"people":[q.snapshot(p,12,defaults(115))]}
+        with patch.object(q,"personal",side_effect=RuntimeError), patch.object(q,"collect") as read:
+            with self.assertRaisesRegex(ValueError,"attendance"):
+                q.process(dict(action="verify",index=0,month="115-12",previous=old),{},None,None,None,lambda:False)
+            read.assert_not_called()
+            self.assertEqual(old["people"][0]["public_leave"],p.public_leave)
+
+    def test_person_duty_stops_before_reading_another_account(self):
+        from unittest.mock import Mock,patch
+        from app_core.overtime_browser import collect
+        driver=Mock()
+        with patch("app_core.overtime_browser.background_driver",return_value=driver), \
+                patch("duty_rehearsal.login"), patch("rest_time_automation.current_login_name",return_value="乙"), \
+                patch("rest_time_automation.open_duty_base_table") as read:
+            with self.assertRaisesRegex(ValueError,"identity"):
+                collect(115,12,("demo","test"),None,lambda _:None,lambda:False,selected={"甲"},include_stats=True)
+            read.assert_not_called()
+            driver.quit.assert_called_once()
+
     def test_independent_claim(self):
         from qt_app.overtime_dialog import execute_one
         sent=[]
