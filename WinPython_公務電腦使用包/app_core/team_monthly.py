@@ -196,7 +196,7 @@ def compare(plan, pair, actual, saved, correction, protected=()):
         prior = tuple(r.key for r in actual if r.entry.duty_day == d)
         blocked = d in protected or any("休0" in compact(v) for v in pair[1][:d-1]) and sum(
             e.hours for e in entries)>2
-        if correction=="manual":
+        if correction=="manual" or (correction=="rest" and not saved.get(d)):
             action = manual_action(top, lower, entries, prior, saved.get(d), blocked)
         else:
             action = decide(top, lower, symbol, entries, prior, saved.get(d), correction)
@@ -212,7 +212,47 @@ def compare(plan, pair, actual, saved, correction, protected=()):
     return tuple(changes), line
 
 
-def save_person(driver, db, year, month, plan, changes, check):
+def matches_review(change, item):
+    if change.action not in ("manual","replace") or len(change.prior)!=1:
+        return False
+    old, hours, valid = change.prior[0]
+    slots = [h for e in change.entries for h in range(rt.duty_relative_hour(e.start_hour),
+                                                      rt.duty_relative_hour(e.start_hour)+e.hours)]
+    return (valid and old.start_hour==8 and old.hours==hours==item["old"]
+            and old.duty_day==old.start_day==old.end_day==change.day
+            and change.top==item["top"] and change.lower==item["lower"] and slots==item["hours"])
+
+
+def edit_single_rest(driver, old, entry, check):
+    # Scope the edit button to the exact rest row already checked above.
+    buttons = old.delete_button.find_elements("xpath",
+        "./ancestor::tr[1]//*[self::input or self::button][@value='修改' or normalize-space(.)='修改']")
+    if len(buttons)!=1 or not buttons[0].is_enabled():
+        raise ValueError("修改按鈕不唯一")
+    buttons[0].click()
+    def values():
+        return driver.execute_script("""
+            const ids = ['_selOFFTYPE','_selLEAVETYPE','_selTASKDATE','_selDATES','_selTASKHOURS',
+                         '_selDATEE','_selTASKHOURE','_txtSumHour','_txtNoqkMemo','_btnUpdate'];
+            return ids.map(id => {
+                const e = document.getElementById(id);
+                if (!e || e.disabled || !e.offsetWidth) return null;
+                return (e.selectedOptions?.[0]?.text ?? e.value).trim();
+            });
+        """)
+    def expected(e):
+        return ["小時假","休息",*(f"{n:02}" for n in
+                (e.duty_day,e.start_day,e.start_hour,e.end_day,e.end_hour)),str(e.hours),"","確定"]
+    rt.WebDriverWait(driver,10).until(lambda _: values()==expected(old.entry))
+    rt.set_form_values(driver,entry)
+    if values()!=expected(entry):
+        raise ValueError("修改欄位未確認")
+    check()
+    if not rt.js_click(driver,"_btnUpdate"):
+        raise ValueError("未確認修改按鈕")
+
+
+def save_person(driver, db, year, month, plan, changes, check, *, direct=False):
     no, name, _, symbols, _ = plan
     main = driver.current_window_handle
     leave = {c.day:c.symbol for c in changes if c.action == "leave"}
@@ -259,6 +299,13 @@ def save_person(driver, db, year, month, plan, changes, check):
             db.execute("DELETE FROM provisional WHERE id=?", (receipt,))
             db.commit()
             check()
+            if direct and len(c.entries)==1:
+                entry, = c.entries
+                edit_single_rest(driver,old,entry,check)
+                expected.subtract([old.key])
+                expected.update([(entry,entry.hours,True)])
+                rows = rt.wait_for_rest_popup(driver,year,month,+expected)
+                continue
             try:
                 old.delete_button.click()
             except rt.UnexpectedAlertPresentException:
@@ -299,8 +346,11 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
     try:
         db.execute("CREATE TABLE IF NOT EXISTS provisional(id TEXT PRIMARY KEY,hours INTEGER)")
         check()
+        status("啟動背景瀏覽器")
         driver = background_driver()
+        status("登入勤務系統")
         login(driver, *auth)
+        status("核對勤務基準表月份與雙列")
         rt.open_duty_base_table(driver)
         rt.select_base_month(driver, year, month, acknowledge_alerts=True)
         main = driver.current_window_handle
@@ -324,6 +374,14 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
             saved = saved_entries(db, year, month, name, len(symbols))
             blocked = (protected or {}).get(name,[])
             changes, line = compare(plan, pair, rows, saved, correction, blocked)
+            if correction=="rest" and approved is not None:
+                reviewed = approved[no,name]
+                chosen = {item["day"]:item for item in reviewed}
+                changes = tuple(c for c in changes if c.day in chosen and pair[0]==chosen[c.day]["role"]
+                                and matches_review(c,chosen[c.day]))
+                if len(changes)!=len(chosen):
+                    lines.append(f"{no} 番　時段、假別或來源已變動，該員已跳過")
+                    continue
             if correction=="manual" and approved is not None:
                 selected_days = {c.day for c in approved[no, name]}
                 changes = tuple(c for c in changes if c.day in selected_days)
@@ -332,13 +390,18 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 if changes:
                     preview[no, name] = changes
                 continue
-            if changes != approved[no, name]:
+            if correction!="rest" and changes != approved[no, name]:
                 lines.append(f"{no} 番 {name}　預覽後有變動，已跳過")
                 continue
             try:
-                save_person(driver, db, year, month, plan, changes, check)
-            except Exception:
-                lines.append(f"{no} 番 {name}　登打或回查未確認，已停止。可能部分寫入，請重查，勿重送。")
+                if correction=="rest":
+                    status(f"校正 {no} 番 " + "、".join(f"{c.day}日" for c in changes))
+                    save_person(driver,db,year,month,plan,changes,check,direct=True)
+                else:
+                    save_person(driver, db, year, month, plan, changes, check)
+            except Exception as exc:
+                dates = "、".join(str(c.day) for c in changes)
+                lines.append(f"{no} 番 {name}　{dates} 日 · {type(exc).__name__} · 登打或回查未確認，已停止。可能部分寫入，請重查，勿重送。")
                 break
             completed += 1
             lines.append(f"{no} 番 {name}　已回查 {len(changes)} 日")
@@ -452,10 +515,13 @@ def run_cleanup(auth, path, year, month, approved, status, check):
     import secrets
     members = cleanup_members(path, year, month)
     check()
+    status("啟動背景瀏覽器")
     driver = background_driver()
     choices, lines = {}, []
     try:
+        status("登入勤務系統")
         login(driver, *auth)
+        status("核對勤務基準表月份與雙列")
         rt.open_duty_base_table(driver)
         main = driver.current_window_handle
         if approved is None:
@@ -482,6 +548,23 @@ def run_cleanup(auth, path, year, month, approved, status, check):
                 rt.close_current_popup(driver, main)
             return choices, "\n".join([f"可勾選 {len(choices)} 筆，尚未刪除。", *lines])
         for index, item in enumerate(approved):
+            if isinstance(item,dict):
+                no, name, day = item["no"],item["name"],item["day"]
+                status(f"核對 {no} 番 {day} 日輪休明細")
+                rt.select_base_month(driver, year, month, acknowledge_alerts=True)
+                pair = page_rows(driver,year,month).get(name)
+                if (no,name) not in members or not pair or pair[0]!=item["role"]:
+                    lines.append(f"{no} 番 {day} 日　名冊變動，跳過")
+                    continue
+                rows = popup(driver,name,year,month)
+                fresh = candidate(no,name,pair,day,rows,protected_rows(driver,day))
+                rt.close_current_popup(driver,main)
+                if (not fresh or fresh.top!=item["top"] or compact(fresh.lower)!=item["lower"]
+                        or fresh.key[1]!=item["old"]
+                        or f"{fresh.key[0].start_hour:02}–{fresh.key[0].end_hour:02}"!=item["time"]):
+                    lines.append(f"{no} 番 {day} 日　明細變動，跳過")
+                    continue
+                item = fresh
             label = f"{item.no} 番 {item.name} · {item.day} 日"
             try:
                 check()
@@ -490,6 +573,6 @@ def run_cleanup(auth, path, year, month, approved, status, check):
                 lines.append(f"{label}　未確認，請勿重送。其餘 {len(approved)-index-1} 筆未執行。")
                 break
             lines.append(label + ("　已回查，休息已刪、輪休及停休保留" if done else "　資料變動，跳過"))
-        return {}, "\n".join([*lines, "請重新查詢全隊以更新月報。"])
+        return {}, "\n".join(lines)
     finally:
         driver.quit()

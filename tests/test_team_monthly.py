@@ -64,6 +64,96 @@ class TestTeam(unittest.TestCase):
         self.assertEqual(team.decide("休0", "", "△", (), (), None, False), "skip")
         self.assertEqual(team.decide("", "補", "△", (), (), None, False), "skip")
 
+    def test_25_people_initial_preview_and_save(self):
+        from contextlib import ExitStack
+        from tempfile import TemporaryDirectory
+        driver=Mock()
+        people=[(i,chr(0x4e10+i),"幹部" if i<=5 else "A班") for i in range(1,28)]
+        plans=[(no,name,kind,{1:"○",2:""},{2:[team.provisional(116,kind,2)]}) for no,name,kind in people]
+        table={name:("小隊長" if kind=="幹部" else "隊員",["",""],["",""]) for _,name,kind in people[:25]}
+        saved=[]
+        entries={name:[] for name in table}
+        def popup(driver,name,*_):
+            driver.person=name
+            return entries[name].copy()
+        def insert(driver,entry):
+            entries[driver.person].append(rt.RestPopupRow(entry,entry.hours,None))
+        def wait(driver,year,month,expected):
+            self.assertEqual(rt.rest_row_counts(entries[driver.person]),expected)
+            return entries[driver.person]
+        with TemporaryDirectory() as temp, ExitStack() as stack:
+            stack.enter_context(patch.object(team,"source",return_value=(plans,[])))
+            stack.enter_context(patch.object(team,"background_driver",return_value=driver))
+            stack.enter_context(patch.object(team,"page_rows",return_value=table))
+            stack.enter_context(patch.object(team,"popup",side_effect=popup))
+            stack.enter_context(patch.object(team,"login"))
+            for k in ("open_duty_base_table","select_base_month","close_current_popup"):
+                stack.enter_context(patch.object(rt,k))
+            def read(name):
+                return dict(enumerate(table[name][1],1))
+            for k,fn in dict(read_monthly_base_row=lambda d,n,days:read(n),
+                    fill_monthly_base_row=lambda d,n,leave,days:table[n][1].__setitem__(0,leave[1]),
+                    click_person_row_save=lambda d,n:saved.append(n),
+                    read_requeried_monthly_row=lambda d,plan:read(plan.name),
+                    fill_and_insert_entry=insert,wait_for_rest_popup=wait).items():
+                stack.enter_context(patch.object(rt,k,side_effect=fn))
+            def run(approved):
+                return team.run_team(("x","y"),None,116,1,False,approved,lambda _:None,
+                                     lambda:None,Path(temp)/"test.db")
+            changes,_=run(None)
+            self.assertFalse(saved)
+            self.assertEqual(len(changes),25)
+            _,text=run(changes)
+            self.assertIn("回查完成 25／25",text)
+            self.assertEqual(saved,list(table))
+            self.assertEqual([v[0].recorded_hours for v in entries.values()],[4]*5+[2]*20)
+
+    def test_selected_days_refresh_preserves_other_people_and_stops(self):
+        from qt_app import overtime_dialog as q
+        rule=q.defaults(115)
+        old=q.Person("甲","隊員",["○休0停2","休2"]+[""]*29,[""]*31,"2")
+        stop=["停休","08–10","2",""]
+        old.details={1:[stop,["休息","08–08","0",""]],2:[["休息","08–10","2",""]]}
+        second=q.Person("乙","隊員",[""]*31,[""]*31,"3")
+        previous=dict(people=[q.snapshot(p,12,rule) for p in (old,second)],queried="before",rule=rule)
+        current=q.Person("甲","隊員",["○停2","休4"]+[""]*29,[""]*31,"2")
+        current.details={1:[stop]}
+        task=dict(action="query",leader="甲",teamDays=[[2,"甲",1]],month="115-12",previous=previous)
+        with patch.object(q,"collect",return_value=[current]) as fetch:
+            result=q.process(task,{"甲":("","")},None,lambda *_:b"x",lambda _:None,lambda:False)
+            self.assertEqual(fetch.call_args.args[-1],{"甲"})
+            self.assertEqual(result["people"][0]["top"][:2],["○停2","休2"])
+            self.assertEqual(result["people"][0]["details"][1],[stop])
+            self.assertEqual(result["people"][1],previous["people"][1])
+            current.details={1:[]}
+            with self.assertRaises(ValueError):
+                q.process(task,{"甲":("","")},None,lambda *_:b"x",lambda _:None,lambda:False)
+
+    def test_direct_edit_checks_original_and_uses_update(self):
+        driver=Mock()
+        old=rt.RestPopupRow(team.provisional(116,"幹部",1),4,Mock())
+        old.delete_button.find_elements.return_value=[Mock()]
+        new=rt.RestEntry(1,1,12,1,16)
+        driver.execute_script.side_effect=[["小時假","休息","01","01",a,"01",b,"4","","確定"]
+                                           for a,b in [("08","12"),("12","16")]]
+        with patch.object(rt,"set_form_values"), patch.object(rt,"js_click",return_value=True) as save:
+            team.edit_single_rest(driver,old,new,lambda:None)
+        save.assert_called_once_with(driver,"_btnUpdate")
+        old.delete_button.click.assert_not_called()
+
+    def test_combined_accepts_both_sources_only_when_unchanged(self):
+        first=team.provisional(115,"A班",1)
+        entries=(rt.RestEntry(1,1,12,1,14),)
+        plan=(1,"甲","A班",{1:""},{1:entries})
+        pair=("隊員",["休2"],[""])
+        rows=[rt.RestPopupRow(first,2,Mock())]
+        for saved,action in [({},"manual"),({1:first},"replace")]:
+            changes,_=team.compare(plan,pair,rows,saved,"rest")
+            self.assertEqual([c.action for c in changes],[action])
+            self.assertTrue(team.matches_review(changes[0],dict(top="休2",lower="",hours=[12,13],old=2)))
+            self.assertFalse(team.matches_review(changes[0],dict(top="休2",lower="",hours=[13,14],old=2)))
+            self.assertFalse(team.compare(plan,pair,rows,saved,"rest",[1])[0])
+
     def test_manual_exact_excel(self):
         old = team.provisional(115, "A班", 2)
         slots = (rt.RestEntry(2,2,22,3,0),rt.RestEntry(2,3,6,3,8))

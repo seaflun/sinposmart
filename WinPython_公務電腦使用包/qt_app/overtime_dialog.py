@@ -89,6 +89,30 @@ def process(task, auth, root, workbook, progress, cancelled):
         path = workbook(year, month)
         if task.get("leader") not in auth:
             raise ValueError("account")
+        if task.get("teamDays"):
+            selected = {name for _,name,_ in task["teamDays"]}
+            refreshed = collect(year,month,auth[task["leader"]],path,progress,cancelled,selected)
+            people = [restore_person(raw) for raw in old["people"]]
+            prior = {(str(p.number),p.name):p for p in people}
+            fresh = {(str(p.number),p.name):p for p in refreshed}
+            for no,name,day in task["teamDays"]:
+                key = str(no),name
+                if key not in fresh or key not in prior:
+                    raise ValueError("invalid")
+                p, current = prior[key],fresh[key]
+                if p.role!=current.role or p.lower[day-1]!=current.lower[day-1]:
+                    raise ValueError("invalid")
+                other = lambda obj: sorted(tuple(x) for x in obj.details.get(day,[]) if x[0]!="休息")
+                if other(p)!=other(current):
+                    raise ValueError("invalid")
+                p.top[day-1] = current.top[day-1]
+                p.details[day] = current.details.get(day,[])
+                if day in current.plan:
+                    p.plan[day] = current.plan[day]
+                p.workdays,p.rest_total = current.workdays,current.rest_total
+            progress(("finish",0,0,""))
+            return dict(month=task["month"],queried=queried,rule=rule,
+                        people=[snapshot(p,month,rule) for p in people])
         people = collect(year, month, auth[task["leader"]], path, progress, cancelled)
         if not people or cancelled():
             raise InterruptedError
@@ -180,9 +204,12 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
     prior = _team_cache.pop(key, None)
     _team_cache.clear()
     checked = time.monotonic()
+    stage = "讀取勤務表"
 
     def progress(text):
-        nonlocal checked
+        nonlocal checked, stage
+        if text!="公務機核對中，請稍候":
+            stage = text
         if cancelled():
             raise InterruptedError
         send(dict(ticket, action="team_progress", text=text))
@@ -197,22 +224,27 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
     ready = False
     extra = {}
     try:
-        if not preview and (not prior or time.monotonic()-prior[0] > 1200):
+        direct = task["mode"] in ("rest","rotation")
+        if direct and (preview or not task.get("review") or not task.get("nasBook")):
+            raise ValueError("invalid")
+        if not direct and not preview and (not prior or time.monotonic()-prior[0] > 1200):
             raise ValueError
         year, month = map(int, task["month"].split("-"))
         path = receive_book(send, task) if task.get("nasBook") else (workbook or fixed_workbook)(year, month)
         if task["mode"]=="manual" and not isinstance(path,bytes):
             raise ValueError("book")
         digest = hashlib.sha256(path).digest() if isinstance(path, bytes) else None
-        if not preview and digest != prior[2]:
+        if direct and (not digest or digest.hex()!=task.get("digest")):
+            raise ValueError("book")
+        if not direct and not preview and digest != prior[2]:
             raise ValueError("book")
         if not path:
             text = "找不到當月 Excel 名冊，未執行。"
         else:
             check()
-            if task["mode"] == "cleanup":
-                approved = None
-                if not preview:
+            if task["mode"] in ("cleanup","rotation"):
+                approved = task["review"] if direct else None
+                if not direct and not preview:
                     ids = task["selected"]
                     if not ids or len(ids) != len(set(ids)):
                         raise ValueError
@@ -223,7 +255,11 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
             else:
                 ledger = Path(__file__).resolve().parents[2] / "local_data/DutyAutomation/team_provisional.sqlite"
                 manual = task["mode"]=="manual"
-                approved = None if preview else prior[1]
+                approved = None if preview or direct else prior[1]
+                if direct:
+                    approved = {}
+                    for item in task["review"]:
+                        approved.setdefault((item["no"],item["name"]),[]).append(item)
                 if manual and not preview:
                     ids = task["selected"]
                     if not ids or len(ids)!=len(set(ids)) or not set(ids)<=set(approved):
@@ -233,10 +269,10 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                         if token in ids:
                             chosen[person] = chosen.get(person,())+(c,)
                     approved = chosen
-                if task["mode"] not in ("initial","correct","manual"):
+                if task["mode"] not in ("initial","correct","manual","rest"):
                     raise ValueError
                 changes, text = run_team(auth[task["leader"]], path, year, month,
-                                         "manual" if manual else task["mode"]=="correct",
+                                         "rest" if direct else "manual" if manual else task["mode"]=="correct",
                                          approved, progress, check, ledger, **({"protected":task["protected"]}
                                          if "protected" in task else {}))
                 if manual and preview:
@@ -249,14 +285,14 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                 ready = True
     except Exception as exc:
         text = ("NAS 勤務表讀取失敗或已變動，請重新選檔並預覽。" if str(exc) == "book" else
-                "預覽未完成，請確認幹部、勤務表及 Google 來源月份。" if preview else
-                "預覽失效或作業中斷。請先回查已送出的資料，勿重送。")
+                f"{stage} · {type(exc).__name__} · " + ("預覽未完成，未登打。" if preview else
+                "作業中斷。請先回查已送出的資料，勿重送。"))
     send(dict(ticket, action="team_result", text=text, ready=ready, **extra))
 
 
 def execute_one(send, auth, root, workbook, cancelled, channel="legacy"):
     task = send({"action":"claim", "leaders":list(auth or {}), "channel":channel,
-                 "daily":channel!="desk", "manualExcel":channel=="desk", "team":channel!="query", "cleanup":channel!="query",
+                 "daily":channel!="desk", "directReview":channel=="desk", "teamRefresh":channel=="query", "manualExcel":channel=="desk", "team":channel!="query", "cleanup":channel!="query",
                  "books":True, "completedList":channel!="desk"}).get("task")
     if not task:
         return
@@ -354,7 +390,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.13.1950"
+WORKER_VERSION = "2026.12.13.2119"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

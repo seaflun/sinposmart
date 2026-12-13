@@ -281,7 +281,7 @@ def query_statistics(driver, people, year, month):
     attach_stats(people, data, year, month)
 
 
-def collect(year, month, credentials, path, progress, cancelled):
+def collect(year, month, credentials, path, progress, cancelled, selected=None):
     import rest_time_automation as rt
     from duty_rehearsal import login
     progress("啟動背景瀏覽器")
@@ -313,6 +313,10 @@ def collect(year, month, credentials, path, progress, cancelled):
             });
         """)
         people = parse_base(rows, days)
+        if selected is not None:
+            people = [p for p in people if p.name in selected]
+            if len(people)!=len(selected):
+                raise ValueError("invalid")
         if path:
             progress("讀取 Excel 原排休息")
             try:
@@ -360,6 +364,10 @@ def collect(year, month, credentials, path, progress, cancelled):
                 driver.switch_to.window(main)
         if cancelled():
             return []
+        if selected is not None:
+            if any(p.warnings or not p.details for p in people):
+                raise ValueError("unavailable")
+            return people
         progress("比對人員停休統計表")
         try:
             query_statistics(driver, people, year, month)
