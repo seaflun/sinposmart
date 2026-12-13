@@ -94,6 +94,58 @@ class TestOvertime(unittest.TestCase):
         with self.assertRaises(ValueError):
             attach_stats(people, [["115/12/03","新坡分隊","隊員","甲","1","1"]],115,11)
 
+    def test_completed_range_and_owner(self):
+        from app_core.overtime_browser import sent_range, header_matches
+        self.assertEqual(sent_range(115,12), ("2026-11-01","2026-12-31"))
+        self.assertEqual(sent_range(116,1), ("2026-12-01","2027-01-31"))
+        self.assertEqual(sent_range(117,2)[1], "2028-02-29")
+        self.assertTrue(header_matches("差勤 新坡分隊 甲 2026-12-13 日", "甲"))
+        for h in ["新坡分隊 甲乙 2026-12-13", "其他 甲 2026-12-13", "新坡分隊 乙 2026-12-13"]:
+            self.assertFalse(header_matches(h,"甲"))
+
+    def test_only_public_stop_and_moves_in_notes(self):
+        from app_core.overtime import reports, stop_reason
+        p = Person("甲","隊員",["婚","公2","○停1","休0","休4"],["婚","公2","停1","",""],"28",
+                   plan={4:2,5:4},moves=[[4,5,2,"火警"]])
+        p.details={1:[("婚假","08–20","8","一般假")],2:[("公假","08–10","2","受訓")]}
+        p.approvals={3:[(1,"補休","08–09","緊急救護 出勤時間:0655")]}
+        notes = reports(p,12,defaults(116))[0]
+        for word in ("救護出勤","受訓","補於05日"):
+            self.assertIn(word,notes)
+        for word in ("婚假","一般假","0655","尚缺"):
+            self.assertNotIn(word,notes)
+        self.assertEqual(stop_reason("火警出勤"),"火警出勤")
+        self.assertEqual(stop_reason("交班"),"交班")
+        self.assertEqual(stop_reason("救護教育訓練"),"救護教育訓練")
+        self.assertIn("待核",stop_reason("火警、救護"))
+
+    def test_targeted_recheck(self):
+        from unittest.mock import patch
+        from qt_app.overtime_dialog import process, snapshot
+        people = [Person(name,"隊員",["○停1"],["停1"],number) for name,number in
+                  (("甲","2"),("乙","8"),("丙","28"))]
+        task = dict(action="missing",month="115-12",targets=[["2","甲"],["28","丙"]],
+                    previous={"people":[snapshot(p,12,defaults(115)) for p in people]})
+        with patch("qt_app.overtime_dialog.personal",return_value={1:[(1,"補休","08–09","火警")]}) as call:
+            result = process(task,None,"",None,None,lambda:False)
+            self.assertEqual([c.args[1] for c in call.call_args_list],["甲","丙"])
+            self.assertEqual([p["pending"] for p in result["people"]],[[],[1],[]])
+
+    def test_completed_documents_match_approved_date_and_owner(self):
+        from unittest.mock import Mock
+        from app_core.overtime_browser import documents
+        driver = Mock()
+        rows = []
+        for idx, (name,date,status) in enumerate([("甲","2026-12-02","核准"),("乙","2026-12-02","核准"),
+                                                  ("甲","2026-11-02","核准"),("甲","2026-12-09","取消")]):
+            row = Mock()
+            row.find_elements.return_value = [Mock(text=x) for x in
+                [str(idx),"新坡分隊",name,"加班(停休)","火警",date,status,""]]
+            row.find_elements.return_value[-1].find_elements.return_value = [Mock()]
+            rows.append(row)
+        driver.find_elements.return_value = rows
+        self.assertEqual(list(documents(driver,"甲","2026-12-",{2,9})),["0"])
+
     def test_own_row(self):
         from app_core.overtime_browser import approved
         period = "2026-11-09 08:00 ~ 2026-11-09 11:00"

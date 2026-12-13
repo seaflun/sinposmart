@@ -86,17 +86,22 @@ def process(task, auth, root, workbook, progress, cancelled):
         if action == "review" and "無效" in audit(people[task["index"]], rule)[0]:
             raise ValueError("invalid")
     elif action in ("verify","missing"):
-        for p in people if action == "missing" else [people[task["index"]]]:
+        targets = people if action == "missing" else [people[task["index"]]]
+        if "targets" in task:
+            targets = [p for p in people if [str(p.number),p.name] in task["targets"]]
+            if not targets or len(targets) != len(task["targets"]) or len({p.name for p in targets}) != len(targets):
+                raise ValueError("invalid")
+        for p in targets:
             if cancelled():
                 raise InterruptedError
-            days = pending_days(p) if action == "missing" else {
+            days = pending_days(p) if action == "missing" and "targets" not in task else {
                 d for d, row in enumerate(p.lower, 1) if "停" in row+p.top[d-1] or d in p.stats}
             if not days:
                 continue
             if task["action"] == "query" and any(w.startswith("統計查詢未確認") for w in p.warnings):
                 p.warnings.append("統計來源未確認，暫停自動補查，請重查全隊或手動補查")
                 continue
-            p.warnings = [s for s in p.warnings if not s.startswith("本人補查")]
+            p.warnings = [s for s in p.warnings if not s.startswith(("本人補查","沿用上次本人單"))]
             try:
                 results = personal(root, p.name, year, month, days, progress, cancelled)
                 p.approvals.update(results)
@@ -105,8 +110,9 @@ def process(task, auth, root, workbook, progress, cancelled):
                     p.warnings.append("本人補查未見核准列 " + "、".join(map(str,sorted(missing))) + " 日")
             except InterruptedError:
                 raise
-            except Exception:
-                p.warnings.append("本人補查未完成，請確認 Worker 本人帳號與差勤查詢月份")
+            except Exception as exc:
+                from app_core.overtime_browser import PortalError
+                p.warnings.append("本人補查：" + (str(exc) if isinstance(exc, PortalError) else "背景查詢未完成"))
     if cancelled():
         raise InterruptedError
     return dict(month=task["month"], queried=queried, rule=rule,
@@ -174,7 +180,7 @@ def run_web_team(send, task, auth, cancelled):
 
 
 def execute_one(send, auth, root, workbook, cancelled):
-    task = send({"action":"claim", "leaders":list(auth or {}), "daily":True, "team":True, "cleanup":True}).get("task")
+    task = send({"action":"claim", "leaders":list(auth or {}), "daily":True, "team":True, "cleanup":True, "completedList":True}).get("task")
     if not task:
         return
     if task["action"] in ("preview","confirm"):

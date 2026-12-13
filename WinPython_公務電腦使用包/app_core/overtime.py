@@ -157,6 +157,19 @@ def known_leave(cell):
     return not cell.strip() or bool(re.fullmatch(r"(?:連?(?:差假|[○⊙△補停病事公外榮喪產婚特差出●生家娩流陪前休其□安勤延路❤原器災疫消]\ufe0f?)\d*\s*)+", cell.strip()))
 
 
+def stop_reason(reason):
+    text = (reason or "").strip()
+    rescue = "救護" in text
+    fire = "火警" in text or "火災" in text
+    if re.search("訓練|講習|演練|宣導|課程|授課", text):
+        return text
+    if rescue and fire:
+        return "事由待核（" + text + "）"
+    if rescue or fire:
+        return "救護出勤" if rescue else "火警出勤"
+    return text or "事由待補"
+
+
 def reports(p, month, rule):
     summary, transfers = audit(p, rule)
     leave, stops, other = [], [], []
@@ -180,7 +193,7 @@ def reports(p, month, rule):
         entries = [(period, reason) for kind, period, _, reason in details if kind == "停休"]
         if p.approvals.get(day):
             entries = [(a[2], a[3]) for a in p.approvals[day]]
-        info = "、".join(f"{period} {reason or '事由待補'}" for period, reason in entries)
+        info = "、".join(f"{period} {stop_reason(reason)}" for period, reason in entries)
         stats = p.stats.get(day, [])
         use = classify(amount, stats, [a[:2] for a in p.approvals.get(day, [])])
         raw = "、".join(f"{h}報支{paid if paid is not None else '未明'}" for h, paid in stats) or "未見列"
@@ -193,9 +206,7 @@ def reports(p, month, rule):
     if not p.stats and stops and not any("統計查詢" in w for w in p.warnings):
         summary += "　統計整人未見，確認查詢狀態"
     prefix = f"{p.number}番 {p.name}" if p.number else p.name
-    notes = sorted(leave + other + stops + [f"{month:02}/" + x for x in transfers])
-    if "無效" in summary:
-        notes.append(summary)
+    notes = sorted(leave + stops + [f"{month:02}/" + x for x in transfers if "補於" in x])
     return ("\n".join(f"{prefix}　{x}" for x in notes),
             "\n".join([prefix + "　" + summary, *p.warnings, "公假", *leave, "其他差假", *other,
                        "停休", *stops, "休息遞補", *transfers]),

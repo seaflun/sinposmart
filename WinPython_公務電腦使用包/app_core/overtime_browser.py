@@ -4,7 +4,7 @@ import ctypes
 from ctypes import wintypes
 import subprocess
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import re
@@ -401,23 +401,6 @@ def is_flow(url):
     return u.scheme == "https" and u.netloc == "flow.tyfd.gov.tw" and u.path.startswith("/EIP/")
 
 
-def find_frame(driver, marker, depth=0, read=None):
-    if depth > 4:
-        return False
-    if is_flow(driver.execute_script("return location.href")) and driver.execute_script(
-            "return document.body.innerText.includes(arguments[0])", marker):
-        result = read(driver) if read else True
-        if result:
-            return result
-    for frame in driver.find_elements(By.CSS_SELECTOR, "frame,iframe"):
-        driver.switch_to.frame(frame)
-        result = find_frame(driver, marker, depth+1, read)
-        if result:
-            return result
-        driver.switch_to.parent_frame()
-    return False
-
-
 def documents(driver, name, prefix, wanted):
     rows = driver.find_elements(By.CSS_SELECTOR, "tr")
     found = {}
@@ -453,76 +436,188 @@ def open_menu(browser, label, allowed, depth=0):
     return False
 
 
+def sent_range(year, month):
+    first = datetime(year+1911, month, 1)
+    prior = (first - timedelta(days=1)).replace(day=1)
+    return prior.date().isoformat(), first.replace(day=calendar.monthrange(first.year, month)[1]).date().isoformat()
+
+
+def header_matches(text, name):
+    return bool(name and re.search(r"新坡分隊\s*" + re.escape(name) + r"\s*\d{4}-\d\d-\d\d\b", text))
+
+
+class PortalError(RuntimeError):
+    pass
+
+
+def completed_records(driver, name, year, month, wanted, check):
+    from selenium.common.exceptions import StaleElementReferenceException, NoSuchFrameException
+    wait = WebDriverWait(driver, 30, ignored_exceptions=(StaleElementReferenceException, NoSuchFrameException))
+
+    def unique(selector):
+        visible = [e for e in driver.find_elements(By.CSS_SELECTOR, selector) if e.is_displayed() and e.is_enabled()]
+        return visible[0] if len(visible) == 1 else None
+
+    def frame(selector):
+        frames = driver.find_elements(By.CSS_SELECTOR, selector)
+        if len(frames) != 1:
+            return False
+        driver.switch_to.frame(frames[0])
+        return is_flow(driver.execute_script("return location.href"))
+
+    def scope(level):
+        check()
+        driver.switch_to.default_content()
+        if not is_flow(driver.current_url) or not frame("frame[name=ap_frame]"):
+            return False
+        text = driver.find_element(By.TAG_NAME, "body").text
+        if not header_matches(text, name):
+            if re.search(r"\d{4}-\d\d-\d\d", text):
+                raise PortalError("右上角單位或姓名不符，已停止")
+            return False
+        if level == "header":
+            return True
+        driver.switch_to.default_content()
+        return frame("frame[name=subap_frame]") and (level == "menu" or frame("iframe#main"))
+
+    def lookup(level, read):
+        return wait.until(lambda _: scope(level) and read())
+
+    def menu(label):
+        matches = driver.find_elements(By.XPATH, "//*[normalize-space(translate(text(),' ',' '))='"+label+"']")
+        visible = [e for e in matches if e.is_displayed()]
+        return visible[0] if len(visible) == 1 else None
+
+    opened = False
+
+    def dashboard(_):
+        nonlocal opened
+        check()
+        for handle in driver.window_handles:
+            driver.switch_to.window(handle)
+            url = urlsplit(driver.current_url)
+            if is_flow(driver.current_url):
+                return True
+            if not opened and url.scheme == "https" and url.netloc == "oa.tyfd.gov.tw":
+                if driver.find_elements(By.ID, "login_name"):
+                    continue
+                if open_menu(driver, "差勤管理作業", lambda u: urlsplit(u).scheme == "https"
+                             and urlsplit(u).netloc == "oa.tyfd.gov.tw"):
+                    opened = True
+                    return False
+        return False
+
+    stage = "入口網差勤管理作業"
+    try:
+        wait.until(dashboard)
+        stage = "右上角單位與姓名核對"
+        lookup("header", lambda: True)
+        stage = "差勤首頁"
+        if not (scope("menu") and menu("簽核作業")):
+            lookup("main", lambda: menu("差勤")).click()
+        stage = "簽核作業"
+        lookup("menu", lambda: menu("簽核作業")).click()
+        stage = "已完成文件列表"
+        lookup("menu", lambda: menu("已完成文件列表")).click()
+        stage = "送件期間"
+        dates = sent_range(year, month)
+        selectors = ["input[id$='_sdate_txt_Date']", "input[id$='_edate_txt_Date']"]
+        for selector, value in zip(selectors, dates):
+            field = lookup("main", lambda: unique(selector))
+            field.clear()
+            field.send_keys(value, "\ue004")
+        stage = "停休申請單與核准篩選"
+        for label in ("停休申請單", "核准"):
+            tag = lookup("main", lambda: unique_label(driver, label))
+            checkbox = driver.find_element(By.ID, tag.get_attribute("for"))
+            if not checkbox.is_selected():
+                tag.click()
+            if not checkbox.is_selected():
+                raise ValueError
+        submit = lookup("main", lambda: unique("input[id$='_Button_Submit'][value='確定']"))
+        if tuple(unique(s).get_attribute("value") for s in selectors) != dates:
+            raise PortalError("送件期間回讀不符")
+        submit.click()
+        stage = "已結案文件查詢結果"
+        prefix = f"{year+1911}-{month:02}-"
+        results = defaultdict(list)
+        seen = set()
+
+        def listing():
+            body = driver.find_element(By.TAG_NAME, "body").text
+            if "已結案文件列表" not in body:
+                return False
+            if "文件代號" in body and "簽核狀態" in body:
+                return True
+            return any(word in body for word in ("無資料", "查無", "沒有符合"))
+
+        for page in range(1, 101):
+            lookup("main", listing)
+            selected = documents(driver, name, prefix, wanted)
+            for doc in selected:
+                if doc in seen:
+                    continue
+                stage = "核准單檢視"
+                dt, view = lookup("main", lambda: documents(driver, name, prefix, wanted).get(doc))
+                view.click()
+                stage = "本人用途別與時數"
+                def detail():
+                    text = driver.find_element(By.TAG_NAME, "body").text
+                    return "加班(停休)申請單" in text and "用途別" in text and unique("input[value='回列表頁']")
+                back = lookup("main", detail)
+                rows = approved(table_rows(driver), name, dt)
+                if not rows:
+                    raise PortalError("核准單未見同名同日明細")
+                results[int(dt[-2:])].extend(rows)
+                seen.add(doc)
+                stage = "回列表頁"
+                back.click()
+                lookup("main", listing)
+            stage = "文件翻頁"
+            links = driver.find_elements(By.CSS_SELECTOR, "a[href*='Page$'],a[href*='Page%24']")
+            more = [e for e in links if e.is_displayed() and e.text.strip() == str(page+1)]
+            if not more:
+                more = [e for e in links if e.is_displayed() and e.text.strip() in ("下一頁", ">", "›", "下頁")]
+            if not more:
+                return dict(results)
+            next_link, = more
+            next_link.click()
+            from selenium.webdriver.support.expected_conditions import staleness_of
+            wait.until(staleness_of(next_link))
+        raise PortalError("文件頁數超出上限")
+    except (InterruptedError, PortalError):
+        raise
+    except Exception as exc:
+        raise PortalError(stage+"未完成") from exc
+
+
+def unique_label(driver, label):
+    matches = [e for e in driver.find_elements(By.CSS_SELECTOR, "label[for]")
+               if e.is_displayed() and e.text.strip() == label]
+    return matches[0] if len(matches) == 1 else None
+
+
 def personal(root, name, year, month, wanted, progress, cancelled):
-    """Use the duty GUI login in a separate browser for this employee only."""
-    from selenium.common.exceptions import StaleElementReferenceException
     from app_core.login_verifier import run_oa_login
-    account, password = worker_login(root, name)
-    prefix = f"{year+1911}-{month:02}-"
+
+    def check():
+        if cancelled():
+            raise InterruptedError
+
+    check()
+    try:
+        account, password = worker_login(root, name)
+    except Exception as exc:
+        raise PortalError("Worker 本人帳號無法唯一讀取") from exc
     driver = background_driver()
     try:
-        if cancelled():
-            return {}
-        def check_session():
-            if cancelled():
-                raise InterruptedError
-
         progress("查核本人差勤")
-        run_oa_login(driver, account, password, attempts=3, submit_limit=1, before_submit=check_session)
-        check_session()
-        wait = WebDriverWait(driver, 30, ignored_exceptions=(StaleElementReferenceException,))
-
-        opened = set()
-
-        def oa(url):
-            return urlsplit(url).scheme == "https" and urlsplit(url).netloc == "oa.tyfd.gov.tw"
-
-        def ready(browser):
-            if cancelled():
-                raise InterruptedError
-            for handle in browser.window_handles:
-                browser.switch_to.window(handle)
-                url = browser.current_url
-                if oa(url) and "oa" not in opened and not browser.find_elements(By.ID, "login_name"):
-                    if open_menu(browser, "差勤系統", oa):
-                        opened.add("oa")
-                        return False
-                if not is_flow(url):
-                    continue
-                opened.add("oa")
-                records = find_frame(browser, "已結案文件列表",
-                                     read=lambda frame: documents(frame, name, prefix, wanted))
-                if records:
-                    return records
-                browser.switch_to.default_content()
-                if "flow" not in opened and open_menu(browser, "已結案文件列表", is_flow):
-                    opened.add("flow")
-                    return False
-            return False
-
-        selected = wait.until(ready)
-        results = defaultdict(list)
-        for doc in list(selected):
-            if cancelled():
-                return {}
-            dt, view = wait.until(ready)[doc]
-            view.click()
-
-            def loaded(browser):
-                if cancelled():
-                    raise InterruptedError
-                browser.switch_to.default_content()
-                return find_frame(browser, "用途別") and "加班(停休)申請單" in browser.find_element(By.TAG_NAME, "body").text
-
-            WebDriverWait(driver, 20, ignored_exceptions=(StaleElementReferenceException,)).until(loaded)
-            rows = table_rows(driver)
-            if not is_flow(driver.current_url):
-                raise ValueError("本人單來源未確認")
-            evidence = approved(rows, name, dt)
-            if evidence:
-                results[int(dt[-2:])].extend(evidence)
-            back, = driver.find_elements(By.CSS_SELECTOR, 'input[value="回列表頁"]')
-            back.click()
-        return dict(results)
+        try:
+            run_oa_login(driver, account, password, attempts=3, submit_limit=1, before_submit=check)
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            raise PortalError("入口網登入未完成") from exc
+        return completed_records(driver, name, year, month, wanted, check)
     finally:
         driver.quit()
