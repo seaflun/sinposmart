@@ -264,6 +264,9 @@ def process(task, auth, root, workbook, progress, cancelled):
             except Exception as exc:
                 from app_core.overtime_browser import PortalError
                 if action=="verify":
+                    from app_core.overtime_browser import LoginFailure
+                    if isinstance(exc,LoginFailure):
+                        raise
                     raise ValueError("attendance") from None
                 p.warnings.append("本人補查：" + (str(exc) if isinstance(exc, PortalError) else "背景查詢未完成"))
     if cancelled():
@@ -460,7 +463,9 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy"):
         if lease_lost:
             return
         code = "closed" if cancelled() else str(error) if str(error) in ("invalid","account","book","identity","attendance") else "unavailable"
-        from app_core.overtime_browser import BaseReadError
+        from app_core.overtime_browser import BaseReadError, LoginFailure
+        if isinstance(error,LoginFailure) and not cancelled():
+            code = error.code
         if isinstance(error,BaseReadError) and not cancelled():
             code = "base_"+str(error)
         send(dict(ticket, action="failed", code=code))
@@ -501,7 +506,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.14.0123"
+WORKER_VERSION = "2026.12.14.0153"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

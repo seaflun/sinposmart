@@ -888,6 +888,16 @@ query_main(sys.argv[3])
             with self.assertRaises(ValueError):
                 call()
 
+    def test_login_diagnostic_does_not_publish_exception_text(self):
+        from app_core.overtime_browser import login_failure
+        for reason,code in [("oa_credentials_rejected","oa_credentials"),("oa_captcha_rejected","oa_captcha"),
+                            ("oa_password_change_required","oa_password"),("private","oa_unknown")]:
+            exc = RuntimeError("private")
+            exc.reason_code=reason
+            failure=login_failure(exc)
+            self.assertEqual(failure.code,code)
+            self.assertNotIn("private",str(failure))
+
     def test_person_verify_failure_does_not_publish_empty_periods(self):
         from unittest.mock import patch
         from qt_app import overtime_dialog as q

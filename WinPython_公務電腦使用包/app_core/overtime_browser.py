@@ -417,7 +417,13 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None, 
         if cancelled():
             return []
         progress("登入勤務系統")
-        login(driver, *credentials)
+        try:
+            login(driver, *credentials)
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            from duty_rehearsal import DutyCredentialsRejectedError
+            raise LoginFailure("duty_credentials" if isinstance(exc,DutyCredentialsRejectedError) else "duty_login") from None
         if include_stats:
             from duty_rehearsal import query_authenticated_person_name
             actual = rt.current_login_name(driver) or query_authenticated_person_name(driver,credentials[0])
@@ -641,6 +647,30 @@ def header_matches(text, name):
 
 class PortalError(RuntimeError):
     pass
+
+
+LOGIN_ERRORS = {"oa_credentials":"入口網明確拒絕帳號或密碼","oa_captcha":"入口網驗證碼未通過或未完成辨識",
+    "oa_password":"入口網密碼到期或須更新","oa_locked":"入口網帳號鎖定或停用",
+    "oa_timeout":"入口網頁面載入或登入確認逾時","oa_unknown":"入口網登入未完成，未確認是帳密錯誤",
+    "oa_saved":"無法讀取唯一的本人入口網帳號","duty_credentials":"勤務系統明確拒絕帳號或密碼",
+    "duty_login":"勤務登入未完成，未確認是帳密錯誤"}
+
+
+class LoginFailure(PortalError):
+    def __init__(self, code):
+        super().__init__(LOGIN_ERRORS[code])
+        self.code = code
+
+
+def login_failure(exc):
+    reason = getattr(exc, "reason_code", "")
+    code = {"oa_credentials_rejected":"oa_credentials","oa_account_locked":"oa_locked",
+            "oa_password_change_required":"oa_password","oa_password_expired":"oa_password",
+            "oa_login_page_failed":"oa_timeout","oa_login_form_timeout":"oa_timeout",
+            "oa_login_verification_timeout":"oa_timeout"}.get(reason, "oa_unknown")
+    if str(reason).startswith("oa_captcha_") or reason=="oa_ocr_unavailable":
+        code = "oa_captcha"
+    return LoginFailure(code)
 
 
 def _duty_parts(a,b):
@@ -957,7 +987,7 @@ def personal(root, name, year, month, wanted, progress, cancelled, leave=None, p
     try:
         account, password = worker_login(root, name)
     except Exception as exc:
-        raise PortalError("Worker 本人帳號無法唯一讀取") from exc
+        raise LoginFailure("oa_saved") from None
     driver = background_driver()
     try:
         progress("查核本人差勤")
@@ -966,7 +996,7 @@ def personal(root, name, year, month, wanted, progress, cancelled, leave=None, p
         except InterruptedError:
             raise
         except Exception as exc:
-            raise PortalError("入口網登入未完成") from exc
+            raise login_failure(exc) from None
         return completed_records(driver, name, year, month, wanted, check, leave, public_leave, warnings)
     finally:
         driver.quit()
