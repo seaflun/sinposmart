@@ -284,29 +284,35 @@ def query_statistics(driver, people, year, month, *, only_selected=False):
     attach_stats(people, data, year, month)
 
 
-def rest_check(driver, year, month):
+def rest_check(driver, year, month, person=None):
     """Read the desk parser's input. Never send free text, identifiers or controls."""
     import rest_time_automation as rt
+    from app_core.overtime import rest_time_fields
+
     class Inspect:
-        rows = None
         def execute_script(self, script):
-            self.rows = driver.execute_script(script)
-            return self.rows
-    probe = Inspect()
+            rows = driver.execute_script(script)
+            # An older desk can still be waiting for its handoff update.
+            for row in rows or []:
+                row["fields"] = rest_time_fields(row["fields"])
+            return rows
+
     try:
-        rows = rt.read_rest_popup(probe,year,month)
-    except RuntimeError:
-        for item in probe.rows or []:
-            fields = item.get("fields",[])
-            try:
-                rt.parse_rest_popup_row(fields,year,month)
-            except (TypeError,ValueError):
-                shape = [s if re.fullmatch(r"(?:[0-9]{1,2}(?::00|時|日)?|小時|通過|核准|修改|刪除)",s)
-                         else "文字" for s in fields[:10]]
-                return f"休息明細格式待核（{len(fields)} 欄）" + "、".join(shape)
+        rows = rt.read_rest_popup(Inspect(),year,month)
+    except (KeyError,TypeError,RuntimeError):
         return "休息明細格式待核"
     if rows is None:
         return "休息明細缺少編輯欄位"
+    if person is not None:
+        from app_core.overtime import rotation_rest_error
+        from app_core.team_monthly import candidate, protected_rows
+        for day,cell in enumerate(person.top,1):
+            if not rotation_rest_error(cell):
+                continue
+            pair = (person.role,person.top,person.lower)
+            match = candidate(person.number,person.name,pair,day,rows,protected_rows(driver,day))
+            if not match:
+                return f"{day} 日輪休明細或刪除按鈕待核"
     if any(r.recorded_hours==0 and r.delete_button is None for r in rows):
         return "休0 缺少唯一刪除按鈕"
     return ""
@@ -336,13 +342,6 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None, 
         if rt.extract_base_month_from_text(rt.current_page_text(driver)) != (year, month):
             raise ValueError("基準表月份未確認")
         notice = ""
-        if include_stats:
-            try:
-                rt.select_base_month(driver,year,month,acknowledge_alerts=True)
-            except RuntimeError:
-                if rt.extract_base_month_from_text(rt.current_page_text(driver))!=(year,month):
-                    raise
-                notice = "月份重查未確認"
         days = calendar.monthrange(year+1911, month)[1]
         rows = driver.execute_script("""
             return Array.from(document.querySelectorAll('tr')).filter(r=>r.offsetWidth &&
@@ -393,7 +392,7 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None, 
                         or f"{year}{month:02}" not in text):
                     raise ValueError("個人月份不符")
                 if include_stats:
-                    notice = "、".join(filter(None,[notice,rest_check(driver,year,month)]))
+                    notice = rest_check(driver,year,month,p)
                 for row in table_rows(driver):
                     if len(row) < 7 or not row[2].isdigit() or not row[1] or not 1 <= int(row[2]) <= days:
                         continue

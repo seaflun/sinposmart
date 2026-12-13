@@ -818,9 +818,11 @@ query_main(sys.argv[3])
         row=dict(fields=["6","08","08","0"],deleteButton=Mock())
         driver.execute_script.return_value=[row]
         self.assertEqual(rest_check(driver,115,12),"")
-        row["fields"].append("private")
+        row["fields"].append("出勤未休")
+        self.assertEqual(rest_check(driver,115,12),"")
+        row["fields"][1]="private"
         detail=rest_check(driver,115,12)
-        self.assertIn("5 欄",detail)
+        self.assertIn("格式待核",detail)
         self.assertNotIn("private",detail)
         row["deleteButton"].click.assert_not_called()
 

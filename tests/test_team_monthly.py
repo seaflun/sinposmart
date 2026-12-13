@@ -1,3 +1,4 @@
+import os
 import unittest
 from pathlib import Path
 import sys
@@ -21,6 +22,52 @@ class TestTeam(unittest.TestCase):
         self.assertEqual(receive_book(send, task), raw)
         with self.assertRaises(ValueError):
             receive_book(lambda data: dict(send(data),digest="x"), task)
+
+    @unittest.skipUnless(os.environ.get("SINPOSMART_FORM_TEST_CHROMEDRIVER"),"需本機 ChromeDriver")
+    def test_rotation_popup_with_rest_memos(self):
+        from urllib.parse import quote
+        from selenium import webdriver
+        from selenium.webdriver.chrome.service import Service
+        options = webdriver.ChromeOptions()
+        options.add_argument("--headless=new")
+        driver=webdriver.Chrome(service=Service(os.environ["SINPOSMART_FORM_TEST_CHROMEDRIVER"]),options=options)
+        self.addCleanup(driver.quit)
+        driver.get("data:text/html;charset=utf-8,"+quote("""
+          <select id="_selOFFTYPE"></select><button id="_btnInsert">新增</button>
+          <table><tbody>
+          <tr><td>日假</td><td>輪休</td><td>6</td><td>08</td><td>20</td><td>8</td><td></td><td><button>刪除</button></td></tr>
+          <tr><td>小時假</td><td>停休</td><td>6</td><td>08</td><td>10</td><td>2</td><td>出勤</td><td>通過</td><td><button>刪除</button></td></tr>
+          <tr><td>小時假</td><td>休息</td><td>6</td><td>08</td><td>08</td><td>0</td><td>出勤未休</td><td><button id="rest" onclick="this.closest('tr').remove()">刪除</button></td></tr>
+          <tr><td>小時假</td><td>休息</td><td>11</td><td>04</td><td>08</td><td>4</td><td>補回</td><td><button>刪除</button></td></tr>
+          </tbody></table>"""))
+        pair=("隊員",[""]*5+["○休0停2"],[""]*5+["停2"])
+        from app_core.overtime_browser import rest_check
+        from app_core.overtime import Person
+        self.assertEqual(rest_check(driver,115,12,Person("甲",*pair,"2")),"")
+        before=team.protected_rows(driver,6)
+        rows=rt.read_rest_popup(driver,115,12)
+        item=team.candidate(2,"甲",pair,6,rows,before)
+        self.assertIsNotNone(item)
+        self.assertEqual(len(before),2)
+        target,=[r for r in rows if r.key==item.key]
+        self.assertEqual(target.delete_button.get_attribute("id"),"rest")
+        target.delete_button.click()
+        self.assertEqual(team.protected_rows(driver,6),before)
+        self.assertEqual([r.entry.duty_day for r in rt.read_rest_popup(driver,115,12)],[11])
+
+    def test_rest_note_does_not_change_day_hours_or_controls(self):
+        driver=Mock()
+        button=Mock()
+        for times in (["06","08","08","0"],["06","06","08","06","08","0"]):
+            driver.execute_script.return_value=[{"fields":times+["出勤未休"],"deleteButton":button}]
+            row,=rt.read_rest_popup(driver,115,12)
+            self.assertEqual((row.entry.duty_day,row.recorded_hours),(6,0))
+            self.assertIs(row.delete_button,button)
+        for fields in (["06","08","","0","出勤"],["06","08","08","0","2"],["06","08","08","0","11:30"]):
+            driver.execute_script.return_value=[{"fields":fields,"deleteButton":button}]
+            with self.assertRaises(RuntimeError):
+                rt.read_rest_popup(driver,115,12)
+        button.click.assert_not_called()
 
     def test_rotation_cleanup_only_exact_rest(self):
         row = rt.RestPopupRow(rt.RestEntry(1,1,8,1,8),0,Mock())

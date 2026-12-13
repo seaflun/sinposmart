@@ -1253,6 +1253,7 @@ def open_person_popup(driver, person: PersonLink) -> None:
 
 
 def read_rest_popup(driver, roc_year: int, month: int) -> list[RestPopupRow] | None:
+    from app_core.overtime import rest_time_fields
     result = driver.execute_script(
         r"""
         if (!document.getElementById('_selOFFTYPE') || !document.getElementById('_btnInsert')) return null;
@@ -1281,7 +1282,9 @@ def read_rest_popup(driver, roc_year: int, month: int) -> list[RestPopupRow] | N
             }
             const candidates = Array.from(row.querySelectorAll('input[type=button], input[type=submit], button, a'))
                 .filter(button => !button.disabled && /^刪除(?:本筆|此筆|該筆|紀錄)?$/.test(normalize(button.value || button.innerText || button.title)));
-            result.push({fields: cells.slice(rest + 1).filter(Boolean),
+            const fields = cells.slice(rest + 1);
+            while (fields.length && !fields[fields.length - 1]) fields.pop();
+            result.push({fields,
                          deleteButton: candidates.length === 1 ? candidates[0] : null});
         }
         return result;
@@ -1294,7 +1297,7 @@ def read_rest_popup(driver, roc_year: int, month: int) -> list[RestPopupRow] | N
     rows = []
     for row in result:
         try:
-            entry, hours, calendar_matches = parse_rest_popup_row(row["fields"], roc_year, month)
+            entry, hours, calendar_matches = parse_rest_popup_row(rest_time_fields(row["fields"]), roc_year, month)
         except (KeyError, TypeError, ValueError) as exc:
             raise RuntimeError("網站休息時間清單格式無法確認，已停止變更。") from exc
         rows.append(RestPopupRow(entry, hours, row.get("deleteButton"), calendar_matches))

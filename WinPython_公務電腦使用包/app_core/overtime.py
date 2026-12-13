@@ -23,6 +23,15 @@ class Person:
     notices: dict = field(default_factory=dict)
 
 
+def rest_time_fields(fields):
+    """Separate the optional trailing memo without shifting empty time cells."""
+    # Preserve ambiguous extra numbers or dates for the strict parser to reject.
+    if len(fields) in (5,7) and re.search(r"[A-Za-z\u3400-\u9fff]", fields[-1]):
+        if not re.fullmatch(r"[0-9\s年月日號時點小分秒./:：-]+", fields[-1]):
+            return fields[:-1]
+    return fields
+
+
 def defaults(year):
     new = year >= 116
     return dict(member=2, officer=4 if new else 2, extra=0 if new else 2,

@@ -321,7 +321,9 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                 _team_cache[key] = (time.monotonic(), changes, digest)
                 ready = True
     except Exception as exc:
-        text = ("NAS 勤務表讀取失敗或已變動，請重新選檔並預覽。" if str(exc) == "book" else
+        text = (f"{stage} · 休息明細格式無法確認，本筆未執行。請回查先前項目。" if
+                str(exc)=="網站休息時間清單格式無法確認，已停止變更。" and stage.endswith("日輪休明細") else
+                "NAS 勤務表讀取失敗或已變動，請重新選檔並預覽。" if str(exc) == "book" else
                 f"{stage} · {type(exc).__name__} · " + ("預覽未完成，未登打。" if preview else
                 "作業中斷。請先回查已送出的資料，勿重送。"))
     send(dict(ticket, action="team_result", text=text, ready=ready, **extra))
@@ -432,7 +434,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.13.2237"
+WORKER_VERSION = "2026.12.13.2243"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
