@@ -318,6 +318,31 @@ def rest_check(driver, year, month, person=None):
     return ""
 
 
+class BaseReadError(ValueError):
+    """Only bounded structural counts and fixed stage codes may leave the desktop."""
+
+
+def base_failure(driver, selected, stage):
+    if not selected or len(selected)!=1:
+        return BaseReadError(stage)
+    try:
+        shape = driver.execute_script(r"""
+            const all=Array.from(document.querySelectorAll("tr")).filter(r=>r.offsetWidth && !r.querySelector("table"));
+            const rows=all.filter(r=>r.querySelectorAll("textarea").length>=28);
+            const name=arguments[0];
+            const targets=all.filter(r=>r.cells[2]?.innerText.replace(/\s/g,"")===name);
+            const row=targets[0], next=row?.nextElementSibling;
+            return [rows.length,targets.length,document.querySelectorAll("a._name").length,
+                    row?.querySelectorAll("textarea").length||0,next?.querySelectorAll("textarea").length||0,
+                    row?.cells.length||0];
+        """, next(iter(selected)))
+        if isinstance(shape,list) and len(shape)==6 and all(type(n)==int and 0<=n<=999 for n in shape):
+            stage += "_"+"_".join(map(str, shape))
+    except Exception:
+        pass
+    return BaseReadError(stage)
+
+
 def collect(year, month, credentials, path, progress, cancelled, selected=None, *, include_stats=False):
     import rest_time_automation as rt
     from duty_rehearsal import login
@@ -336,30 +361,44 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None, 
         if cancelled():
             return []
         progress("讀取勤務基準表")
-        rt.open_duty_base_table(driver)
-        if rt.extract_base_month_from_text(rt.current_page_text(driver)) != (year, month):
-            rt.select_base_month(driver, year, month, acknowledge_alerts=True)
-        if rt.extract_base_month_from_text(rt.current_page_text(driver)) != (year, month):
-            raise ValueError("基準表月份未確認")
-        notice = ""
-        days = calendar.monthrange(year+1911, month)[1]
-        rows = driver.execute_script("""
-            return Array.from(document.querySelectorAll('tr')).filter(r=>r.offsetWidth &&
-              !r.querySelector('table') && r.querySelectorAll('textarea').length>=28).map(r=>{
-              const cells=Array.from(r.cells);
-              const meta=cells.slice(0,5).map((c,i)=>{
-                if(i<3)return c.innerText.trim();
-                const field=c.querySelector('input[type=text],input:not([type])');
-                return (field?.offsetWidth ? field.value : c.innerText).trim();
-              });
-              return [meta, Array.from(r.querySelectorAll('textarea'),e=>e.value.trim())];
-            });
-        """)
-        people = parse_base(rows, days)
-        if selected is not None:
-            people = [p for p in people if p.name in selected]
-            if len(people)!=len(selected):
-                raise ValueError("invalid")
+        stage = "open"
+        try:
+            rt.open_duty_base_table(driver)
+            stage = "month"
+            if rt.extract_base_month_from_text(rt.current_page_text(driver)) != (year, month):
+                rt.select_base_month(driver, year, month, acknowledge_alerts=True)
+            if rt.extract_base_month_from_text(rt.current_page_text(driver)) != (year, month):
+                raise ValueError("基準表月份未確認")
+            notice = ""
+            days = calendar.monthrange(year+1911, month)[1]
+            stage = "table"
+            rows = driver.execute_script("""
+                return Array.from(document.querySelectorAll('tr')).filter(r=>r.offsetWidth &&
+                  !r.querySelector('table') && r.querySelectorAll('textarea').length>=28).map(r=>{
+                  const cells=Array.from(r.cells);
+                  const meta=cells.slice(0,5).map((c,i)=>{
+                    if(i<3)return c.innerText.trim();
+                    const field=c.querySelector('input[type=text],input:not([type])');
+                    return (field?.offsetWidth ? field.value : c.innerText).trim();
+                  });
+                  return [meta, Array.from(r.querySelectorAll('textarea'),e=>e.value.trim())];
+                });
+            """)
+            stage = "pairs"
+            people = parse_base(rows, days)
+            if selected is not None:
+                people = [p for p in people if p.name in selected]
+                if len(people)!=len(selected):
+                    stage = "target"
+                    raise ValueError("invalid")
+        except Exception as exc:
+            if not include_stats:
+                raise
+            stage = {"基準表單位或日期不符":"columns","基準表姓名欄異常":"name",
+                     "同名人員需人工比對":"duplicate"}.get(str(exc),stage)
+            if type(exc).__name__=="UnexpectedAlertPresentException":
+                stage = "alert"
+            raise base_failure(driver,selected,stage) from None
         if path:
             progress("讀取 Excel 原排休息")
             try:
@@ -381,6 +420,8 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None, 
                 return []
             progress(("members",index,len(people),str(p.number or "")))
             if links.count(p.name) != 1:
+                if include_stats:
+                    raise base_failure(driver,selected,"link")
                 if re.search("[公●□路停]", "".join(p.top + p.lower)):
                     p.warnings.append("個人連結重複" if p.name in links else "此帳號未顯示個人明細連結")
                 continue
@@ -402,6 +443,8 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None, 
                         continue
                     p.details.setdefault(int(day), []).append((kind, start+"–"+end, h, reason))
             except Exception:
+                if include_stats:
+                    raise BaseReadError("popup") from None
                 p.warnings.append("個人明細未完整讀取")
             finally:
                 if driver.current_window_handle != main:
@@ -410,6 +453,8 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None, 
         if cancelled():
             return []
         if selected is not None:
+            if include_stats and any(p.warnings or not p.details for p in people):
+                raise BaseReadError("warning" if any(p.warnings for p in people) else "empty")
             if any(p.warnings or not p.details for p in people):
                 raise ValueError("unavailable")
             if not include_stats:

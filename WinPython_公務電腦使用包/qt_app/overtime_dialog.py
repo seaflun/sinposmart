@@ -405,6 +405,9 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy"):
         if lease_lost:
             return
         code = "closed" if cancelled() else str(error) if str(error) in ("invalid","account","book","identity","attendance") else "unavailable"
+        from app_core.overtime_browser import BaseReadError
+        if isinstance(error,BaseReadError) and not cancelled():
+            code = "base_"+str(error)
         send(dict(ticket, action="failed", code=code))
         return
     send(dict(ticket, action="done", result=result))
@@ -443,7 +446,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.13.2302"
+WORKER_VERSION = "2026.12.13.2331"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

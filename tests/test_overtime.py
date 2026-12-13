@@ -826,6 +826,23 @@ query_main(sys.argv[3])
         self.assertNotIn("private",detail)
         row["deleteButton"].click.assert_not_called()
 
+    def test_person_duty_base_diagnostics(self):
+        from unittest.mock import Mock, patch
+        from app_core.overtime_browser import collect, BaseReadError
+        driver = Mock()
+        driver.execute_script.side_effect = [[],[25,1,0,31,31,0]]
+        with patch("app_core.overtime_browser.background_driver",return_value=driver), patch(
+                "duty_rehearsal.login"), patch("rest_time_automation.current_login_name",return_value="甲"), patch(
+                "rest_time_automation.current_page_text",return_value="目前編輯月份為: 115年12月"), patch(
+                "rest_time_automation.open_duty_base_table") as opening:
+            def read():
+                collect(115,12,("demo","test"),None,lambda _:None,lambda:False,selected={"甲"},include_stats=True)
+            with self.assertRaisesRegex(BaseReadError,"pairs_25_1_0_31_31_0"):
+                read()
+            opening.side_effect = RuntimeError("secret")
+            with self.assertRaisesRegex(BaseReadError,"^open$"):
+                read()
+
     def test_person_duty_stops_before_reading_another_account(self):
         from unittest.mock import Mock,patch
         from app_core.overtime_browser import collect
