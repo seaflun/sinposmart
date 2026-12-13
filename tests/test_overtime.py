@@ -68,6 +68,56 @@ class TestOvertime(unittest.TestCase):
         self.assertEqual(defaults(117)["monthly"], 3)
         self.assertEqual(defaults(115)["monthly"], 2)
 
+    def test_departure_approved_and_split(self):
+        from app_core.overtime import departure
+        from app_core.overtime_browser import public_periods
+        from qt_app.overtime_dialog import process
+        from unittest.mock import patch
+        for no,code,low in [("5","△","△"),("14","△","△"),("7","補","補8"),("27","補","補5\n補3")]:
+            kind = "補休" if code=="補" else "請休"
+            p=Person("甲","隊員",[code+"8\n休12"],[low],number=no,
+                     details={1:[(kind,"12–20","8",""),("休息","20–08","12","")]},
+                     duty_slots={1:[8,9,10,11]})
+            self.assertIn("待核",departure(p,1))
+            spans=["12:00~17:00","17:00~20:00"] if no=="27" else ["12:00~20:00"]
+            rows=[[str(i),"新坡分隊","甲",kind,"","2026-12-01 "+v,"核准",""] for i,v in enumerate(spans)]
+            rows.append(["x","新坡分隊","乙",kind,"","2026-12-01 12:00~20:00","核准",""])
+            def lookup(*args):
+                args[8].update(public_periods(rows,"甲",115,12,args[7]))
+                return {}
+            with patch("qt_app.overtime_dialog.collect",return_value=[p]),patch("qt_app.overtime_dialog.personal",side_effect=lookup):
+                result=process(dict(action="query",month="115-12",leader="乙"),{"乙":None},None,
+                               lambda *_:None,lambda *_:None,lambda:False)
+            self.assertEqual(result["people"][0]["notes"],{})
+            self.assertEqual(departure(p,1),"")
+            p.duty_slots[1].append(12)
+            self.assertIn("Excel",departure(p,1))
+            p.hourly_leave[1]=["12-16","17-21"]
+            self.assertIn("不符",departure(p,1))
+
+    def test_four_hour_deficit(self):
+        p=Person("甲","小隊長",["休0","休6","休6"],[""]*3,plan={1:4,2:6,3:6})
+        p.moves=[[1,2,2,"救護"],[1,3,2,"救護"]]
+        self.assertIn("已補足",audit(p,defaults(116))[0])
+        p.moves[0][2]=3
+        self.assertIn("無效",audit(p,defaults(116))[0])
+
+    def test_changes_by_year(self):
+        from app_core.overtime_browser import read_changes
+        from unittest.mock import patch
+        import openpyxl
+        book=openpyxl.Workbook()
+        sheet=book.active
+        sheet.title="116年"
+        sheet.append(["日期","姓名","未休時段","原因","補回日期"])
+        sheet.append(["116/12/1","甲","2200-0200","火警","12/3"])
+        sheet.append(["12/5","甲","08-10","救護","117/1/2"])
+        p=Person("甲","小隊長",[],[])
+        with patch("app_core.overtime_browser.export_book",return_value=(book,"id")):
+            read_changes("id",[p],116,12)
+        self.assertEqual(p.rest_sheet,[[1,4,"火警",3],[5,2,"救護",0]])
+        self.assertIn("跨月",p.warnings[0])
+
     def test_transfer(self):
         p = Person("甲", "隊員", ["休0", "休4", "休4", "⊙", "⊙"], [""]*5)
         p.plan = {1:2, 2:4, 3:4}
@@ -99,6 +149,8 @@ class TestOvertime(unittest.TestCase):
         p=Person("甲","隊員",["公4休1公4休15","補8休12","○休0","公4休0"],["公11","補8","","公4"])
         p.notices={d:[{"state":"符合"}] for d in (1,3,4)}
         p.details={2:[("補休","12–20","8",""),("休息","20–08","12","")]}
+        p.hourly_leave={2:["12-20"]}
+        p.duty_slots={2:[8,9,10,11]}
         gaps,capacity,notes=rest_days(p,defaults(115))
         self.assertEqual(set(notes),{3,4})
         self.assertEqual(gaps,{4:2})

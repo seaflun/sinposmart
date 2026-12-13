@@ -19,6 +19,9 @@ class Person:
     warnings: list = field(default_factory=list)
     workdays: int | None = None
     rest_total: int | None = None
+    rest_sheet: list = field(default_factory=list)
+    hourly_leave: dict = field(default_factory=dict)
+    duty_slots: dict = field(default_factory=dict)
     public_leave: dict = field(default_factory=dict)
     notices: dict = field(default_factory=dict)
     duty_hours: int | float | None = None
@@ -62,6 +65,49 @@ def rotation_rest_error(cell):
     return bool(re.search("[○⊙]", cell) and re.search(r"休\s*\d+", cell))
 
 
+def hourly_kind(top, lower):
+    match = re.match(r"\s*(補|△|請)\s*[1-9]\d*", top) or re.match(r"\s*(補|△|請)\s*[1-9]\d*", lower)
+    if match:
+        return "補" if match[1]=="補" else "△"
+
+
+def departure(p, d):
+    top, lower = p.top[d-1], p.lower[d-1]
+    match = re.fullmatch(r"\s*([補△請])(\d+)\s*休(\d+)\s*", top)
+    if not match or not int(match[3]):
+        return None
+    kind, n, rest = match[1], int(match[2]), int(match[3])
+    start, end = 32-rest-n, 32-rest
+    if not 8 < start < end < 32:
+        return "小時假與休息時數待核"
+    label = "補" if kind=="補" else "[△請]"
+    if not re.fullmatch(fr"(?:{label}\d*\s*)+", lower.strip()):
+        return "小時假假別待核"
+    if not p.hourly_leave.get(d):
+        return "小時假核准時段待核"
+    amounts = [int(h) for h in re.findall(r"\d+",lower)]
+    if amounts and sum(amounts)!=n:
+        return "小時假差勤時數不符"
+    durations = []
+    cursor = start
+    for span in p.hourly_leave[d]:
+        pair = re.fullmatch(r"(\d\d)-(\d\d)",span)
+        if not pair or int(pair[1])!=cursor%24:
+            return "小時假核准時段不符"
+        durations.append((int(pair[2])-cursor)%24)
+        cursor += durations[-1]
+    if cursor!=end or (len(amounts)>1 and sorted(amounts)!=sorted(durations)):
+        return "小時假核准時段不符"
+    details = [(k,t.replace("–","-").replace(":00",""),str(h)) for k,t,h,*_ in p.details.get(d,[])]
+    need = [("補休" if kind=="補" else "請休",f"{start%24:02}-{end%24:02}",str(n)),
+            ("休息",f"{end%24:02}-08",str(rest))]
+    if sorted(details)!=sorted(need):
+        return "小時假與登打明細待核"
+    if p.duty_slots.get(d)!=list(range(8,start)) or p.plan.get(d):
+        return "小時假與 Excel 服勤時段待核"
+    return ""
+
+
 def rest_days(p, rule):
     duty = rule["member"] if p.role == "隊員" else rule["officer"]
     gaps, capacity, notes = {}, {}, {}
@@ -73,9 +119,10 @@ def rest_days(p, rule):
         refs = p.notices.get(d,[])
         if refs and all(r.get("state")=="符合" for r in refs) and not re.search(r"休\s*0",cell):
             continue
-        if (re.fullmatch(r"(?:△|補)8\s*休12",cell) and
-                any(kind in ("請休","補休") and t.replace("–","-")=="12-20" for kind,t,*_ in p.details.get(d,[]))
-                and any(kind=="休息" and t.replace("–","-")=="20-08" for kind,t,*_ in p.details.get(d,[]))):
+        check = departure(p,d)
+        if check is not None:
+            if check:
+                notes[d] = check
             continue
         plan = p.plan.get(d)
         val = hours(cell, "休")
@@ -114,7 +161,7 @@ def audit(p, rule):
         lines.append(f"{src:02}日休息時間因{reason or '原因待補'}延誤，補於{dest:02}日（{h}小時）")
     spare = {d: n - given[d] for d, n in capacity.items()}
     extra = rule["extra"]
-    if given and extra and max(spare.values(), default=0) < extra:
+    if given and extra and sum(spare.values()) < extra:
         return "遞補無效，須保留每月固定加休或補齊排班證據", []
     missing = sum(gaps.values()) - sum(used.values())
     summary = [f"待補 {missing} 小時" if missing else ("已補足" if gaps else "未見一般班缺額")]
@@ -124,7 +171,7 @@ def audit(p, rule):
     count = sum("⊙" in c for c in p.top)
     q = rule["monthly"]
     summary.append(f"⊙ 月輪休 {count}／{q} 天" + (" 待核" if count != q else ""))
-    if extra and max(spare.values(), default=0) < extra:
+    if extra and p.workdays is None and sum(spare.values()) < extra:
         summary.append("固定加休待核")
     if p.role not in ("隊員", "分隊長", "小隊長", "副分隊長", "副小隊長"):
         summary.append("職稱待核，暫按幹部")
@@ -145,7 +192,7 @@ def audit(p, rule):
         if used[d] == gap:
             continue
         options = [str(k) for k, h in spare.items() if k > d and h and
-                   (not extra or h > extra or any(x != k and a >= extra for x, a in spare.items()))]
+                   sum(spare.values()) > extra]
         lines.append(f"{d:02}日尚缺{gap-used[d]}小時，候選日 " + ("、".join(options) or "無"))
     if len(notes) > len(errors):
         summary.append("排班差異或特殊日請核對")

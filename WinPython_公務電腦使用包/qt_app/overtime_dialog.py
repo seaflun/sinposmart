@@ -14,7 +14,7 @@ import time
 
 from PySide6.QtCore import QObject, QTimer
 
-from app_core.overtime import Person, audit, defaults, pending_days, reports, rest_days
+from app_core.overtime import Person, audit, defaults, pending_days, reports, rest_days, hourly_kind
 
 
 def collect(*args, **options):
@@ -28,12 +28,15 @@ def personal(*args):
 
 
 def restore_person(raw):
-    values = {f.name: raw[f.name] for f in fields(Person) if f.name not in ("public_leave","notices","duty_hours","overtime_hours")}
+    values = {f.name: raw[f.name] for f in fields(Person) if f.name not in ("rest_sheet","hourly_leave","duty_slots","public_leave","notices","duty_hours","overtime_hours")}
     for key in ("duty_hours","overtime_hours"):
         values[key] = raw.get(key)
+    values["rest_sheet"] = raw.get("rest_sheet",[])
     values["public_leave"] = raw.get("public_leave", {})
     values["notices"] = raw.get("notices", {})
-    for k in ("plan","stats","details","approvals","public_leave","notices"):
+    for key in ("hourly_leave","duty_slots"):
+        values[key] = raw.get(key,{})
+    for k in ("hourly_leave","duty_slots","plan","stats","details","approvals","public_leave","notices"):
         values[k] = {int(d): v for d, v in values[k].items()}
     return Person(**values)
 
@@ -97,12 +100,15 @@ def process(task, auth, root, workbook, progress, cancelled):
         if (fresh.name,fresh.number,fresh.role)!=(before.name,before.number,before.role) or not before.number:
             raise ValueError("identity")
         fresh.moves = before.moves
+        fresh.rest_sheet = before.rest_sheet
         for day,value in enumerate(fresh.lower,1):
             if value!=before.lower[day-1]:
                 continue
             if day in before.public_leave:
                 fresh.public_leave[day] = before.public_leave[day]
             if fresh.top[day-1]==before.top[day-1]:
+                if day in before.hourly_leave:
+                    fresh.hourly_leave[day] = before.hourly_leave[day]
                 if day in before.approvals:
                     fresh.approvals[day] = before.approvals[day]
                 if day in before.notices and json.dumps(fresh.details.get(day))==json.dumps(before.details.get(day)):
@@ -182,6 +188,9 @@ def process(task, auth, root, workbook, progress, cancelled):
                 d for d, row in enumerate(p.lower, 1) if "停" in row+p.top[d-1] or d in p.stats}
             leave = {d: row for d, row in enumerate(p.lower, 1)
                      if "公" in row and (action == "verify" or d not in p.public_leave)}
+            hourly = {d:kind for d,(top,low) in enumerate(zip(p.top,p.lower),1)
+                      if (kind:=hourly_kind(top,low)) and "公" not in low}
+            leave.update(hourly)
             if days and task["action"] == "query" and any(w.startswith("統計查詢未確認") for w in p.warnings):
                 p.warnings.append("統計來源未確認，暫停自動補查，請重查全隊或手動補查")
                 days = set()
@@ -197,6 +206,7 @@ def process(task, auth, root, workbook, progress, cancelled):
                 # Include previously verified neighbours when checking a multi-day application.
                 periods = {}
                 all_leave = {d:r for d,r in enumerate(p.lower,1) if "公" in r} if leave else {}
+                all_leave.update({d:k for d,k in leave.items() if k in ("補","△")})
                 sources = []
                 extra = (all_leave,periods,sources) if leave else ()
                 results = personal(root, p.name, year, month, days, progress, cancelled, *extra)
@@ -206,7 +216,14 @@ def process(task, auth, root, workbook, progress, cancelled):
                     for d in days:
                         p.approvals.pop(d,None)
                 p.approvals.update(results)
-                p.public_leave.update({d:periods[d] for d in leave if d in periods})
+                for d,k in leave.items():
+                    if k in ("補","△"):
+                        p.hourly_leave.pop(d,None)
+                        if d in periods:
+                            p.hourly_leave[d] = periods[d]
+                    elif d in periods:
+                        p.public_leave[d] = periods[d]
+                leave = {d:k for d,k in leave.items() if k not in ("補","△")}
                 absent = sorted(leave.keys() - p.public_leave.keys())
                 p.warnings.extend(s for s in sources if absent or "每日時數" in s)
                 if absent:
@@ -226,6 +243,13 @@ def process(task, auth, root, workbook, progress, cancelled):
     if action in ("missing","verify"):
         from app_core.overtime_browser import check_notices
         check_notices(targets, year, month, progress, cancelled)
+        if task.get("restSheet") and task["action"]=="query":
+            from app_core.overtime_browser import read_changes
+            try:
+                read_changes(task["restSheet"],targets,year,month)
+            except Exception:
+                for p in targets:
+                    p.warnings.append("休息異動表未讀取，請核對年度分頁及檢視權限")
     if progress:
         progress(("finish",0,0,""))
     return dict(month=task["month"], queried=queried, rule=rule,
@@ -449,7 +473,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.13.2344"
+WORKER_VERSION = "2026.12.14.0043"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

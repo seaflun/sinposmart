@@ -246,7 +246,9 @@ def read_schedule(people, path, year, month):
         content = source.read_bytes()
         if source.stat().st_mtime_ns != before:
             raise ValueError("讀取期間勤務表已變更")
-    wb = openpyxl.load_workbook(BytesIO(content), data_only=True, read_only=True, keep_links=False)
+    from app_core.overtime import hourly_kind
+    hourly = {d for p in people for d,(top,low) in enumerate(zip(p.top,p.lower),1) if hourly_kind(top,low)}
+    wb = openpyxl.load_workbook(BytesIO(content), data_only=True, read_only=not hourly, keep_links=False)
     try:
         if rt.workbook_date_info(wb)[:2] != (year, month):
             raise ValueError("Excel 年月不符")
@@ -268,6 +270,29 @@ def read_schedule(people, path, year, month):
                         for i, value in enumerate(row, 1) if "休息" in str(value or "")), None)
             if not col:
                 continue
+            if day in hourly:
+                # The printed duty area ends before the roster. Expand merged training slots.
+                stop = next((c.column for c in sheet[5] if "勤務輪流順序" in str(c.value)), None)
+                if stop and col < stop:
+                    merged = {}
+                    for area in sheet.merged_cells.ranges:
+                        if 10<=area.min_row<=area.max_row<=33 and 3<=area.min_col<stop:
+                            for r in range(area.min_row,area.max_row+1):
+                                merged[r,area.min_col] = sheet.cell(area.min_row,area.min_col).value
+                    shifts = defaultdict(set)
+                    for r in range(10,34):
+                        slot = rt.parse_slot(str(sheet.cell(r,2).value))
+                        if not slot or slot[0]!=(r-2)%24 or slot[1]%24!=(r-1)%24:
+                            break
+                        for c in range(3,stop):
+                            value = merged.get((r,c),sheet.cell(r,c).value)
+                            if c!=col and re.fullmatch(r"[\d,，、.．;；\s]+",str(value or "")):
+                                for no in rt.split_numbers(value):
+                                    shifts[no].add(r-2)
+                    else:
+                        for no,work in shifts.items():
+                            if no in index:
+                                index[no].duty_slots[day] = sorted(work)
             slots = defaultdict(set)
             for row in sheet.iter_rows(min_row=10, max_row=33, max_col=max(col, 2), values_only=True):
                 slot = rt.parse_slot(str(row[1]))
@@ -439,6 +464,7 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None, 
             except Exception:
                 for p in people:
                     p.plan.clear()
+                    p.duty_slots.clear()
                     p.warnings.append("Excel 年月、名冊或班表不符，未採用原排時數")
         else:
             for p in people:
@@ -631,12 +657,14 @@ def _daily_parts(a,b,year,month,wanted,*,fire_start=False):
 def public_periods(rows, name, year, month, wanted, warnings=None):
     """Only match the employee's approved leave, never derive times from the duty plan."""
     groups = defaultdict(dict)
+    hourly = defaultdict(dict)
     for row in rows:
         if len(row) != 8:
             continue
         doc, unit, person, kind, _, period, status, _ = (v.strip() for v in row)
         if (not doc or unit != "新坡分隊" or person != name or status != "核准"
-                or kind not in ("公假","輪休公假","請假(公假)","請假（公假）")):
+                or kind not in ("公假","輪休公假","請假(公假)","請假（公假）","補休","補休假","請休","休假",
+                                "請假(補休)","請假(休假)","請假(補休假)","請假(請休)","請假（補休）","請假（休假）")):
             continue
         parts = re.fullmatch(r"(\d{4}[-/]\d\d[-/]\d\d)\s+(\d\d:\d\d)\s*[~～至–-]\s*"
                              r"(?:(\d{4}[-/]\d\d[-/]\d\d)\s+)?(\d\d:\d\d)",period)
@@ -650,6 +678,12 @@ def public_periods(rows, name, year, month, wanted, warnings=None):
         except ValueError:
             continue
         if not a < b <= a+timedelta(days=62):
+            continue
+        if "公假" not in kind:
+            symbol = "補" if "補" in kind else "△"
+            for anchor,x,y in _duty_parts(a,b):
+                if (anchor.year,anchor.month)==(year+1911,month) and wanted.get(anchor.day,"").startswith(symbol):
+                    hourly[anchor.day][doc,x,y] = (x,y)
             continue
         daily = _daily_parts(a,b,year,month,wanted)
         shifted = not daily and _daily_parts(a,b,year,month,wanted,fire_start=True)
@@ -667,6 +701,13 @@ def public_periods(rows, name, year, month, wanted, warnings=None):
             if label not in warnings:
                 warnings.append(label)
     result = {}
+    for day, records in hourly.items():
+        spans = sorted(records.values())
+        if any(b>c for (_,b),(c,_) in zip(spans,spans[1:])):
+            continue
+        def display(dt):
+            return dt.strftime("%H:%M" if dt.minute else "%H")
+        result[day] = [display(x)+"-"+display(y) for x,y in spans]
     for day, records in groups.items():
         spans = sorted(records.values())
         if any(b > c for (_,b),(c,_) in zip(spans,spans[1:])):
@@ -866,12 +907,11 @@ def personal(root, name, year, month, wanted, progress, cancelled, leave=None, p
 notice_link = None
 
 
-def notice_rows(year, month):
+def export_book(url):
     import io
     import urllib.request
     import zipfile
     import openpyxl
-    url = notice_link(datetime(year+1911,month,1,12))
     match = re.fullmatch(r"https://docs\.google\.com/spreadsheets/d/([\w-]{20,128})/edit",url)
     if not match:
         raise ValueError
@@ -884,7 +924,62 @@ def notice_rows(year, month):
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         if sum(item.file_size for item in archive.infolist())>64000000:
             raise ValueError
-    book = openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True,keep_links=False)
+    return openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True,keep_links=False),match[1]
+
+
+def change_date(value, year):
+    from datetime import date
+    if isinstance(value,date):
+        return date(value.year,value.month,value.day)
+    m = re.fullmatch(r"(?:(\d{3,4})[./-])?(\d{1,2})[./-](\d{1,2})",str(value).strip())
+    if not m:
+        raise ValueError
+    y = int(m[1] or year)
+    return date(y+1911 if y<1000 else y,int(m[2]),int(m[3]))
+
+
+def read_changes(key,people,year,month):
+    book,_ = export_book(f"https://docs.google.com/spreadsheets/d/{key}/edit")
+    records = defaultdict(list)
+    try:
+        rows = book[f"{year}年"].iter_rows(max_col=5,values_only=True)
+        if next(rows)!=("日期","姓名","未休時段","原因","補回日期"):
+            raise ValueError
+        for i,(day,name,period,why,paid) in enumerate(rows,2):
+            if i>10000:
+                raise ValueError
+            if not any((day,name,period,why,paid)):
+                continue
+            matches = [p for p in people if p.name=="".join(str(name).split())]
+            if len(matches)!=1:
+                continue
+            p = matches[0]
+            try:
+                start = change_date(day,year)
+                if (start.year,start.month)!=(year+1911,month):
+                    continue
+                dest = change_date(paid,year) if paid else None
+                span = re.fullmatch(r"(\d{1,2})(?::?00)?\s*[-~～–至]\s*(\d{1,2})(?::?00)?",str(period).strip())
+                reason = str(why or "").strip()
+                if not span or not reason or len(reason)>40 or not reason.isprintable():
+                    raise ValueError
+                a,b = map(int,span.groups())
+                if a>23 or b>24 or not (b-a)%24 or (dest and dest<=start):
+                    raise ValueError
+                if dest and (dest.month!=month or dest.year!=start.year):
+                    p.warnings.append(f"{start.day}日異動表跨月補回 {dest:%Y/%m/%d}，不抵當月缺額")
+                    dest = None
+                records[p.name].append([start.day,(b-a)%24,reason,dest.day if dest else 0])
+            except ValueError:
+                p.warnings.append(f"休息異動表第 {i} 列格式待核")
+    finally:
+        book.close()
+    for p in people:
+        p.rest_sheet = records[p.name]
+
+
+def notice_rows(year, month):
+    book,key = export_book(notice_link(datetime(year+1911,month,1,12)))
     rows = []
     try:
         for d in range(1,calendar.monthrange(year+1911,month)[1]+1):
@@ -892,7 +987,7 @@ def notice_rows(year, month):
             for r,(title,body) in enumerate(sheet.iter_rows(min_row=3,max_row=250,min_col=4,max_col=5,
                                                            values_only=True),3):
                 if title and body:
-                    rows.append((f"{year}-{month:02}",d,r,match[1],str(title),str(body)))
+                    rows.append((f"{year}-{month:02}",d,r,key,str(title),str(body)))
     finally:
         book.close()
     return rows
