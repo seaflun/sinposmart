@@ -68,6 +68,17 @@ class TestOvertime(unittest.TestCase):
         self.assertEqual(defaults(117)["monthly"], 3)
         self.assertEqual(defaults(115)["monthly"], 2)
 
+    def test_actual_leave_labels(self):
+        from app_core.overtime_browser import public_periods
+        for kind,symbol in [("超勤補休","補"),("加班(停休)補休","補"),("休假/慰勞假","△")]:
+            row=["1","新坡分隊","甲",kind,"2026-12-03 12:00 ~ 2026-12-03 20:00","核准",""]
+            self.assertEqual(public_periods([row],"甲",115,12,{3:symbol}),{3:["12-20"]})
+            self.assertFalse(public_periods([row[:3]+["加班(停休)"]+row[4:]],"甲",115,12,{3:symbol}))
+            row.insert(4,"")
+            self.assertEqual(public_periods([row],"甲",115,12,{3:symbol}),{3:["12-20"]})
+            row[-2]="補登"
+            self.assertFalse(public_periods([row],"甲",115,12,{3:symbol}))
+
     def test_departure_approved_and_split(self):
         from app_core.overtime import departure
         from app_core.overtime_browser import public_periods

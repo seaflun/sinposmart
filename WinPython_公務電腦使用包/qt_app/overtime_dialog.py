@@ -180,6 +180,29 @@ def process(task, auth, root, workbook, progress, cancelled):
             targets = [p for p in people if [str(p.number),p.name] in task["targets"]]
             if not targets or len(targets) != len(task["targets"]) or len({p.name for p in targets}) != len(targets):
                 raise ValueError("invalid")
+        if task["action"] in ("verify","missing") and task.get("nasBook"):
+            from app_core.overtime_browser import read_schedule
+            from copy import deepcopy
+            hourly_people = [p for p in targets if any(hourly_kind(x,y) for x,y in zip(p.top,p.lower))]
+            if hourly_people:
+                copies = deepcopy(hourly_people)
+                for copy in copies:
+                    copy.number = ""
+                    copy.duty_slots = {}
+                    copy.plan = {}
+                try:
+                    read_schedule(copies,workbook(year,month),year,month)
+                except InterruptedError:
+                    raise
+                except Exception:
+                    copies = [None]*len(hourly_people)
+                for p,copy in zip(hourly_people,copies):
+                    p.duty_slots = {}
+                    if copy and copy.number and str(copy.number)==str(p.number):
+                        p.duty_slots = copy.duty_slots
+                        for day in copy.plan:
+                            if hourly_kind(p.top[day-1],p.lower[day-1]):
+                                p.duty_slots.pop(day,None)
         checks = []
         for p in targets:
             if cancelled():
@@ -191,6 +214,8 @@ def process(task, auth, root, workbook, progress, cancelled):
             hourly = {d:kind for d,(top,low) in enumerate(zip(p.top,p.lower),1)
                       if (kind:=hourly_kind(top,low)) and "公" not in low}
             leave.update(hourly)
+            for d in hourly:
+                p.hourly_leave.pop(d,None)
             if days and task["action"] == "query" and any(w.startswith("統計查詢未確認") for w in p.warnings):
                 p.warnings.append("統計來源未確認，暫停自動補查，請重查全隊或手動補查")
                 days = set()
@@ -201,7 +226,7 @@ def process(task, auth, root, workbook, progress, cancelled):
                 raise InterruptedError
             if progress:
                 progress(("portal",index,len(checks),str(p.number or "")))
-            p.warnings = [s for s in p.warnings if not s.startswith(("本人補查","沿用上次本人單","公假時段待核","公假核准區間"))]
+            p.warnings = [s for s in p.warnings if not s.startswith(("本人補查","沿用上次本人單","公假時段待核","公假核准區間","小時假未見"))]
             try:
                 # Include previously verified neighbours when checking a multi-day application.
                 periods = {}
@@ -223,6 +248,9 @@ def process(task, auth, root, workbook, progress, cancelled):
                             p.hourly_leave[d] = periods[d]
                     elif d in periods:
                         p.public_leave[d] = periods[d]
+                absent_hours = [str(d) for d,k in leave.items() if k in ("補","△") and d not in p.hourly_leave]
+                if absent_hours:
+                    p.warnings.append("小時假未見相符核准時段："+"、".join(absent_hours)+" 日")
                 leave = {d:k for d,k in leave.items() if k not in ("補","△")}
                 absent = sorted(leave.keys() - p.public_leave.keys())
                 p.warnings.extend(s for s in sources if absent or "每日時數" in s)
@@ -425,7 +453,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy"):
     try:
         if cancelled():
             raise InterruptedError
-        if task.get("nasBook") and task["action"] in ("query","duty"):
+        if task.get("nasBook") and task["action"] in ("query","duty","verify","missing"):
             workbook = lambda year, month: receive_book(send, task)
         result = process(task, auth, root, workbook, progress, stopped)
     except Exception as error:
@@ -473,7 +501,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.14.0043"
+WORKER_VERSION = "2026.12.14.0113"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

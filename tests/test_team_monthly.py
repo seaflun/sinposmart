@@ -201,6 +201,25 @@ class TestTeam(unittest.TestCase):
             self.assertFalse(team.matches_review(changes[0],dict(top="休2",lower="",hours=[13,14],old=2)))
             self.assertFalse(team.compare(plan,pair,rows,saved,"rest",[1])[0])
 
+    def test_shortening_review(self):
+        for start in (4,8):
+            old=rt.build_entry(9,start,start+4,31)
+            target=rt.build_entry(9,6,8,31)
+            plan=(8,"甲","A班",{9:""},{9:(target,)})
+            pair=("隊員",[""]*8+["休4"],[""]*9)
+            rows=[rt.RestPopupRow(old,4,Mock())]
+            changes,_=team.compare(plan,pair,rows,{},"rest")
+            self.assertEqual(len(changes),1)
+            item=dict(top="休4",lower="",old=4,time=f"{start:02}–{start+4:02}",hours=[30,31],
+                      floor=24,total=26,workdays=11)
+            self.assertTrue(team.matches_review(changes[0],item))
+            self.assertFalse(team.matches_review(changes[0],dict(item,time="12–16")))
+            self.assertFalse(team.compare(plan,pair,rows,{},"rest",[9])[0])
+            self.assertFalse(team.compare(plan,pair,rows,{},"manual")[0])
+            self.assertTrue(team.month_safe([item],("隊員",[],[],11,26)))
+            self.assertFalse(team.month_safe([item,item],("隊員",[],[],11,26)))
+            self.assertFalse(team.month_safe([item],("隊員",[],[],12,26)))
+
     def test_manual_exact_excel(self):
         old = team.provisional(115, "A班", 2)
         slots = (rt.RestEntry(2,2,22,3,0),rt.RestEntry(2,3,6,3,8))

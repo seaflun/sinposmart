@@ -147,18 +147,22 @@ def page_rows(driver, year, month):
           !r.querySelector('table') && r.querySelectorAll('textarea').length>=28).map(r=>[
           r.cells[0].innerText.trim(), r.cells[1].innerText.trim(),
           r.cells[2].querySelector('a._name')?.innerText.trim() || '',
-          Array.from(r.querySelectorAll('textarea'),e=>e.value.trim())]);
+          Array.from(r.querySelectorAll('textarea'),e=>e.value.trim()),
+          ...[3,4].map(i=>{
+            const c=r.cells[i], field=c?.querySelector('input[type=text],input:not([type])');
+            return (field?.offsetWidth?field.value:c?.innerText||'').trim();
+          })]);
     """)
     n = calendar.monthrange(year+1911, month)[1]
     if not rows or len(rows) % 2:
         raise ValueError("幹部雙列不完整")
     result = {}
     for upper, lower in zip(rows[::2], rows[1::2]):
-        unit, role, name, top = upper
+        unit, role, name, top, *totals = upper
         if unit != "新坡分隊" or lower[0] == unit or len(top) != n or len(lower[3]) != n:
             raise ValueError("雙列不符")
         if name:
-            result[name] = (role, top, lower[3]) if name not in result else None
+            result[name] = (role, top, lower[3], *(int(n) if n.isdigit() else None for n in totals)) if name not in result else None
     return result
 
 
@@ -196,7 +200,11 @@ def compare(plan, pair, actual, saved, correction, protected=()):
         prior = tuple(r.key for r in actual if r.entry.duty_day == d)
         blocked = d in protected or any("休0" in compact(v) for v in pair[1][:d-1]) and sum(
             e.hours for e in entries)>2
-        if correction=="manual" or (correction=="rest" and not saved.get(d)):
+        if (correction=="rest" and top=="休4" and not lower and not blocked and len(entries)==1
+                and entries[0].hours==2 and len(prior)==1 and prior[0][1:]==(4,True)
+                and prior[0][0].hours==4 and not any("休0" in compact(v) for v in pair[1][:d-1])):
+            action = "shorten"
+        elif correction=="manual" or (correction=="rest" and not saved.get(d)):
             action = manual_action(top, lower, entries, prior, saved.get(d), blocked)
         else:
             action = decide(top, lower, symbol, entries, prior, saved.get(d), correction)
@@ -212,12 +220,29 @@ def compare(plan, pair, actual, saved, correction, protected=()):
     return tuple(changes), line
 
 
+def month_safe(items,pair):
+    cuts = [item for item in items if item["old"]>len(item["hours"])]
+    if not cuts:
+        return True
+    if not pair or len(pair)<5 or any(type(n)!=int for n in pair[3:5]):
+        return False
+    days,total = pair[3:5]
+    after = total-sum(item["old"]-len(item["hours"]) for item in cuts)
+    return all(item.get("total")==total and item.get("workdays")==days
+               and type(item.get("floor"))==int and after>=item["floor"] for item in cuts)
+
+
 def matches_review(change, item):
-    if change.action not in ("manual","replace") or len(change.prior)!=1:
+    if change.action not in ("manual","replace","shorten") or len(change.prior)!=1:
         return False
     old, hours, valid = change.prior[0]
     slots = [h for e in change.entries for h in range(rt.duty_relative_hour(e.start_hour),
                                                       rt.duty_relative_hour(e.start_hour)+e.hours)]
+    if change.action=="shorten":
+        return (valid and "floor" in item and old.hours==hours==item["old"]==4
+                and item.get("time")==f"{old.start_hour:02}–{old.end_hour:02}"
+                and change.top==item["top"]=="休4" and change.lower==item["lower"]==""
+                and slots==item["hours"] and len(slots)==2)
     return (valid and old.start_hour==8 and old.hours==hours==item["old"]
             and old.duty_day==old.start_day==old.end_day==change.day
             and change.top==item["top"] and change.lower==item["lower"] and slots==item["hours"])
@@ -252,7 +277,7 @@ def edit_single_rest(driver, old, entry, check):
         raise ValueError("未確認修改按鈕")
 
 
-def save_person(driver, db, year, month, plan, changes, check, *, direct=False):
+def save_person(driver, db, year, month, plan, changes, check, *, direct=False, review=()):
     no, name, _, symbols, _ = plan
     main = driver.current_window_handle
     leave = {c.day:c.symbol for c in changes if c.action == "leave"}
@@ -278,6 +303,11 @@ def save_person(driver, db, year, month, plan, changes, check, *, direct=False):
         return
     check()
     current = page_rows(driver, year, month)[name]
+    if any(c.action=="shorten" for c in rest):
+        if not direct or not review or not month_safe(review,current):
+            raise ValueError("校正後月休息時數不足或已變更")
+        if any(c.action=="shorten" and not any(i["day"]==c.day and matches_review(c,i) for i in review) for c in rest):
+            raise ValueError("未確認休4調整")
     if any((compact(current[1][c.day-1]), compact(current[2][c.day-1])) != (c.top, c.lower) for c in rest):
         raise ValueError("休息來源變更")
     rows = popup(driver, name, year, month)
@@ -288,7 +318,7 @@ def save_person(driver, db, year, month, plan, changes, check, *, direct=False):
         if tuple(r.key for r in today) != c.prior:
             raise ValueError("暫排已變更")
         receipt = key(year, month, name, c.day)
-        if c.action in ("replace","manual"):
+        if c.action in ("replace","manual","shorten"):
             old, = today
             saved = saved_entries(db, year, month, name, c.day).get(c.day)
             if c.action=="manual" and manual_action(c.top,c.lower,c.entries,c.prior,saved,False)!="manual":
@@ -379,7 +409,7 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 chosen = {item["day"]:item for item in reviewed}
                 changes = tuple(c for c in changes if c.day in chosen and pair[0]==chosen[c.day]["role"]
                                 and matches_review(c,chosen[c.day]))
-                if len(changes)!=len(chosen):
+                if len(changes)!=len(chosen) or not month_safe(reviewed,pair):
                     lines.append(f"{no} 番　時段、假別或來源已變動，該員已跳過")
                     continue
             if correction=="manual" and approved is not None:
@@ -396,7 +426,7 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
             try:
                 if correction=="rest":
                     status(f"校正 {no} 番 " + "、".join(f"{c.day}日" for c in changes))
-                    save_person(driver,db,year,month,plan,changes,check,direct=True)
+                    save_person(driver,db,year,month,plan,changes,check,direct=True,review=reviewed)
                 else:
                     save_person(driver, db, year, month, plan, changes, check)
             except Exception as exc:
@@ -460,7 +490,7 @@ def protected_rows(driver, day):
 
 
 def candidate(no, name, pair, day, rows, other):
-    role, top, lower = pair
+    role, top, lower = pair[:3]
     value = compact(top[day-1])
     if (not re.fullmatch(r"連?[○⊙](?:停[0-9]+)*休[0-9]+(?:停[0-9]+)*", value)
             or "實習" in role):

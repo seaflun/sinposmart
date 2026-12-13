@@ -659,11 +659,14 @@ def public_periods(rows, name, year, month, wanted, warnings=None):
     groups = defaultdict(dict)
     hourly = defaultdict(dict)
     for row in rows:
+        if len(row)==7:
+            row = [*row[:4],"",*row[4:]]
         if len(row) != 8:
             continue
         doc, unit, person, kind, _, period, status, _ = (v.strip() for v in row)
+        kind = "".join(kind.split()).replace("（","(").replace("）",")").replace("／","/")
         if (not doc or unit != "新坡分隊" or person != name or status != "核准"
-                or kind not in ("公假","輪休公假","請假(公假)","請假（公假）","補休","補休假","請休","休假",
+                or kind not in ("超勤補休","加班(停休)補休","休假/慰勞假","公假","輪休公假","請假(公假)","請假（公假）","補休","補休假","請休","休假",
                                 "請假(補休)","請假(休假)","請假(補休假)","請假(請休)","請假（補休）","請假（休假）")):
             continue
         parts = re.fullmatch(r"(\d{4}[-/]\d\d[-/]\d\d)\s+(\d\d:\d\d)\s*[~～至–-]\s*"
