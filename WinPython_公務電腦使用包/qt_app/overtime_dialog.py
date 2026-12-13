@@ -28,9 +28,10 @@ def personal(*args):
 
 
 def restore_person(raw):
-    values = {f.name: raw[f.name] for f in fields(Person) if f.name != "public_leave"}
+    values = {f.name: raw[f.name] for f in fields(Person) if f.name not in ("public_leave","notices")}
     values["public_leave"] = raw.get("public_leave", {})
-    for k in ("plan","stats","details","approvals","public_leave"):
+    values["notices"] = raw.get("notices", {})
+    for k in ("plan","stats","details","approvals","public_leave","notices"):
         values[k] = {int(d): v for d, v in values[k].items()}
     return Person(**values)
 
@@ -150,6 +151,9 @@ def process(task, auth, root, workbook, progress, cancelled):
                 p.warnings.append("本人補查：" + (str(exc) if isinstance(exc, PortalError) else "背景查詢未完成"))
     if cancelled():
         raise InterruptedError
+    if action in ("missing","verify"):
+        from app_core.overtime_browser import check_notices
+        check_notices(targets, year, month, progress, cancelled)
     return dict(month=task["month"], queried=queried, rule=rule,
                 people=[snapshot(p, month, rule) for p in people])
 
@@ -187,6 +191,8 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
             raise ValueError
         year, month = map(int, task["month"].split("-"))
         path = receive_book(send, task) if task.get("nasBook") else (workbook or fixed_workbook)(year, month)
+        if task["mode"]=="manual" and not isinstance(path,bytes):
+            raise ValueError("book")
         digest = hashlib.sha256(path).digest() if isinstance(path, bytes) else None
         if not preview and digest != prior[2]:
             raise ValueError("book")
@@ -206,8 +212,28 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                     extra["choices"] = {token:item.label() for token,item in changes.items()}
             else:
                 ledger = Path(__file__).resolve().parents[2] / "local_data/DutyAutomation/team_provisional.sqlite"
-                changes, text = run_team(auth[task["leader"]], path, year, month, task["mode"] == "correct",
-                                         None if preview else prior[1], progress, check, ledger)
+                manual = task["mode"]=="manual"
+                approved = None if preview else prior[1]
+                if manual and not preview:
+                    ids = task["selected"]
+                    if not ids or len(ids)!=len(set(ids)) or not set(ids)<=set(approved):
+                        raise ValueError
+                    chosen = {}
+                    for token,(person,c) in approved.items():
+                        if token in ids:
+                            chosen[person] = chosen.get(person,())+(c,)
+                    approved = chosen
+                if task["mode"] not in ("initial","correct","manual"):
+                    raise ValueError
+                changes, text = run_team(auth[task["leader"]], path, year, month,
+                                         "manual" if manual else task["mode"]=="correct",
+                                         approved, progress, check, ledger, **({"protected":task["protected"]}
+                                         if "protected" in task else {}))
+                if manual and preview:
+                    import secrets
+                    changes = {secrets.token_hex(16):(person,c) for person,items in changes.items() for c in items}
+                    extra["choices"] = {token:f"{no} 番 {name}　{c.label()}"
+                                        for token,((no,name),c) in changes.items()}
             if preview and changes and not cancelled():
                 _team_cache[key] = (time.monotonic(), changes, digest)
                 ready = True
@@ -220,7 +246,7 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
 
 def execute_one(send, auth, root, workbook, cancelled, channel="legacy"):
     task = send({"action":"claim", "leaders":list(auth or {}), "channel":channel,
-                 "daily":channel!="desk", "team":channel!="query", "cleanup":channel!="query",
+                 "daily":channel!="desk", "manualExcel":channel=="desk", "team":channel!="query", "cleanup":channel!="query",
                  "books":True, "completedList":channel!="desk"}).get("task")
     if not task:
         return
@@ -251,7 +277,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy"):
         nonlocal last, checked
         if cancelled():
             raise InterruptedError
-        code = ("portal" if "本人差勤" in text else "sheet" if "Excel" in text else
+        code = ("notice" if "電子通報" in text else "portal" if "本人差勤" in text else "sheet" if "Excel" in text else
                 "statistics" if "統計" in text else "base")
         if code != last:
             send(dict(ticket, action="progress", code=code))
@@ -305,7 +331,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.13.1645"
+WORKER_VERSION = "2026.12.13.1741"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
@@ -368,6 +394,11 @@ def query_main(version):
     service = OperationalSyncService(Path(sys.argv[1]))
     if not service.heartbeat_enabled:
         raise ValueError
+    from app_core.notice_collection_service import NoticeCollectionService
+    sync_key = NoticeCollectionService._default_sync_key()
+    notices = NoticeCollectionService(Path(sys.argv[1]), sync_key_lookup=lambda: sync_key)
+    overtime_browser.notice_link = notices.monthly_spreadsheet_url
+    os.environ.pop("SINPOSMART_NOTICE_COLLECTION_SYNC_KEY",None)
     # Keep the sync token out of descendant browser processes.
     os.environ.pop("SINPOSMART_CREDENTIAL_SYNC_TOKEN",None)
     stop = threading.Event()
@@ -422,7 +453,7 @@ class QueryProcess:
             python = python.with_name("python.exe")
         env = {k:v for k,v in os.environ.items() if not k.upper().startswith(
             ("DUTY_","WORKER_","SINPOSMART_")) or k.upper() in
-            ("SINPOSMART_CREDENTIAL_SYNC_TOKEN","SINPOSMART_BACKEND_EVENT_URL")}
+            ("SINPOSMART_CREDENTIAL_SYNC_TOKEN","SINPOSMART_BACKEND_EVENT_URL","SINPOSMART_NOTICE_COLLECTION_SYNC_KEY")}
         self.proc = subprocess.Popen([str(python),"-I","-B","-u","-c",_BOOT,str(root),str(archive or ""),version],
             cwd=root,env=env,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)

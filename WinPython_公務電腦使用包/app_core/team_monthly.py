@@ -39,6 +39,15 @@ def decide(top, lower, symbol, planned, actual, saved, correction):
     return "skip"
 
 
+def manual_action(top, lower, entries, actual, saved, blocked):
+    if blocked or saved or lower or top!="休2" or len(actual)!=1 or not entries:
+        return "keep"
+    prior = provisional(115, "隊員", entries[0].duty_day)
+    if actual != ((prior,2,True),) or entries==(prior,) or sum(e.hours for e in entries) not in (2,3,4):
+        return "keep"
+    return "manual"
+
+
 def compact(value):
     return "".join(str(value or "").split())
 
@@ -124,8 +133,9 @@ class Change:
 
     def label(self):
         def span(e):
-            return f"{e.start_hour:02}–{e.end_hour:02}"
-        old = span(self.prior[0][0]) + " → " if self.action == "replace" else ""
+            return (("翌日 " if e.start_day!=e.duty_day else "") + f"{e.start_hour:02}–" +
+                    ("翌日 " if e.end_day!=e.start_day else "") + f"{e.end_hour:02}")
+        old = span(self.prior[0][0]) + " → " if self.action in ("replace","manual") else ""
         return f"{self.day}日 " + (self.symbol or old + "、".join(map(span, self.entries)))
 
 
@@ -174,7 +184,7 @@ def saved_entries(db, year, month, name, n):
     return saved
 
 
-def compare(plan, pair, actual, saved, correction):
+def compare(plan, pair, actual, saved, correction, protected=()):
     no, name, kind, symbols, rests = plan
     if not pair or (pair[0] not in ("分隊長","副分隊長","小隊長","副小隊長")
                     if kind == "幹部" else pair[0] != "隊員"):
@@ -184,7 +194,14 @@ def compare(plan, pair, actual, saved, correction):
         top, lower = compact(pair[1][d-1]), compact(pair[2][d-1])
         entries = tuple(rests.get(d, ()))
         prior = tuple(r.key for r in actual if r.entry.duty_day == d)
-        action = decide(top, lower, symbol, entries, prior, saved.get(d), correction)
+        blocked = d in protected or any("休0" in compact(v) for v in pair[1][:d-1]) and sum(
+            e.hours for e in entries)>2
+        if correction=="manual":
+            action = manual_action(top, lower, entries, prior, saved.get(d), blocked)
+        else:
+            action = decide(top, lower, symbol, entries, prior, saved.get(d), correction)
+            if correction and blocked and action=="replace":
+                action = "skip"
         if action == "skip":
             conflicts.append(str(d))
         elif action != "keep":
@@ -231,9 +248,12 @@ def save_person(driver, db, year, month, plan, changes, check):
         if tuple(r.key for r in today) != c.prior:
             raise ValueError("暫排已變更")
         receipt = key(year, month, name, c.day)
-        if c.action == "replace":
+        if c.action in ("replace","manual"):
             old, = today
-            if old.delete_button is None or saved_entries(db, year, month, name, c.day).get(c.day) != old.entry:
+            saved = saved_entries(db, year, month, name, c.day).get(c.day)
+            if c.action=="manual" and manual_action(c.top,c.lower,c.entries,c.prior,saved,False)!="manual":
+                raise ValueError("人工暫排已變更")
+            if old.delete_button is None or (c.action=="replace" and saved != old.entry):
                 raise ValueError("暫排無法確認")
             # Consume ownership before a destructive step. Never retry an uncertain submission.
             db.execute("DELETE FROM provisional WHERE id=?", (receipt,))
@@ -264,7 +284,7 @@ def save_person(driver, db, year, month, plan, changes, check):
     db.commit()
 
 
-def run_team(auth, path, year, month, correction, approved, status, check, ledger):
+def run_team(auth, path, year, month, correction, approved, status, check, ledger, protected=None):
     """A preview never submits. A confirmed run can only perform the exact reviewed changes."""
     check()
     status("核對名冊與來源月份…")
@@ -302,7 +322,11 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 rows = popup(driver, name, year, month)
                 rt.close_current_popup(driver, main)
             saved = saved_entries(db, year, month, name, len(symbols))
-            changes, line = compare(plan, pair, rows, saved, correction)
+            blocked = (protected or {}).get(name,[])
+            changes, line = compare(plan, pair, rows, saved, correction, blocked)
+            if correction=="manual" and approved is not None:
+                selected_days = {c.day for c in approved[no, name]}
+                changes = tuple(c for c in changes if c.day in selected_days)
             if approved is None:
                 lines.append(line)
                 if changes:

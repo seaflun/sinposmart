@@ -94,6 +94,50 @@ class TestOvertime(unittest.TestCase):
         with self.assertRaises(ValueError):
             attach_stats(people, [["115/12/03","新坡分隊","隊員","甲","1","1"]],115,11)
 
+    def test_training_does_not_duplicate_mixed_warning(self):
+        from app_core.overtime import rest_days
+        p=Person("甲","隊員",["公4休1公4休15","補8休12","○休0","公4休0"],["公11","補8","","公4"])
+        p.notices={d:[{"state":"符合"}] for d in (1,3,4)}
+        p.details={2:[("補休","12–20","8",""),("休息","20–08","12","")]}
+        gaps,capacity,notes=rest_days(p,defaults(115))
+        self.assertEqual(set(notes),{3,4})
+        self.assertEqual(gaps,{4:2})
+        self.assertFalse(capacity)
+
+    def test_fire_day_leave(self):
+        from app_core.overtime_browser import public_periods
+        rows = [[str(d),"新坡分隊","甲","公假","訓練",f"2026-12-{d:02} 06:00 ~ 2026-12-{d:02} 19:00","核准",""] for d in (8,9,10)]
+        result = public_periods(rows,"甲",115,12,{7:"公2",8:"公11 公2",9:"公11 公2",10:"公11"})
+        self.assertEqual(result,{7:["翌日 06-08"],8:["08-19","翌日 06-08"],9:["08-19","翌日 06-08"],10:["08-19"]})
+
+    def test_notice_corrected_and_missing(self):
+        from app_core import overtime_browser as browser
+        from unittest.mock import patch
+        source = ("115-12",11,7,"a"*36,"防火宣導進階班訓練","12月14日至18日。核予工時時段分別為共識營8至12時、13至17時及訓練日9至12時、13至18時。")
+        p = Person("甲","隊員",[""]*15+["公3外5"],[""]*15+["公11"])
+        p.details[16]=[["公假","09–12","3","115年宣導進階班訓練"],["外宿","13–18","5","115年宣導進階班訓練"]]
+        def check():
+            browser.check_notices([p],115,12,lambda _:None,lambda:False)
+            return p.notices[16][0]["state"]
+        with patch.object(browser,"notice_link",True),patch.object(browser,"notice_rows",return_value=[source]) as read:
+            self.assertEqual(check(),"工時不符")
+            p.details[16][1][0]="公假"
+            self.assertEqual(check(),"符合")
+            read.return_value=[]
+            self.assertEqual(check(),"查無通報")
+            read.side_effect=TimeoutError
+            self.assertEqual(check(),"通報讀取不完整")
+
+    def test_notice_matching(self):
+        from app_core.overtime_browser import notice_match
+        source = ("115-11",25,10,"a"*36,"115年度化災搶救基礎班","第二梯次12月8日至10日，每日6時至19時公假。工時計算：每日8時至12時、13時至17時。")
+        rows = [("輪休公假","08–12","4","化學災害搶救基礎班訓練"),("輪休公假","13–17","4","化學災害搶救基礎班訓練")]
+        def match(d, entries):
+            return notice_match([source],115,12,d,"化學災害搶救基礎班訓練",entries)
+        self.assertEqual(match(9,rows)["state"],"符合")
+        self.assertEqual(match(9,rows[:1])["state"],"工時不符")
+        self.assertEqual(match(12,rows)["state"],"查無通報")
+
     def test_public_leave_from_approved_list(self):
         from app_core.overtime_browser import public_periods
         def row(doc, kind, start, end, name="甲", state="核准"):

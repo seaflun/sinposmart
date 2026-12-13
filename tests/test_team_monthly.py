@@ -64,6 +64,16 @@ class TestTeam(unittest.TestCase):
         self.assertEqual(team.decide("休0", "", "△", (), (), None, False), "skip")
         self.assertEqual(team.decide("", "補", "△", (), (), None, False), "skip")
 
+    def test_manual_exact_excel(self):
+        old = team.provisional(115, "A班", 2)
+        slots = (rt.RestEntry(2,2,22,3,0),rt.RestEntry(2,3,6,3,8))
+        actual = ((old,2,True),)
+        self.assertEqual(team.manual_action("休2","",slots,actual,None,False),"manual")
+        for top,lower,saved,blocked in [("休0","",None,False),("休2","公",None,False),("休2","",old,False),
+                ("休2","",None,True),("○休2","",None,False)]:
+            self.assertEqual(team.manual_action(top,lower,slots,actual,saved,blocked),"keep")
+        self.assertEqual(team.manual_action("休2","",slots,actual*2,None,False),"keep")
+
     def test_replace_only_unchanged_provisional(self):
         entry = team.provisional(115, "A班", 1)
         current = ((entry, 2, True),)
@@ -107,6 +117,19 @@ class TestTeam(unittest.TestCase):
             write.side_effect = TimeoutError
             self.assertIn("勿重送", run(preview)[1])
             write.assert_called_once()
+
+    def test_manual_selected_days_only(self):
+        from qt_app import overtime_dialog as q
+        from types import SimpleNamespace
+        candidates = {(2,"甲"):(SimpleNamespace(label=lambda:"01"),SimpleNamespace(label=lambda:"02"))}
+        task=dict(action="preview",mode="manual",leader="乙",month="115-12",job="select",lease="a",nasBook=True,protected={"甲":[3]})
+        replies=[]
+        with patch.object(q,"receive_book",return_value=b"book"), patch.object(team,"run_team",return_value=(candidates,"ok")) as run:
+            q.run_web_team(replies.append,task,{"乙":("x","y")},lambda:False)
+            options = list(replies[-1]["choices"])
+            q.run_web_team(replies.append,dict(task,action="confirm",selected=[options[1]]),{"乙":("x","y")},lambda:False)
+            self.assertEqual(run.call_args.args[5],{(2,"甲"):(candidates[2,"甲"][1],)})
+            self.assertEqual(run.call_args.kwargs["protected"],{"甲":[3]})
 
     def test_verified_receipt_and_correction(self):
         import sqlite3

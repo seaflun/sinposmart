@@ -474,9 +474,15 @@ def public_periods(rows, name, year, month, wanted):
             a,b = stamp(date,start),stamp(until or date,end)
         except ValueError:
             continue
-        if (a.year,a.month)!=(year+1911,month) or a.day not in wanted or not a < b <= a+timedelta(days=1):
+        if not a < b <= a+timedelta(days=62):
             continue
-        groups[a.day][doc] = (a,b)
+        # Split each approved application at the actual 08:00 duty boundary.
+        anchor = (a-timedelta(hours=8)).replace(hour=8,minute=0)
+        while anchor < b:
+            following = anchor + timedelta(days=1)
+            if (anchor.year,anchor.month)==(year+1911,month) and anchor.day in wanted:
+                groups[anchor.day][doc] = (max(a,anchor),min(b,following))
+            anchor = following
     result = {}
     for day, records in groups.items():
         spans = sorted(records.values())
@@ -503,7 +509,7 @@ def public_periods(rows, name, year, month, wanted):
             continue
         def clock(dt):
             return dt.strftime("%H:%M" if dt.minute else "%H")
-        result[day] = [clock(a)+"-"+("翌日 " if b.date()!=a.date() else "")+clock(b) for a,b in spans]
+        result[day] = [("翌日 " if a.day!=day else "")+clock(a)+"-"+("翌日 " if b.date()!=a.date() else "")+clock(b) for a,b in spans]
     return result
 
 
@@ -694,3 +700,174 @@ def personal(root, name, year, month, wanted, progress, cancelled, leave=None, p
         return completed_records(driver, name, year, month, wanted, check, leave, public_leave)
     finally:
         driver.quit()
+
+
+# Only the independent process installs the existing read-only monthly link resolver.
+notice_link = None
+
+
+def notice_rows(year, month):
+    import io
+    import urllib.request
+    import zipfile
+    import openpyxl
+    url = notice_link(datetime(year+1911,month,1,12))
+    match = re.fullmatch(r"https://docs\.google\.com/spreadsheets/d/([\w-]{20,128})/edit",url)
+    if not match:
+        raise ValueError
+    with urllib.request.urlopen(url[:-4]+"export?format=xlsx",timeout=20) as response:
+        if not response.geturl().startswith("https://"):
+            raise ValueError
+        raw = response.read(8388609)
+    if len(raw)>8388608:
+        raise ValueError
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        if sum(item.file_size for item in archive.infolist())>64000000:
+            raise ValueError
+    book = openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True,keep_links=False)
+    rows = []
+    try:
+        for d in range(1,calendar.monthrange(year+1911,month)[1]+1):
+            sheet = book[f"{d}號"]
+            for r,(title,body) in enumerate(sheet.iter_rows(min_row=3,max_row=250,min_col=4,max_col=5,
+                                                           values_only=True),3):
+                if title and body:
+                    rows.append((f"{year}-{month:02}",d,r,match[1],str(title),str(body)))
+    finally:
+        book.close()
+    return rows
+
+
+def training_key(text):
+    import unicodedata
+    text = unicodedata.normalize("NFKC",text).replace("化學災害","化災").replace("防火宣導","宣導")
+    return re.sub(r"\d{3,4}年度?|訓練|課程|實戰|講習|本局|[^\w]","",text).lower()
+
+
+def training_dates(text, year, month):
+    import unicodedata
+    text = re.sub(r"\s+|\(星期.\)|\(.\)", "", unicodedata.normalize("NFKC",text))
+    dates = {}
+    for m in re.finditer(r"(?:(\d{3,4})年)?(?<!\d)(\d{1,2})[月/](\d{1,2}(?:[、,或]\d{1,2})*)日?"
+                         r"(?:[至~–-](?:(\d{1,2})[月/])?(\d{1,2})日?)?", text):
+        y,mo,ds,end_month,end = m.groups()
+        if y and int(y) not in (year,year+1911):
+            continue
+        if int(mo)!=month or end_month and int(end_month)!=month:
+            continue
+        for value in re.split("[、,或]",ds):
+            start = int(value)
+            for d in range(start,min(31,int(end or start))+1):
+                dates.setdefault(d,d-start+1)
+    return dates
+
+
+def notice_hours(body, ordinal):
+    import unicodedata
+    body = unicodedata.normalize("NFKC",body)
+    for line in body.splitlines():
+        line = re.sub(r"\s+", "",line)
+        if "工時" not in line and not re.search(r"第\d+日.*時段",line):
+            continue
+        days = re.search(r"第(\d+)日(?:及|至)第(\d+)日",line)
+        if days and not int(days[1])<=ordinal<=int(days[2]):
+            continue
+        if "訓練日" in line and "共識營" in line:
+            line = line.split("訓練日")[-1]
+        elif "核予工時" in line and "(" in line:
+            line = line.split("核予工時")[0].split("(")[-1]
+        elif "工時" in line:
+            line = line.split("工時",1)[1]
+        slots = []
+        for ap,a,bp,b in re.findall(r"(上午|下午|晚間)?(\d{1,2})(?:時|:00)?[至~–-](上午|下午|晚間)?(\d{1,2})(?:時|:00)",line):
+            a,b = int(a),int(b)
+            if ap in ("下午","晚間") and a<12:
+                a += 12
+            if (bp or ap) in ("下午","晚間") and b<12:
+                b += 12
+            if not 0<=a<b<=24:
+                return []
+            slots.append(f"{a:02}-{b:02}")
+        if slots:
+            return slots
+    return []
+
+
+def notice_match(rows, year, month, day, reason, entries):
+    key = training_key(reason)
+    matches = []
+    if len(key)>=4:
+        for ym,tab,row,identifier,title,body in rows:
+            if key not in training_key(title) or re.search("教官及助教|器材支援|支援所需",title):
+                continue
+            ordinal = training_dates(body,year,month).get(day)
+            if not ordinal:
+                continue
+            slots = notice_hours(body,ordinal)
+            if not title.strip() or re.search(r"[a-z][1289]\d{8}|tyfd\d+|https?://",title,re.I):
+                continue
+            excerpt = " ".join(line.strip() for line in body.splitlines()
+                               if re.search("工時|公假|第.+日之時段",line)
+                               and not re.search(r"網址|https?://|電話|名冊|聯絡|電子信箱|@|\d{8}|tyfd",line,re.I))
+            matches.append(dict(source=identifier,month=ym,tab=tab,row=row,title=title.strip()[:160],excerpt=excerpt[:480],
+                                hours=slots[:12]))
+    if not matches:
+        return dict(state="查無通報")
+    # Latest dated notice first. Never infer working hours from the duration of leave.
+    matches.sort(key=lambda m:(m["month"],m["tab"],m["row"]),reverse=True)
+    ref = matches[0]
+    actual = sorted(t.replace("–","-").replace(":00","") for _,t,_,_ in entries)
+    status = "工時待確認"
+    schedules = {tuple(x["hours"]) for x in matches if x["hours"]}
+    if len(schedules)>1 or any("取消" in m["title"] or "延期" in m["title"] for m in matches):
+        status = "通報衝突"
+    elif ref["hours"] and actual:
+        status = "符合" if sorted(ref["hours"])==actual else "工時不符"
+    return dict(ref,state=status)
+
+
+def check_notices(people, year, month, progress, cancelled):
+    if notice_link is None:
+        return
+    work = []
+    for p in people:
+        p.notices = {}
+        for day,cell in enumerate(p.top,1):
+            entries = [e for e in p.details.get(day,[]) if "公假" in e[0]]
+            if entries or re.search("[公□●路]",cell+p.lower[day-1]):
+                work.append((p,day,entries))
+    if not work:
+        return
+    rows = []
+    incomplete = False
+    for offset in range(3):
+        if cancelled():
+            raise InterruptedError
+        progress("核對電子通報")
+        yr,mo = divmod(year*12+month-1-offset,12)
+        try:
+            rows.extend(notice_rows(yr,mo+1))
+        except Exception:
+            incomplete = True
+    for p,day,entries in work:
+        if cancelled():
+            raise InterruptedError
+        groups = defaultdict(list)
+        for entry in entries:
+            groups[entry[3].strip()].append(entry)
+        if not groups:
+            # Travel may fall on the preceding duty date with no training entry of its own.
+            next_reasons = {e[3].strip() for e in p.details.get(day+1,[]) if "公假" in e[0]}
+            if len(next_reasons)==1 and any(t.startswith("翌日 ") or t.endswith("-翌日 08")
+                                            for t in p.public_leave.get(day,[])):
+                match = notice_match(rows,year,month,day+1,next_reasons.pop(),[])
+                if match.get("source"):
+                    match["state"] = "路程待確認"
+                p.notices[day] = [match]
+            else:
+                p.notices[day] = [{"state":"查無通報"}]
+        else:
+            p.notices[day] = [notice_match(rows,year,month,day,k,v) for k,v in groups.items()]
+        for ref in p.notices[day]:
+            if incomplete and ref["state"] in ("查無通報","符合"):
+                ref["state"] = "通報讀取不完整"

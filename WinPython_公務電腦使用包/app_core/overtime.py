@@ -20,6 +20,7 @@ class Person:
     workdays: int | None = None
     rest_total: int | None = None
     public_leave: dict = field(default_factory=dict)
+    notices: dict = field(default_factory=dict)
 
 
 def defaults(year):
@@ -56,6 +57,14 @@ def rest_days(p, rule):
     for d, cell in enumerate(p.top, 1):
         if rotation_rest_error(cell):
             notes[d] = "登打錯誤：輪休日不可登記休息，不列入遞補"
+            continue
+        # Confirmed training and an hourly leave ending in overnight rest are special duty days.
+        refs = p.notices.get(d,[])
+        if refs and all(r.get("state")=="符合" for r in refs) and not re.search(r"休\s*0",cell):
+            continue
+        if (re.fullmatch(r"(?:△|補)8\s*休12",cell) and
+                any(kind in ("請休","補休") and t.replace("–","-")=="12-20" for kind,t,*_ in p.details.get(d,[]))
+                and any(kind=="休息" and t.replace("–","-")=="20-08" for kind,t,*_ in p.details.get(d,[]))):
             continue
         plan = p.plan.get(d)
         val = hours(cell, "休")
