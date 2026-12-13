@@ -249,11 +249,11 @@ def process(task, auth, root, workbook, progress, cancelled):
                     elif d in periods:
                         p.public_leave[d] = periods[d]
                 absent_hours = [str(d) for d,k in leave.items() if k in ("補","△") and d not in p.hourly_leave]
-                if absent_hours:
+                if absent_hours and not any(s.startswith("小時假未見") for s in sources):
                     p.warnings.append("小時假未見相符核准時段："+"、".join(absent_hours)+" 日")
                 leave = {d:k for d,k in leave.items() if k not in ("補","△")}
                 absent = sorted(leave.keys() - p.public_leave.keys())
-                p.warnings.extend(s for s in sources if absent or "每日時數" in s)
+                p.warnings.extend(s for s in sources if absent or "每日時數" in s or s.startswith("小時假未見"))
                 if absent:
                     p.warnings.append("公假時段待核：" + "、".join(map(str,absent)) + " 日")
                 missing = days.difference(results)
@@ -501,7 +501,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.14.0113"
+WORKER_VERSION = "2026.12.14.0123"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

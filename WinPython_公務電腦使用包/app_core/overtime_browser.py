@@ -563,21 +563,52 @@ def is_flow(url):
     return u.scheme == "https" and u.netloc == "flow.tyfd.gov.tw" and u.path.startswith("/EIP/")
 
 
-def documents(driver, name, prefix, wanted):
+def combined_rows(body, rows, name, doc, period):
+    compact = "".join(body.split())
+    if ("綜合請假單" not in compact or "單位新坡分隊" not in compact
+            or "申請人"+name+"預定請假期間" not in compact):
+        return []
+    bounds = re.findall(r"\d{4}-\d\d-\d\d\s+\d\d:\d\d", period)
+    if len(bounds)!=2:
+        return []
+    start, end = bounds
+    result = []
+    for row in rows:
+        if len(row)!=3 or "開始時間" not in row[0]:
+            continue
+        match = re.fullmatch(r"開始時間\s*(\d{4}-\d\d-\d\d \d\d:\d\d)\s*結束時間\s*"
+                             r"(\d{4}-\d\d-\d\d \d\d:\d\d)\s*共計\s*(\d+)\s*時",row[0].strip())
+        if not match:
+            return []
+        x,y,hours = match.groups()
+        if x!=start or y<=x or y>end or not row[2].strip():
+            return []
+        try:
+            if datetime.fromisoformat(y)-datetime.fromisoformat(x)!=timedelta(hours=int(hours)):
+                return []
+        except (ValueError, OverflowError):
+            return []
+        result.append([doc,"新坡分隊",name,row[2],"",x+" ~ "+y,"核准",""])
+        start = y
+    return result if start==end else []
+
+
+def documents(driver, name, prefix, wanted, form="加班(停休)"):
     rows = driver.find_elements(By.CSS_SELECTOR, "tr")
     found = {}
     for row in rows:
         cells = row.find_elements(By.XPATH, "./td")
-        if len(cells) != 8:
+        if len(cells) != 8 and not (form=="綜合假單" and len(cells)==7):
             continue
-        doc, unit, person, kind, reason, period, status = [c.text.strip() for c in cells[:7]]
-        if unit != "新坡分隊" or person != name or kind != "加班(停休)" or status != "核准":
+        doc, unit, person, kind = [c.text.strip() for c in cells[:4]]
+        period, status = [c.text.strip() for c in cells[-3:-1]]
+        if unit != "新坡分隊" or person != name or kind != form or status != "核准":
             continue
         if not period.startswith(prefix) or not period[8:10].isdigit() or int(period[8:10]) not in wanted:
             continue
         buttons = cells[-1].find_elements(By.CSS_SELECTOR, "input[type=image],a,button")
         if doc and len(buttons) == 1 and cells[-1].is_displayed():
-            found[doc] = (period[:10], buttons[0])
+            found[doc] = (period if form=="綜合假單" else period[:10], buttons[0])
     return found
 
 
@@ -737,6 +768,21 @@ def public_periods(rows, name, year, month, wanted, warnings=None):
         def clock(dt):
             return dt.strftime("%H:%M" if dt.minute else "%H")
         result[day] = [("翌日 " if a.day!=day else "")+clock(a)+"-"+("翌日 " if b.date()!=a.date() else "")+clock(b) for a,b in spans]
+    if warnings is not None:
+        for day, code in wanted.items():
+            if code not in ("補","△") or day in result:
+                continue
+            date = f"{year+1911}-{month:02}-{day:02}"
+            matching = [r for r in rows if len(r) in (7,8) and r[1:3]==["新坡分隊",name]
+                        and r[-2]=="核准" and date in r[-3]]
+            reason = "未見當日核准紀錄"
+            if hourly.get(day):
+                reason = "時段重疊"
+            elif any(r[3]=="綜合假單" for r in matching):
+                reason = "綜合假單明細待核"
+            elif matching:
+                reason = "假別或時段格式待核"
+            warnings.append(f"小時假未見相符核准時段：{day}日（{reason}）")
     return result
 
 
@@ -839,7 +885,27 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
         for page in range(1, 101):
             lookup("main", listing)
             if leave:
-                leave_rows.extend(table_rows(driver))
+                page_rows = table_rows(driver)
+                leave_rows.extend(page_rows)
+                if any("綜合假單" in row for row in page_rows):
+                    def combined():
+                        return documents(driver, name, prefix, leave, "綜合假單")
+                    for doc in combined():
+                        if doc in seen:
+                            continue
+                        stage = "綜合假單檢視"
+                        period, view = lookup("main", lambda: combined().get(doc))
+                        view.click()
+                        def detail_leave():
+                            text = driver.find_element(By.TAG_NAME, "body").text
+                            return "綜合請假單" in text and unique("input[value='回列表頁']")
+                        back = lookup("main", detail_leave)
+                        body = driver.find_element(By.TAG_NAME, "body").text
+                        leave_rows.extend(combined_rows(body, table_rows(driver), name, doc, period))
+                        seen.add(doc)
+                        stage = "綜合假單回列表頁"
+                        back.click()
+                        lookup("main", listing)
             selected = documents(driver, name, prefix, wanted)
             for doc in selected:
                 if doc in seen:

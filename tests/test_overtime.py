@@ -68,6 +68,32 @@ class TestOvertime(unittest.TestCase):
         self.assertEqual(defaults(117)["monthly"], 3)
         self.assertEqual(defaults(115)["monthly"], 2)
 
+    def test_combined_leave_requires_matching_complete_detail(self):
+        from app_core.overtime_browser import combined_rows, public_periods
+        body="外勤人員綜合請假單 單位 新坡分隊 職稱 隊員 申請人 甲 預定請假期間"
+        period="2026-12-03 12:00 ~ 2026-12-03 20:00"
+        rows=[["起迄時間","職務代理人","假別"],
+              ["開始時間2026-12-03 12:00\n結束時間2026-12-03 17:00\n共計 5 時","乙","加班(停休)補休"],
+              ["開始時間2026-12-03 17:00\n結束時間2026-12-03 20:00\n共計 3 時","乙","超勤補休"]]
+        def parse(text, detail):
+            return combined_rows(text, detail, "甲", "abc", period)
+        self.assertEqual(public_periods(parse(body,rows),"甲",115,12,{3:"補"}),{3:["12-17","17-20"]})
+        self.assertFalse(parse(body.replace("甲","乙"),rows))
+        self.assertFalse(parse(body,rows[:-1]))
+        self.assertFalse(parse(body,rows+rows[1:]))
+
+    def test_unmatched_hourly_diagnostics(self):
+        from app_core.overtime_browser import public_periods
+        notes=[]
+        rows=[["999111","新坡分隊","甲","超勤補休","個人事由","2026-12-03 12:00 ~ 2026-12-03 17:00","核准",""],
+              ["999222","新坡分隊","甲","加班(停休)補休","","2026-12-03 12:00 ~ 2026-12-03 15:00","核准",""]]
+        self.assertFalse(public_periods(rows,"甲",115,12,{3:"補"},notes))
+        self.assertIn("重疊","".join(notes))
+        self.assertNotRegex("".join(notes),"甲|事由|999")
+        notes.clear()
+        self.assertFalse(public_periods([],"甲",115,12,{3:"補"},notes))
+        self.assertIn("未見當日","".join(notes))
+
     def test_actual_leave_labels(self):
         from app_core.overtime_browser import public_periods
         for kind,symbol in [("超勤補休","補"),("加班(停休)補休","補"),("休假/慰勞假","△")]:
