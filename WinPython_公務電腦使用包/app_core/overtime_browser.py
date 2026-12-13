@@ -453,7 +453,61 @@ class PortalError(RuntimeError):
     pass
 
 
-def completed_records(driver, name, year, month, wanted, check):
+def public_periods(rows, name, year, month, wanted):
+    """Only match the employee's approved leave, never derive times from the duty plan."""
+    groups = defaultdict(dict)
+    for row in rows:
+        if len(row) != 8:
+            continue
+        doc, unit, person, kind, _, period, status, _ = (v.strip() for v in row)
+        if (not doc or unit != "新坡分隊" or person != name or status != "核准"
+                or kind not in ("公假","輪休公假","請假(公假)","請假（公假）")):
+            continue
+        parts = re.fullmatch(r"(\d{4}[-/]\d\d[-/]\d\d)\s+(\d\d:\d\d)\s*[~～至–-]\s*"
+                             r"(?:(\d{4}[-/]\d\d[-/]\d\d)\s+)?(\d\d:\d\d)",period)
+        if not parts:
+            continue
+        date, start, until, end = parts.groups()
+        def stamp(day, clock):
+            return datetime.strptime(day.replace("/","-")+" "+clock,"%Y-%m-%d %H:%M")
+        try:
+            a,b = stamp(date,start),stamp(until or date,end)
+        except ValueError:
+            continue
+        if (a.year,a.month)!=(year+1911,month) or a.day not in wanted or not a < b <= a+timedelta(days=1):
+            continue
+        groups[a.day][doc] = (a,b)
+    result = {}
+    for day, records in groups.items():
+        spans = sorted(records.values())
+        if any(b > c for (_,b),(c,_) in zip(spans,spans[1:])):
+            continue
+        labels = re.findall(r"公假?(\d*)",wanted[day])
+        if not labels or len(labels) not in (1,len(spans)):
+            continue
+        minutes = [int((b-a).total_seconds()/60) for a,b in spans]
+        if len(labels)==1:
+            minutes = [sum(minutes)]
+        if len(labels)>1 and all(labels):
+            remaining = list(spans)
+            spans = []
+            for h in labels:
+                match = next((pair for pair in remaining if pair[1]-pair[0]==timedelta(hours=int(h))), None)
+                if not match:
+                    break
+                remaining.remove(match)
+                spans.append(match)
+            if remaining:
+                continue
+        elif any(h and int(h)*60!=duration for h,duration in zip(labels,minutes)):
+            continue
+        def clock(dt):
+            return dt.strftime("%H:%M" if dt.minute else "%H")
+        result[day] = [clock(a)+"-"+("翌日 " if b.date()!=a.date() else "")+clock(b) for a,b in spans]
+    return result
+
+
+def completed_records(driver, name, year, month, wanted, check, leave=None, public_leave=None):
     from selenium.common.exceptions import StaleElementReferenceException, NoSuchFrameException
     wait = WebDriverWait(driver, 30, ignored_exceptions=(StaleElementReferenceException, NoSuchFrameException))
 
@@ -529,8 +583,19 @@ def completed_records(driver, name, year, month, wanted, check):
             field = lookup("main", lambda: unique(selector))
             field.clear()
             field.send_keys(value, "\ue004")
-        stage = "停休申請單與核准篩選"
-        for label in ("停休申請單", "核准"):
+        stage = "差勤申請單與核准篩選"
+        form = None
+        labels = ["核准"]
+        if wanted:
+            labels.append("停休申請單")
+        if leave:
+            form = next((s for s in ("請假申請單","請假單","請假","公假申請單","請假申請","一般請假單")
+                         if unique_label(driver, s)), None)
+            if form:
+                labels.append(form)
+            elif not wanted:
+                raise PortalError("未找到請假申請單篩選")
+        for label in labels:
             tag = lookup("main", lambda: unique_label(driver, label))
             checkbox = driver.find_element(By.ID, tag.get_attribute("for"))
             if not checkbox.is_selected():
@@ -545,6 +610,7 @@ def completed_records(driver, name, year, month, wanted, check):
         prefix = f"{year+1911}-{month:02}-"
         results = defaultdict(list)
         seen = set()
+        leave_rows = []
 
         def listing():
             body = driver.find_element(By.TAG_NAME, "body").text
@@ -556,6 +622,8 @@ def completed_records(driver, name, year, month, wanted, check):
 
         for page in range(1, 101):
             lookup("main", listing)
+            if leave and form:
+                leave_rows.extend(table_rows(driver))
             selected = documents(driver, name, prefix, wanted)
             for doc in selected:
                 if doc in seen:
@@ -582,6 +650,8 @@ def completed_records(driver, name, year, month, wanted, check):
             if not more:
                 more = [e for e in links if e.is_displayed() and e.text.strip() in ("下一頁", ">", "›", "下頁")]
             if not more:
+                if leave and public_leave is not None:
+                    public_leave.update(public_periods(leave_rows, name, year, month, leave))
                 return dict(results)
             next_link, = more
             next_link.click()
@@ -600,7 +670,7 @@ def unique_label(driver, label):
     return matches[0] if len(matches) == 1 else None
 
 
-def personal(root, name, year, month, wanted, progress, cancelled):
+def personal(root, name, year, month, wanted, progress, cancelled, leave=None, public_leave=None):
     from app_core.login_verifier import run_oa_login
 
     def check():
@@ -621,6 +691,6 @@ def personal(root, name, year, month, wanted, progress, cancelled):
             raise
         except Exception as exc:
             raise PortalError("入口網登入未完成") from exc
-        return completed_records(driver, name, year, month, wanted, check)
+        return completed_records(driver, name, year, month, wanted, check, leave, public_leave)
     finally:
         driver.quit()

@@ -25,8 +25,9 @@ def personal(*args):
 
 
 def restore_person(raw):
-    values = {f.name: raw[f.name] for f in fields(Person)}
-    for k in ("plan","stats","details","approvals"):
+    values = {f.name: raw[f.name] for f in fields(Person) if f.name != "public_leave"}
+    values["public_leave"] = raw.get("public_leave", {})
+    for k in ("plan","stats","details","approvals","public_leave"):
         values[k] = {int(d): v for d, v in values[k].items()}
     return Person(**values)
 
@@ -93,6 +94,7 @@ def process(task, auth, root, workbook, progress, cancelled):
                 if (previous.top, previous.lower, previous.plan) == (p.top, p.lower, p.plan):
                     p.moves = previous.moves
                     p.approvals = previous.approvals
+                    p.public_leave = previous.public_leave
                     if p.approvals:
                         p.warnings.append("沿用上次本人單，必要時重新補查")
                 elif previous.moves or previous.approvals:
@@ -118,15 +120,23 @@ def process(task, auth, root, workbook, progress, cancelled):
                 raise InterruptedError
             days = pending_days(p) if action == "missing" and "targets" not in task else {
                 d for d, row in enumerate(p.lower, 1) if "停" in row+p.top[d-1] or d in p.stats}
-            if not days:
-                continue
-            if task["action"] == "query" and any(w.startswith("統計查詢未確認") for w in p.warnings):
+            leave = {d: row for d, row in enumerate(p.lower, 1)
+                     if "公" in row and (action == "verify" or d not in p.public_leave)}
+            if days and task["action"] == "query" and any(w.startswith("統計查詢未確認") for w in p.warnings):
                 p.warnings.append("統計來源未確認，暫停自動補查，請重查全隊或手動補查")
+                days = set()
+            if not days and not leave:
                 continue
-            p.warnings = [s for s in p.warnings if not s.startswith(("本人補查","沿用上次本人單"))]
+            p.warnings = [s for s in p.warnings if not s.startswith(("本人補查","沿用上次本人單","公假時段待核"))]
+            for d in leave:
+                p.public_leave.pop(d,None)
             try:
-                results = personal(root, p.name, year, month, days, progress, cancelled)
+                extra = (leave,p.public_leave) if leave else ()
+                results = personal(root, p.name, year, month, days, progress, cancelled, *extra)
                 p.approvals.update(results)
+                absent = sorted(leave.keys() - p.public_leave.keys())
+                if absent:
+                    p.warnings.append("公假時段待核：" + "、".join(map(str,absent)) + " 日")
                 missing = days.difference(results)
                 if missing:
                     p.warnings.append("本人補查未見核准列 " + "、".join(map(str,sorted(missing))) + " 日")

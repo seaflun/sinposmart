@@ -94,6 +94,39 @@ class TestOvertime(unittest.TestCase):
         with self.assertRaises(ValueError):
             attach_stats(people, [["115/12/03","新坡分隊","隊員","甲","1","1"]],115,11)
 
+    def test_public_leave_from_approved_list(self):
+        from app_core.overtime_browser import public_periods
+        def row(doc, kind, start, end, name="甲", state="核准"):
+            return [doc,"新坡分隊",name,kind,"事由",f"2026-12-01 {start} ~ 2026-12-01 {end}",state,""]
+        a = row("a","公假","08:00","18:00")
+        b = row("b","公假","20:00","22:00")
+        rows = [b,a,a,row("c","公假","09:00","10:00","乙"),row("d","休假","10:00","13:00"),
+                row("e","公假","12:00","15:00","甲","取消")]
+        self.assertEqual(public_periods(rows,"甲",115,12,{1:"公10\n公2"}),{1:["08-18","20-22"]})
+        self.assertEqual(public_periods([a],"甲",115,12,{1:"公10"}),{1:["08-18"]})
+        self.assertEqual(public_periods(rows,"甲",115,12,{1:"公2\n公10"}),{1:["20-22","08-18"]})
+        self.assertFalse(public_periods([a],"甲",115,11,{1:"公10"}))
+        self.assertFalse(public_periods([a],"甲",115,12,{1:"公11"}))
+        self.assertFalse(public_periods([a],"甲",115,12,{1:"公10\n公2"}))
+
+    def test_public_leave_missing_and_cached(self):
+        from unittest.mock import patch
+        from qt_app.overtime_dialog import process, snapshot
+        p = Person("甲","隊員",["公7","公3"],["公10","公3"],"2")
+        raw = snapshot(p,12,defaults(115))
+        raw.pop("public_leave",None)
+        task = dict(action="missing",month="115-12",previous={"people":[raw]})
+        def lookup(*args):
+            self.assertEqual(args[4],set())
+            self.assertEqual(args[7],{1:"公10",2:"公3"})
+            args[8].update({1:["08-18"],2:["09-12"]})
+            return {}
+        with patch("qt_app.overtime_dialog.personal",side_effect=lookup) as login:
+            result=process(task,None,"",None,None,lambda:False)
+            self.assertEqual(result["people"][0]["public_leave"][1],["08-18"])
+            process(dict(task,previous=result),None,"",None,None,lambda:False)
+            login.assert_called_once()
+
     def test_completed_range_and_owner(self):
         from app_core.overtime_browser import sent_range, header_matches
         self.assertEqual(sent_range(115,12), ("2026-11-01","2026-12-31"))

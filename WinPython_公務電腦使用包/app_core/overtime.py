@@ -19,6 +19,7 @@ class Person:
     warnings: list = field(default_factory=list)
     workdays: int | None = None
     rest_total: int | None = None
+    public_leave: dict = field(default_factory=dict)
 
 
 def defaults(year):
