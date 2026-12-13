@@ -488,6 +488,68 @@ class TestOvertime(unittest.TestCase):
                 self.assertIsNone(active.proc.poll())
                 active.close()
 
+    def test_excel_import_in_real_worker_command_loop(self):
+        import os, tempfile, threading
+        from unittest.mock import patch
+        from qt_app import overtime_dialog as q
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{
+                "LOCALAPPDATA":tmp,"SINPOSMART_CREDENTIAL_SYNC_TOKEN":"dummy",
+                "SINPOSMART_BACKEND_EVENT_URL":"http://127.0.0.1:1/api/sinposmart/events"}):
+            marker = Path(tmp)/"loaded"
+            boot = q._BOOT.replace("query_main(sys.argv[3])", """
+from qt_app import overtime_dialog as q
+q.duty_worker_root=lambda:"."
+def exercise(*args,**kw):
+    import rest_time_automation, openpyxl
+    from pathlib import Path
+    Path(__MARKER__).touch()
+q.execute_one=exercise
+query_main(sys.argv[3])
+""".replace("__MARKER__",repr(str(marker))))
+            with patch.object(q,"_BOOT",boot):
+                child=q.QueryProcess(q.WORKER_VERSION)
+                try:
+                    child.submit({"demo":["x","y"]},threading.Event())
+                    self.assertTrue(child.idle.wait(8))
+                    self.assertTrue(marker.exists())
+                finally:
+                    child.close()
+
+    def test_query_guard_does_not_reset_on_identical_heartbeat(self):
+        from unittest.mock import Mock,patch
+        from qt_app.overtime_dialog import QueryGuard
+        transport=Mock(return_value={})
+        guard=QueryGuard(transport)
+        guard.ticket={"job":"j","lease":"l"}
+        payload=dict(guard.ticket,action="progress",code="login")
+        with patch("qt_app.overtime_dialog.time.monotonic",side_effect=[10,191]), \
+                patch("qt_app.overtime_dialog.os._exit") as leave:
+            guard.send(payload)
+            guard.send(payload.copy())
+            guard.done.wait=Mock(return_value=False)
+            guard.watch()
+            leave.assert_called_once_with(72)
+            transport.assert_called_with(dict(guard.ticket,action="failed",code="stuck"))
+
+    def test_query_progress(self):
+        from unittest.mock import patch
+        from qt_app.overtime_dialog import execute_one
+        task=dict(action="query",job="j",lease="l",month="115-12",leader="乙")
+        sent=[]
+        def send(payload):
+            if payload["action"]=="progress":
+                sent.append(payload)
+            return {"task":task}
+        def collect(y,m,auth,path,progress,cancel):
+            progress(("members",0,2,"2"))
+            progress(("members",1,2,"28"))
+            return [Person("甲","隊員",["休2"],[""],"2")]
+        with patch("qt_app.overtime_dialog.collect",side_effect=collect):
+            execute_one(send,{"乙":("fake","secret")},None,lambda *_:None,lambda:False,channel="query")
+        self.assertEqual([x["code"] for x in sent],["fetch","members","members","finish"])
+        self.assertEqual(sent[2]["number"],"28")
+        self.assertNotIn("secret",str(sent))
+
     def test_independent_claim(self):
         from qt_app.overtime_dialog import execute_one
         sent=[]

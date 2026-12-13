@@ -284,6 +284,7 @@ def query_statistics(driver, people, year, month):
 def collect(year, month, credentials, path, progress, cancelled):
     import rest_time_automation as rt
     from duty_rehearsal import login
+    progress("啟動背景瀏覽器")
     driver = background_driver()
     try:
         if cancelled():
@@ -292,6 +293,7 @@ def collect(year, month, credentials, path, progress, cancelled):
         login(driver, *credentials)
         if cancelled():
             return []
+        progress("讀取勤務基準表")
         rt.open_duty_base_table(driver)
         if rt.extract_base_month_from_text(rt.current_page_text(driver)) != (year, month):
             rt.select_base_month(driver, year, month, acknowledge_alerts=True)
@@ -311,16 +313,30 @@ def collect(year, month, credentials, path, progress, cancelled):
             });
         """)
         people = parse_base(rows, days)
+        if path:
+            progress("讀取 Excel 原排休息")
+            try:
+                read_schedule(people, path, year, month)
+            except OSError:
+                for p in people:
+                    p.warnings.append("無法讀取 Excel 勤務表，請確認網路及權限")
+            except Exception:
+                for p in people:
+                    p.plan.clear()
+                    p.warnings.append("Excel 年月、名冊或班表不符，未採用原排時數")
+        else:
+            for p in people:
+                p.warnings.append("找不到當月 Excel 勤務表，請確認固定目錄與讀取權限")
         main = driver.current_window_handle
         links = ["".join(e.text.split()) for e in driver.find_elements(By.CSS_SELECTOR, "a._name")]
-        for p in people:
+        for index,p in enumerate(people):
             if cancelled():
                 return []
+            progress(("members",index,len(people),str(p.number or "")))
             if links.count(p.name) != 1:
                 if re.search("[公●□路停]", "".join(p.top + p.lower)):
                     p.warnings.append("個人連結重複" if p.name in links else "此帳號未顯示個人明細連結")
                 continue
-            progress("核對個人明細　" + p.name)
             try:
                 link = rt.find_person_link(driver, "", target_name=p.name, strict_target_name=True)
                 rt.open_person_popup(driver, link)
@@ -354,20 +370,6 @@ def collect(year, month, credentials, path, progress, cancelled):
                 p.warnings.append("統計查詢未確認，" + reason)
     finally:
         driver.quit()
-    if path:
-        progress("讀取 Excel 原排休息")
-        try:
-            read_schedule(people, path, year, month)
-        except OSError:
-            for p in people:
-                p.warnings.append("無法讀取 Excel 勤務表，請確認網路及權限")
-        except Exception:
-            for p in people:
-                p.plan.clear()
-                p.warnings.append("Excel 年月、名冊或班表不符，未採用原排時數")
-    else:
-        for p in people:
-            p.warnings.append("找不到當月 Excel 勤務表，請確認固定目錄與讀取權限")
     return people
 
 
@@ -843,7 +845,7 @@ def check_notices(people, year, month, progress, cancelled):
     for offset in range(3):
         if cancelled():
             raise InterruptedError
-        progress("核對電子通報")
+        progress(("notice",offset,3,""))
         yr,mo = divmod(year*12+month-1-offset,12)
         try:
             rows.extend(notice_rows(yr,mo+1))

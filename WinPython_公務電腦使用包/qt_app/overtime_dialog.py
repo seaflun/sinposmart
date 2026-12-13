@@ -84,6 +84,8 @@ def process(task, auth, root, workbook, progress, cancelled):
     action = task["action"]
     queried = old.get("queried")
     if action == "query":
+        if progress:
+            progress(("fetch",0,0,""))
         path = workbook(year, month)
         if task.get("leader") not in auth:
             raise ValueError("account")
@@ -119,6 +121,7 @@ def process(task, auth, root, workbook, progress, cancelled):
             targets = [p for p in people if [str(p.number),p.name] in task["targets"]]
             if not targets or len(targets) != len(task["targets"]) or len({p.name for p in targets}) != len(targets):
                 raise ValueError("invalid")
+        checks = []
         for p in targets:
             if cancelled():
                 raise InterruptedError
@@ -129,8 +132,13 @@ def process(task, auth, root, workbook, progress, cancelled):
             if days and task["action"] == "query" and any(w.startswith("統計查詢未確認") for w in p.warnings):
                 p.warnings.append("統計來源未確認，暫停自動補查，請重查全隊或手動補查")
                 days = set()
-            if not days and not leave:
-                continue
+            if days or leave:
+                checks.append((p,days,leave))
+        for index,(p,days,leave) in enumerate(checks):
+            if cancelled():
+                raise InterruptedError
+            if progress:
+                progress(("portal",index,len(checks),str(p.number or "")))
             p.warnings = [s for s in p.warnings if not s.startswith(("本人補查","沿用上次本人單","公假時段待核"))]
             for d in leave:
                 p.public_leave.pop(d,None)
@@ -154,6 +162,8 @@ def process(task, auth, root, workbook, progress, cancelled):
     if action in ("missing","verify"):
         from app_core.overtime_browser import check_notices
         check_notices(targets, year, month, progress, cancelled)
+    if progress:
+        progress(("finish",0,0,""))
     return dict(month=task["month"], queried=queried, rule=rule,
                 people=[snapshot(p, month, rule) for p in people])
 
@@ -266,7 +276,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy"):
             return True
         if last and time.monotonic() - checked >= 5:
             try:
-                send(dict(ticket, action="progress", code=last))
+                send(dict(ticket, action="progress", **last))
             except Exception:
                 lease_lost = True
                 return True
@@ -277,11 +287,24 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy"):
         nonlocal last, checked
         if cancelled():
             raise InterruptedError
-        code = ("notice" if "電子通報" in text else "portal" if "本人差勤" in text else "sheet" if "Excel" in text else
-                "statistics" if "統計" in text else "base")
-        if code != last:
-            send(dict(ticket, action="progress", code=code))
-            last = code
+        nonlocal lease_lost
+        if isinstance(text,tuple):
+            code,count,total,number = text
+        else:
+            code = {"啟動背景瀏覽器":"driver","登入勤務系統":"login","比對人員停休統計表":"statistics",
+                    "讀取 Excel 原排休息":"sheet","查核本人差勤":"portal"}.get(text,"base")
+            if last and last["code"]==code:
+                return
+            count,total,number = 0,0,""
+        payload = dict(code=code,count=count,total=total,
+                       number=number if re.fullmatch("[1-9][0-9]{0,2}",number) else "")
+        if payload != last:
+            try:
+                send(dict(ticket, action="progress", **payload))
+            except Exception:
+                lease_lost = True
+                raise InterruptedError from None
+            last = payload
             checked = time.monotonic()
     try:
         if cancelled():
@@ -331,7 +354,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.13.1741"
+WORKER_VERSION = "2026.12.13.1813"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
@@ -386,11 +409,48 @@ query_main(sys.argv[3])
 """
 
 
+class QueryGuard:
+    """Only instantiated inside the isolated read-only query process."""
+    def __init__(self, transport):
+        self.transport = transport
+        self.done = threading.Event()
+        self.last = None
+        self.changed = time.monotonic()
+
+    def send(self, payload):
+        if payload["action"]=="progress" and payload!=self.last:
+            self.changed = time.monotonic()
+            self.last = payload
+        reply = self.transport(payload)
+        if payload["action"]=="claim" and reply.get("task"):
+            task = reply["task"]
+            self.ticket = dict(job=task["job"],lease=task["lease"])
+            self.changed = time.monotonic()
+            threading.Thread(target=self.watch, daemon=True).start()
+        return reply
+
+    def watch(self):
+        while not self.done.wait(3):
+            if time.monotonic()-self.changed < 180:
+                continue
+            try:
+                self.transport(dict(self.ticket,action="failed",code="stuck"))
+            except Exception:
+                pass
+            if not self.done.is_set():
+                # The existing desk supervisor replaces only this child. Never replay a lease.
+                os._exit(72)
+            break
+
+
 def query_main(version):
     from app_core.operational_sync_service import OperationalSyncService
     from app_core import overtime_browser
     if WORKER_VERSION!=version:
         raise ValueError
+    # Load native Excel extensions on the main thread before opening the command loop.
+    # On Windows, first import of numpy in a job can block behind a stdin pipe read.
+    import rest_time_automation
     service = OperationalSyncService(Path(sys.argv[1]))
     if not service.heartbeat_enabled:
         raise ValueError
@@ -418,15 +478,31 @@ def query_main(version):
         try:
             root = duty_worker_root()
             if root and auth and not stop.is_set():
-                execute_one(service.overtime_request,auth,root,workbook,stop.is_set,channel="query")
+                guard = QueryGuard(service.overtime_request)
+                try:
+                    execute_one(guard.send,auth,root,workbook,stop.is_set,channel="query")
+                finally:
+                    guard.done.set()
         finally:
             auth.clear()
             print("OT_IDLE",flush=True)
 
     print("OT_READY",flush=True)
     try:
-        for line in sys.stdin.buffer:
-            if line==b"STOP\n":
+        while True:
+            # Keep the command pipe free during native imports while still accepting CANCEL.
+            if job and job.is_alive() and os.name=="nt":
+                import ctypes, msvcrt
+                from ctypes import wintypes
+                available = wintypes.DWORD()
+                handle = wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdin.fileno()))
+                if not ctypes.windll.kernel32.PeekNamedPipe(handle,None,0,None,ctypes.byref(available),None):
+                    break
+                if not available.value:
+                    job.join(0.25)
+                    continue
+            line = sys.stdin.buffer.readline()
+            if not line or line==b"STOP\n":
                 break
             if line==b"CANCEL\n":
                 stop.set()
