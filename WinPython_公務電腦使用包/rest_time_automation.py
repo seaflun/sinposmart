@@ -743,7 +743,10 @@ def monthly_base_source_month(rows: list[list[str]]) -> tuple[int, int]:
 
 def fetch_monthly_base_plan(actor_no: str, *, actor_name: str = "") -> MonthlyBasePlan:
     csv_text = download_monthly_base_csv()
-    rows = list(csv.reader(io.StringIO(csv_text)))
+    return monthly_plan_from_rows(list(csv.reader(io.StringIO(csv_text))), actor_no, actor_name)
+
+
+def monthly_plan_from_rows(rows, actor_no: str, actor_name: str = "") -> MonthlyBasePlan:
     roc_year, month = monthly_base_source_month(rows)
     actor_row = rows[1]
     name_row = rows[2]

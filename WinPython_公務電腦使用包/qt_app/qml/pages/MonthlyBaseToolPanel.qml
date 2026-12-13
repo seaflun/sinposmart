@@ -11,6 +11,123 @@ ToolSidePanel {
     objectName: "monthlyBaseDialog"
     canClose: !monthlyBaseDialog.controller.isRunning
 
+    Dialog {
+        id: team
+        objectName: "monthlyTeamDialog"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(660, parent.width - 32)
+        height: Math.min(620, parent.height - 32)
+        modal: true
+        closePolicy: Popup.NoAutoClose
+        padding: 20
+        background: Rectangle {
+            radius: Design.radiusPanel
+            color: Design.panel
+            border.color: Design.sidePanelBorder
+        }
+        header: Label {
+            text: "全隊勤務基準表"
+            font.pixelSize: 21
+            font.bold: true
+            color: Design.text
+            leftPadding: 20
+            topPadding: 18
+        }
+        property var backend: monthlyBaseDialog.controller
+        onClosed: backend.clearTeam()
+        onOpened: {
+            backend.clearTeam()
+            officers.model = backend.teamLeaders()
+            year.value = backend.rocYear || (new Date().getFullYear() - 1911)
+            month.value = Number(backend.monthlyMonth) || (new Date().getMonth() + 1)
+        }
+        contentItem: ColumnLayout {
+            spacing: 10
+            RowLayout {
+                Layout.fillWidth: true
+                enabled: !team.backend.isRunning
+                Label { text: "幹部" }
+                ComboBox {
+                    id: officers
+                    objectName: "monthlyTeamLeader"
+                    Layout.fillWidth: true
+                    onActivated: team.backend.clearTeam()
+                }
+                SpinBox {
+                    id: year
+                    from: 100
+                    to: 199
+                    onValueModified: team.backend.clearTeam()
+                }
+                Label { text: "年" }
+                SpinBox {
+                    id: month
+                    from: 1
+                    to: 12
+                    onValueModified: team.backend.clearTeam()
+                }
+                Label { text: "月" }
+            }
+            ComboBox {
+                id: mode
+                objectName: "monthlyTeamMode"
+                Layout.fillWidth: true
+                enabled: !team.backend.isRunning
+                model: ["月初預排 · Google 假別與上班日休息", "依 Excel 校正 · 只改本機已驗證的暫排"]
+                onActivated: team.backend.clearTeam()
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: !officers.count ? "目前無可用幹部。請確認值班身分與已儲存帳號。" :
+                      mode.currentIndex === 0 ? "只補空白。08:00 起暫排 2 小時，116 年起幹部 4 小時。每月加休依 Excel 校正。" :
+                      "按日核對已排出的時段。保留休 0、人工更正與未排日期，不改假別。"
+            }
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                TextArea {
+                    objectName: "monthlyTeamPreview"
+                    readOnly: true
+                    color: Design.text
+                    padding: 12
+                    background: Rectangle {
+                        radius: Design.radius
+                        color: Design.sidePanel
+                        border.color: Design.sidePanelBorder
+                    }
+                    wrapMode: TextEdit.Wrap
+                    text: team.backend.teamText
+                    placeholderText: "預覽後會列出每人的異動日期、時段及跳過項目。"
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: team.backend.statusText
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                enabled: !team.backend.isRunning
+                AppleButton { text: "關閉"; onClicked: team.close() }
+                Item { Layout.fillWidth: true }
+                AppleButton {
+                    text: "預覽全隊差異"
+                    enabled: officers.count > 0
+                    onClicked: team.backend.runTeam(officers.currentText, year.value, month.value, mode.currentIndex === 1, false)
+                }
+                AppleButton {
+                    text: "確認逐人登打"
+                    tone: "primary"
+                    enabled: team.backend.teamReady
+                    onClicked: team.backend.runTeam(officers.currentText, year.value, month.value, mode.currentIndex === 1, true)
+                }
+            }
+        }
+    }
+
     contentItem: ToolPanelContent {
         ToolPanelHeader {
             text: "勤務基準表登打"
@@ -99,6 +216,13 @@ ToolSidePanel {
             onDetailsRequested: function(message) {
                 monthlyBaseDialog.hostWindow.showErrorDetails("勤務基準表登打錯誤", message)
             }
+        }
+        ToolRunButton {
+            objectName: "monthlyTeamOpen"
+            Layout.fillWidth: true
+            text: "全隊預排與校正"
+            enabled: !monthlyBaseDialog.controller.isRunning && !monthlyBaseDialog.hostWindow.backend.readOnlyAcceptance
+            onClicked: team.open()
         }
         ToolRunButton {
             objectName: "monthlyBaseRunButton"

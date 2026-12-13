@@ -1,0 +1,329 @@
+"""Two-stage duty desk entry. Only confirmed provisional entries may be replaced."""
+import calendar
+import csv
+import hashlib
+import io
+import re
+import sqlite3
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+
+import openpyxl
+import rest_time_automation as rt
+from app_core.overtime_browser import background_driver
+from duty_rehearsal import login
+
+
+def provisional(year, kind, day):
+    return rt.RestEntry(day, day, 8, day, 12 if year >= 116 and kind == "幹部" else 10)
+
+
+def decide(top, lower, symbol, planned, actual, saved, correction):
+    if correction and not planned:
+        return "keep"
+    if symbol and top == symbol and not actual:
+        return "keep"
+    if lower.strip() and lower.strip() != symbol:
+        return "skip"
+    if not correction:
+        if top or actual:
+            return "keep" if not symbol and top == f"休{planned[0].hours}" and actual == (
+                (planned[0], planned[0].hours, True),) else "skip"
+        return "leave" if symbol else "insert"
+    if Counter(actual) == Counter((e, e.hours, True) for e in planned) and top == "".join(
+            f"休{e.hours}" for e in planned):
+        return "keep"
+    if saved and top == f"休{saved.hours}" and actual == ((saved, saved.hours, True),):
+        return "replace"
+    return "skip"
+
+
+def compact(value):
+    return "".join(str(value or "").split())
+
+
+def roster(book):
+    sheet, = [s for s in book if "輪休" in s.title]
+    rows = list(sheet.values)
+    header, = [i for i, row in enumerate(rows) if {"番號","姓名","班表欄位"} <= set(map(compact, row))]
+    titles = list(map(compact, rows[header]))
+    cols = [titles.index(k) for k in ("番號", "姓名", "班表欄位")]
+    result = []
+    for row in rows[header+1:]:
+        no, name, kind = [compact(row[i]) for i in cols]
+        if no.isdigit() and int(no) and name:
+            result.append((int(no), name, kind))
+    return sorted(result)
+
+
+def source(path, year, month, correction):
+    n = calendar.monthrange(year+1911, month)[1]
+    before = path.stat().st_mtime_ns
+    content = path.read_bytes()
+    if path.stat().st_mtime_ns != before:
+        raise ValueError("勤務表讀取期間已變動")
+    book = openpyxl.load_workbook(io.BytesIO(content), data_only=True, keep_links=False,
+                                  read_only=not correction)
+    try:
+        if rt.workbook_date_info(book) != (year, month, n):
+            raise ValueError("Excel 年月或天數不符")
+        members = roster(book)
+        google = None
+        if not correction:
+            google = list(csv.reader(io.StringIO(rt.download_monthly_base_csv())))
+            if rt.monthly_base_source_month(google) != (year, month):
+                raise ValueError("Google 輪休基準表年月不符")
+        names = Counter(name for _, name, _ in members)
+        numbers = Counter(no for no, _, _ in members)
+        plans, skipped = [], []
+        for no, name, kind in members:
+            if kind not in ("幹部", "A班", "B班", "隊員") or names[name] != 1 or numbers[no] != 1:
+                skipped.append(f"{no} 番　非正式人員或名冊重複")
+                continue
+            if correction:
+                symbols = dict.fromkeys(range(1, n+1), "")
+                slots = {}
+                for d in symbols:
+                    if f"{d}號" in book.sheetnames:
+                        hours = rt.read_duty_day_rest(book[f"{d}號"], str(no))
+                        if hours:
+                            slots[d] = hours
+                rests = rt.group_rest_entries(slots, n)
+            else:
+                try:
+                    plan = rt.monthly_plan_from_rows(google, str(no), name)
+                    if plan.days != n or len(plan.day_symbols) != n or int(plan.actor_no) != no:
+                        raise ValueError
+                except (ValueError, RuntimeError):
+                    skipped.append(f"{no} 番　Google 姓名、番號或假別不符")
+                    continue
+                symbols = plan.day_symbols
+                rests = [provisional(year, kind, d) for d, s in symbols.items() if not s]
+            by_day = defaultdict(list)
+            for entry in rests:
+                by_day[entry.duty_day].append(entry)
+            plans.append((no, name, kind, symbols, dict(by_day)))
+        return plans, skipped
+    finally:
+        book.close()
+
+
+@dataclass(frozen=True)
+class Change:
+    day: int
+    action: str
+    symbol: str
+    entries: tuple
+    prior: tuple
+    top: str
+    lower: str
+
+    def label(self):
+        def span(e):
+            return f"{e.start_hour:02}–{e.end_hour:02}"
+        old = span(self.prior[0][0]) + " → " if self.action == "replace" else ""
+        return f"{self.day}日 " + (self.symbol or old + "、".join(map(span, self.entries)))
+
+
+def page_rows(driver, year, month):
+    if rt.extract_base_month_from_text(rt.current_page_text(driver)) != (year, month):
+        raise ValueError("月份不符")
+    rows = driver.execute_script("""
+        return Array.from(document.querySelectorAll('tr')).filter(r=>r.offsetWidth &&
+          !r.querySelector('table') && r.querySelectorAll('textarea').length>=28).map(r=>[
+          r.cells[0].innerText.trim(), r.cells[1].innerText.trim(),
+          r.cells[2].querySelector('a._name')?.innerText.trim() || '',
+          Array.from(r.querySelectorAll('textarea'),e=>e.value.trim())]);
+    """)
+    n = calendar.monthrange(year+1911, month)[1]
+    if not rows or len(rows) % 2:
+        raise ValueError("幹部雙列不完整")
+    result = {}
+    for upper, lower in zip(rows[::2], rows[1::2]):
+        unit, role, name, top = upper
+        if unit != "新坡分隊" or lower[0] == unit or len(top) != n or len(lower[3]) != n:
+            raise ValueError("雙列不符")
+        if name:
+            result[name] = (role, top, lower[3]) if name not in result else None
+    return result
+
+
+def popup(driver, name, year, month):
+    person = rt.find_person_link(driver, "", target_name=name, strict_target_name=True)
+    rt.open_person_popup(driver, person)
+    header = compact(driver.find_element("tag name", "body").text)
+    if not re.search(r"姓名[:：]?" + re.escape(name) + rf"月份[:：]?{year}{month:02}(?!\d)", header):
+        raise ValueError("姓名月份未確認")
+    return rt.wait_for_rest_popup(driver, year, month)
+
+
+def key(year, month, name, d):
+    return hashlib.sha256(f"{year}/{month}/{name}/{d}".encode()).hexdigest()
+
+
+def saved_entries(db, year, month, name, n):
+    saved = {}
+    for d in range(1, n+1):
+        row = db.execute("SELECT hours FROM provisional WHERE id=?", (key(year, month, name, d),)).fetchone()
+        if row and row[0] in (2, 4):
+            saved[d] = rt.RestEntry(d, d, 8, d, 8+row[0])
+    return saved
+
+
+def compare(plan, pair, actual, saved, correction):
+    no, name, kind, symbols, rests = plan
+    if not pair or (pair[0] not in ("分隊長","副分隊長","小隊長","副小隊長")
+                    if kind == "幹部" else pair[0] != "隊員"):
+        return (), f"{no} 番 {name}　姓名連結或職稱無法唯一確認，跳過"
+    changes, conflicts = [], []
+    for d, symbol in symbols.items():
+        top, lower = compact(pair[1][d-1]), compact(pair[2][d-1])
+        entries = tuple(rests.get(d, ()))
+        prior = tuple(r.key for r in actual if r.entry.duty_day == d)
+        action = decide(top, lower, symbol, entries, prior, saved.get(d), correction)
+        if action == "skip":
+            conflicts.append(str(d))
+        elif action != "keep":
+            changes.append(Change(d, action, symbol, entries, prior, top, lower))
+    line = f"{no} 番 {name}　" + ("、".join(c.label() for c in changes) or "無可登打項目")
+    if conflicts:
+        line += "\n  保留既有或衝突日　" + "、".join(conflicts)
+    return tuple(changes), line
+
+
+def save_person(driver, db, year, month, plan, changes, check):
+    no, name, _, symbols, _ = plan
+    main = driver.current_window_handle
+    leave = {c.day:c.symbol for c in changes if c.action == "leave"}
+    rest = [c for c in changes if c.action != "leave"]
+    if leave:
+        check()
+        pair = page_rows(driver, year, month)[name]
+        if not pair or any(compact(pair[1][c.day-1]) != c.top or compact(pair[2][c.day-1]) != c.lower
+                           for c in changes):
+            raise ValueError("勤務資料已變更")
+        current = rt.read_monthly_base_row(driver, name, len(symbols))
+        if any(current[d].strip() for d in leave):
+            raise ValueError("假別已變更")
+        rt.fill_monthly_base_row(driver, name, leave, len(symbols))
+        if rt.read_monthly_base_row(driver, name, len(symbols)) != {**current, **leave}:
+            raise ValueError("非預期欄位變更")
+        check()
+        rt.click_person_row_save(driver, name)
+        target = rt.MonthlyBasePlan(year, month, str(no), name, symbols)
+        if rt.read_requeried_monthly_row(driver, target) != {**current, **leave}:
+            raise ValueError("假別回查不符")
+    if not rest:
+        return
+    check()
+    current = page_rows(driver, year, month)[name]
+    if any((compact(current[1][c.day-1]), compact(current[2][c.day-1])) != (c.top, c.lower) for c in rest):
+        raise ValueError("休息來源變更")
+    rows = popup(driver, name, year, month)
+    expected = rt.rest_row_counts(rows)
+    for c in rest:
+        check()
+        today = [r for r in rows if r.entry.duty_day == c.day]
+        if tuple(r.key for r in today) != c.prior:
+            raise ValueError("暫排已變更")
+        receipt = key(year, month, name, c.day)
+        if c.action == "replace":
+            old, = today
+            if old.delete_button is None or saved_entries(db, year, month, name, c.day).get(c.day) != old.entry:
+                raise ValueError("暫排無法確認")
+            # Consume ownership before a destructive step. Never retry an uncertain submission.
+            db.execute("DELETE FROM provisional WHERE id=?", (receipt,))
+            db.commit()
+            check()
+            try:
+                old.delete_button.click()
+            except rt.UnexpectedAlertPresentException:
+                pass
+            rt.wait_for_alert_if_any(driver)
+            expected.subtract([old.key])
+            rows = rt.wait_for_rest_popup(driver, year, month, +expected)
+        for entry in c.entries:
+            check()
+            rt.fill_and_insert_entry(driver, entry)
+            expected.update([(entry, entry.hours, True)])
+            rows = rt.wait_for_rest_popup(driver, year, month, +expected)
+    rt.close_current_popup(driver, main)
+    rt.select_base_month(driver, year, month, acknowledge_alerts=True)
+    refreshed = popup(driver, name, year, month)
+    if rt.rest_row_counts(refreshed) != +expected:
+        raise ValueError("休息回查不符")
+    rt.close_current_popup(driver, main)
+    for c in rest:
+        if c.action == "insert":
+            db.execute("INSERT OR REPLACE INTO provisional VALUES (?,?)",
+                       (key(year, month, name, c.day), c.entries[0].hours))
+    db.commit()
+
+
+def run_team(auth, path, year, month, correction, approved, status, check, ledger):
+    """A preview never submits. A confirmed run can only perform the exact reviewed changes."""
+    check()
+    status("核對名冊與來源月份…")
+    plans, lines = source(path, year, month, correction)
+    if not plans:
+        return {}, "\n".join(lines or ["沒有可確認的正式名冊"])
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(ledger)
+    driver = None
+    preview = {}
+    completed = 0
+    try:
+        db.execute("CREATE TABLE IF NOT EXISTS provisional(id TEXT PRIMARY KEY,hours INTEGER)")
+        check()
+        driver = background_driver()
+        login(driver, *auth)
+        rt.open_duty_base_table(driver)
+        rt.select_base_month(driver, year, month, acknowledge_alerts=True)
+        main = driver.current_window_handle
+        pairs = page_rows(driver, year, month)
+        if approved is not None and not set(approved).issubset({(p[0], p[1]) for p in plans}):
+            raise ValueError("名冊已變更")
+        for i, plan in enumerate(plans, 1):
+            check()
+            no, name, _, symbols, _ = plan
+            if approved is not None and (no, name) not in approved:
+                continue
+            status(f"{'預覽' if approved is None else '核對'} {i}／{len(plans)}　{no} 番")
+            if approved is not None:
+                rt.select_base_month(driver, year, month, acknowledge_alerts=True)
+                pairs = page_rows(driver, year, month)
+            pair = pairs.get(name)
+            rows = []
+            if pair:
+                rows = popup(driver, name, year, month)
+                rt.close_current_popup(driver, main)
+            saved = saved_entries(db, year, month, name, len(symbols))
+            changes, line = compare(plan, pair, rows, saved, correction)
+            if approved is None:
+                lines.append(line)
+                if changes:
+                    preview[no, name] = changes
+                continue
+            if changes != approved[no, name]:
+                lines.append(f"{no} 番 {name}　預覽後有變動，已跳過")
+                continue
+            try:
+                save_person(driver, db, year, month, plan, changes, check)
+            except Exception:
+                lines.append(f"{no} 番 {name}　登打或回查未確認，已停止。可能部分寫入，請重查，勿重送。")
+                break
+            completed += 1
+            lines.append(f"{no} 番 {name}　已回查 {len(changes)} 日")
+        heading = (f"預計登打 {len(preview)} 人，共 {sum(map(len, preview.values()))} 人日" if approved is None
+                   else f"回查完成 {completed}／{len(approved)} 人")
+        return preview, "\n".join([heading, *lines])
+    except Exception:
+        if approved is None:
+            raise
+        lines.append("作業中止，未確認的項目請先回查，勿重送。")
+        return {}, "\n".join([f"回查完成 {completed}／{len(approved)} 人", *lines])
+    finally:
+        db.close()
+        if driver:
+            driver.quit()
