@@ -21,6 +21,8 @@ class Person:
     rest_total: int | None = None
     public_leave: dict = field(default_factory=dict)
     notices: dict = field(default_factory=dict)
+    duty_hours: int | float | None = None
+    overtime_hours: int | float | None = None
 
 
 def rest_time_fields(fields):

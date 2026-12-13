@@ -181,7 +181,16 @@ BASE_ROWS_SCRIPT = r"""
         const field=c.querySelector('input[type=text],input:not([type])');
         return (field?.offsetWidth ? field.value : c.innerText).trim();
       });
-      return [meta,Array.from(r.querySelectorAll('textarea'),e=>e.value.trim())];
+      // The two totals follow the last day and precede the row save button.
+      const days=Array.from(r.querySelectorAll('textarea'));
+      const last=days.at(-1)?.closest('td');
+      if(meta[0]==='新坡分隊' && last){
+        for(const cell of [last.nextElementSibling,last.nextElementSibling?.nextElementSibling]){
+          const input=cell?.querySelector('input:not([type=button]):not([type=submit]):not([type=hidden])');
+          meta.push((input?.value||cell?.innerText||'').trim());
+        }
+      }
+      return [meta,days.map(e=>e.value.trim())];
     });
 """
 
@@ -201,6 +210,9 @@ def parse_base(rows, days):
         p = Person(name, meta[1], top, lower)
         p.workdays = int(meta[3]) if meta[3].isdigit() else None
         p.rest_total = int(meta[4]) if meta[4].isdigit() else None
+        for key,value in zip(("overtime_hours","duty_hours"),meta[5:7]):
+            if re.fullmatch(r"-?[0-9]{1,3}(?:\.[0-9]{1,2})?",value):
+                setattr(p,key,float(value) if "." in value else int(value))
         people.append(p)
     if len(set(p.name for p in people)) != len(people):
         raise ValueError("同名人員需人工比對")

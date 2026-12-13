@@ -826,6 +826,15 @@ query_main(sys.argv[3])
         self.assertNotIn("private",detail)
         row["deleteButton"].click.assert_not_called()
 
+    def test_base_monthly_totals(self):
+        from app_core.overtime_browser import parse_base
+        from qt_app.overtime_dialog import restore_person, snapshot
+        from app_core.overtime import defaults
+        for hours,expected in [(["104","265"],(104,265)),(["0",""],(0,None)),([], (None,None))]:
+            p, = parse_base([(["新坡分隊","隊員","甲","12","24"]+hours,[""]*31),([],[""]*31)],31)
+            restored=restore_person(snapshot(p,12,defaults(115)))
+            self.assertEqual((restored.overtime_hours,restored.duty_hours),expected)
+
     def test_person_single_pair_on_mixed_base_page(self):
         from app_core.overtime_browser import BASE_ROWS_SCRIPT, parse_base
         try:
