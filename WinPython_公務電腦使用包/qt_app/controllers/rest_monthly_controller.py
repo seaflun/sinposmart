@@ -54,10 +54,6 @@ class RestMonthlyController(QObject):
         self._monthly_source_workers: dict[int, tuple[QThread, MonthlyBaseSourceWorker]] = {}
         self._shutdown_admission = False
         self._read_only_acceptance = bool(read_only_acceptance)
-        self._team_worker = None
-        self._team_preview = None
-        self._team_text = ""
-        self._team_generation = -1
 
     @Property(str, notify=stateChanged)
     def restWorkbookPath(self) -> str:
@@ -113,78 +109,7 @@ class RestMonthlyController(QObject):
 
     @Property(bool, notify=stateChanged)
     def isRunning(self) -> bool:
-        return bool(self._workers) or self._team_worker is not None
-
-    @Property(str, notify=stateChanged)
-    def teamText(self):
-        return self._team_text if self._team_generation == self._session_state.generation else ""
-
-    @Property(bool, notify=stateChanged)
-    def teamReady(self):
-        return bool(self._team_preview and self.teamText and not self.isRunning)
-
-    @Slot(result="QStringList")
-    def teamLeaders(self):
-        if self._read_only_acceptance or not self._verified_session():
-            return []
-        agent = getattr(self.parent(), "_overtime_agent", None)
-        return list(agent.leaders()) if agent else []
-
-    @Slot()
-    def clearTeam(self):
-        self._team_preview = None
-        self._team_text = ""
-        self.stateChanged.emit()
-
-    @Slot(str, int, int, bool, bool)
-    def runTeam(self, leader, year, month, correction, confirm):
-        if self._reject_read_only_execution() or self._shutdown_admission or self.isRunning:
-            return
-        host = self.parent()
-        if (not self._verified_session() or not host._daily_tools_idle()
-                or (host._overtime_agent.thread and host._overtime_agent.thread.is_alive())):
-            self._set_error("請等值班台其他作業結束後再預覽。")
-            return
-        auth = host._overtime_agent.leaders().get(leader)
-        if not auth or not 100 <= year <= 199 or not 1 <= month <= 12:
-            self._set_error("請重新確認幹部及年月。")
-            return
-        identity = (self._session_state.generation, leader, year, month, correction)
-        approved = None
-        if confirm:
-            if not self.teamReady or self._team_preview[0] != identity:
-                self._set_error("選擇或登入狀態已變更，請重新預覽。")
-                return
-            approved = self._team_preview[1]
-        self.clearTeam()
-        self._team_generation = identity[0]
-        self._status_text = "正在開啟全隊查核…"
-        worker = TeamThread(self, identity, auth, approved)
-        self._team_worker = worker
-        worker.progress.connect(self._team_progress)
-        worker.finished.connect(self._team_finished)
-        self.stateChanged.emit()
-        worker.start()
-
-    @Slot(str)
-    def _team_progress(self, message):
-        if self._team_worker and self._team_generation == self._session_state.generation:
-            self._status_text = message
-            self.stateChanged.emit()
-
-    @Slot()
-    def _team_finished(self):
-        worker, self._team_worker = self._team_worker, None
-        if not worker:
-            return
-        worker.deleteLater()
-        if self._team_generation == self._session_state.generation:
-            preview, self._team_text = worker.result
-            if preview:
-                self._team_preview = (worker.identity, preview)
-            self._status_text = self._team_text.splitlines()[0]
-        self.stateChanged.emit()
-
+        return bool(self._workers)
 
     @Slot()
     def loadRestDefaults(self) -> None:
@@ -304,7 +229,7 @@ class RestMonthlyController(QObject):
             self._shutdown_admission
             or self._pending_request is None
             or not self._pending_tool_id
-            or self.isRunning
+            or self._workers
         ):
             return
         self._request_id += 1
@@ -494,15 +419,10 @@ class RestMonthlyController(QObject):
     @Slot()
     def prepare_shutdown_admission(self) -> None:
         self._shutdown_admission = True
-        if self._team_worker:
-            self._team_worker.requestInterruption()
 
     @Slot()
     def shutdown(self) -> None:
         self.prepare_shutdown_admission()
-        if self._team_worker:
-            self._team_worker.wait()
-            self._team_finished()
         for request_id, (thread, _worker) in tuple(self._monthly_source_workers.items()):
             thread.requestInterruption()
             thread.quit()
@@ -520,38 +440,3 @@ class RestMonthlyController(QObject):
         self._status_text = message
         self.stateChanged.emit()
         self.errorOccurred.emit(message)
-
-
-class TeamThread(QThread):
-    progress = Signal(str)
-
-    def __init__(self, owner, identity, auth, approved):
-        super().__init__(owner)
-        self.identity = identity
-        self.auth = auth
-        self.approved = approved
-        self.session_state = owner._session_state
-        self.result = ({}, "尚未完成全隊查核。")
-
-    def check(self):
-        if self.isInterruptionRequested() or self.identity[0] != self.session_state.generation:
-            raise InterruptedError
-
-    def run(self):
-        from pathlib import Path
-        try:
-            from app_core.team_monthly import run_team
-            from qt_app.overtime_dialog import fixed_workbook
-            _, _, year, month, correction = self.identity
-            path = fixed_workbook(year, month)
-            if path is None:
-                self.result = ({}, "固定目錄找不到該月 Excel 名冊。")
-                return
-            ledger = Path(__file__).resolve().parents[3] / "local_data/DutyAutomation/team_provisional.sqlite"
-            self.result = run_team(self.auth, path, year, month, correction, self.approved,
-                                   self.progress.emit, self.check, ledger)
-        except Exception:
-            self.result = ({}, "全隊作業中止，請核對來源月份、幹部權限與連線。" +
-                           ("已送出部分請先回查，勿重送。" if self.approved else "預覽未寫入。"))
-        finally:
-            self.auth = None

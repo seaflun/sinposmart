@@ -113,10 +113,60 @@ def process(task, auth, root, workbook, progress, cancelled):
                 people=[snapshot(p, month, rule) for p in people])
 
 
+# Keep the reviewed changes on this duty PC only. A restart invalidates confirmation.
+_team_cache = {}
+
+
+def run_web_team(send, task, auth, cancelled):
+    from app_core.team_monthly import run_team
+    ticket = {k:task[k] for k in ("job","lease")}
+    key = tuple(task[k] for k in ("job","month","leader","mode"))
+    preview = task["action"] == "preview"
+    prior = _team_cache.pop(key, None)
+    _team_cache.clear()
+    checked = time.monotonic()
+
+    def progress(text):
+        nonlocal checked
+        if cancelled():
+            raise InterruptedError
+        send(dict(ticket, action="team_progress", text=text))
+        checked = time.monotonic()
+
+    def check():
+        if cancelled():
+            raise InterruptedError
+        if time.monotonic()-checked >= 10:
+            progress("公務機核對中，請稍候")
+
+    ready = False
+    try:
+        if not preview and (not prior or time.monotonic()-prior[0] > 1200):
+            raise ValueError
+        year, month = map(int, task["month"].split("-"))
+        path = fixed_workbook(year, month)
+        if not path:
+            text = "找不到當月 Excel 名冊，未執行。"
+        else:
+            check()
+            ledger = Path(__file__).resolve().parents[2] / "local_data/DutyAutomation/team_provisional.sqlite"
+            changes, text = run_team(auth[task["leader"]], path, year, month, task["mode"] == "correct",
+                                     None if preview else prior[1], progress, check, ledger)
+            if preview and changes and not cancelled():
+                _team_cache[key] = (time.monotonic(), changes)
+                ready = True
+    except Exception:
+        text = ("預覽未完成，請確認幹部、勤務表及 Google 來源月份。" if preview else
+                "預覽失效或作業中斷。請先回查已送出的資料，勿重送。")
+    send(dict(ticket, action="team_result", text=text, ready=ready))
+
+
 def execute_one(send, auth, root, workbook, cancelled):
-    task = send({"action":"claim", "leaders":list(auth or {}), "daily":True}).get("task")
+    task = send({"action":"claim", "leaders":list(auth or {}), "daily":True, "team":True}).get("task")
     if not task:
         return
+    if task["action"] in ("preview","confirm"):
+        return run_web_team(send, task, auth, cancelled)
     ticket = {k:task[k] for k in ("job","lease")}
     last = ""
     lease_lost = False

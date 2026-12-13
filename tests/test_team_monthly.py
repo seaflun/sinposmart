@@ -108,3 +108,28 @@ class TestTeam(unittest.TestCase):
         self.assertEqual(len(skipped), 2)
         self.assertEqual(plans[0][3][1],"⊙")
         self.assertEqual(len(plans[0][4]),29)
+
+    def test_only_web_review_can_authorize_once(self):
+        from qt_app.overtime_dialog import execute_one
+        task = dict(action="preview", leader="甲", job="test", lease="a", month="115-12", mode="initial")
+        sent = []
+        def send(payload):
+            sent.append(payload)
+            return {"task":task}
+        def run():
+            execute_one(send, {"甲":("demo","example")}, None, None, lambda:False)
+        with patch("qt_app.overtime_dialog.fixed_workbook",return_value=Path("demo")), \
+                patch.object(team,"run_team",return_value=({"甲":[1]},"差異")) as job:
+            run()
+            self.assertTrue(sent[-1]["ready"])
+            self.assertIsNone(job.call_args.args[5])
+            task.update(action="confirm",lease="b")
+            run()
+            self.assertEqual(job.call_args.args[5], {"甲":[1]})
+            run()
+            self.assertEqual(job.call_count,2)
+            self.assertFalse(sent[-1]["ready"])
+            task["job"]="another"
+            run()
+            self.assertEqual(job.call_count,2)
+            self.assertNotIn("example",str(sent))
