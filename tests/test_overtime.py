@@ -607,6 +607,64 @@ time.sleep(60)
                 self.assertIsNone(active.proc.poll())
                 active.close()
 
+    def test_independent_worker_without_desk_commands(self):
+        import os, tempfile, time
+        from unittest.mock import patch
+        from qt_app import overtime_dialog as q
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{
+                "LOCALAPPDATA":tmp,"SINPOSMART_CREDENTIAL_SYNC_TOKEN":"dummy",
+                "SINPOSMART_BACKEND_EVENT_URL":"http://127.0.0.1:1/api/sinposmart/events"}):
+            marker = Path(tmp)/"polled"
+            boot = q._BOOT.replace("query_main(sys.argv[3])", """
+from qt_app import overtime_dialog as q
+from pathlib import Path
+import time
+q.AUTO_POLL = 0.2
+checks = []
+def root_probe():
+    checks.append(1)
+    return "." if len(checks)>1 else None
+q.duty_worker_root=root_probe
+q.local_leaders=lambda root:{}
+def exercise(send, auth, root, workbook, cancelled, channel):
+    assert channel=="independent" and not auth and len(checks)>=3
+    marker = Path(__MARKER__)
+    marker.touch()
+    while not cancelled():
+        time.sleep(.05)
+    marker.with_suffix(".closed").touch()
+q.execute_one=exercise
+query_main(sys.argv[3])
+""".replace("__MARKER__",repr(str(marker))))
+            with patch.object(q,"_BOOT",boot):
+                child=q.QueryProcess(q.WORKER_VERSION)
+                try:
+                    for _ in range(30):
+                        if marker.exists():
+                            break
+                        time.sleep(.1)
+                    self.assertTrue(marker.exists())
+                finally:
+                    child.close()
+                self.assertEqual(child.proc.returncode,0)
+                self.assertTrue(marker.with_suffix(".closed").exists())
+
+    def test_independent_leaders_require_unique_current_officer(self):
+        from qt_app import overtime_dialog as q
+        from unittest.mock import patch
+        with patch("app_core.schedule_repository.ScheduleRepository") as schedules, \
+                patch("app_core.credential_repository.create_default_credential_repository") as stores:
+            staff = {"1":{"role":"分隊長","name":"甲"},"2":{"role":"隊員","name":"乙"}}
+            schedules.return_value._official_duty_day.return_value={"staff":staff}
+            saved=stores.return_value.load.return_value
+            saved.invalid_file=False
+            saved.accounts=[dict(name=n,user_id=n,password="test") for n in "甲乙"]
+            self.assertEqual(q.local_leaders(Path.cwd()),{"甲":("甲","test")})
+            saved.accounts.append(saved.accounts[0])
+            self.assertEqual(q.local_leaders(Path.cwd()),{})
+            schedules.return_value._official_duty_day.return_value=None
+            self.assertEqual(q.local_leaders(Path.cwd()),{})
+
     def test_excel_import_in_real_worker_command_loop(self):
         import os, tempfile, threading
         from unittest.mock import patch
@@ -675,12 +733,16 @@ query_main(sys.argv[3])
         def send(data):
             sent.append(data)
             return {"task":None}
-        for channel in ("desk","query"):
+        for channel in ("desk","query","independent"):
             execute_one(send,{},None,None,lambda:False,channel=channel)
         self.assertTrue(sent[0]["team"])
         self.assertFalse(sent[0]["daily"])
         self.assertFalse(sent[1]["team"])
         self.assertTrue(sent[1]["daily"])
+        self.assertFalse(sent[2]["team"])
+        self.assertTrue(sent[2]["daily"])
+        self.assertTrue(sent[2]["completedList"])
+        self.assertGreater(sent[2]["pid"],0)
 
     def test_private_pc_disabled(self):
         from unittest.mock import Mock, patch

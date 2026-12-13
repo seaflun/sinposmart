@@ -291,13 +291,18 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
 
 
 def execute_one(send, auth, root, workbook, cancelled, channel="legacy"):
-    task = send({"action":"claim", "leaders":list(auth or {}), "channel":channel,
-                 "daily":channel!="desk", "directReview":channel=="desk", "teamRefresh":channel=="query", "manualExcel":channel=="desk", "team":channel!="query", "cleanup":channel!="query",
-                 "books":True, "completedList":channel!="desk"}).get("task")
+    read_only = channel in ("query","independent")
+    claim = dict(action="claim", leaders=list(auth or {}), channel=channel,
+                 daily=channel!="desk", directReview=channel=="desk", teamRefresh=read_only,
+                 manualExcel=channel=="desk", team=not read_only, cleanup=not read_only,
+                 books=True, completedList=channel!="desk")
+    if channel=="independent":
+        claim.update(pid=os.getpid(), version=WORKER_VERSION)
+    task = send(claim).get("task")
     if not task:
         return
     team = task["action"] in ("preview","confirm")
-    if (team and channel=="query") or (not team and channel=="desk"):
+    if (team and read_only) or (not team and channel=="desk"):
         return
     if team:
         return run_web_team(send, task, auth, cancelled, workbook)
@@ -390,7 +395,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.13.2126"
+WORKER_VERSION = "2026.12.13.2141"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
@@ -490,6 +495,38 @@ class QueryGuard:
             break
 
 
+AUTO_POLL = 15
+
+
+def local_leaders(package):
+    """Read only the current official roster and existing protected duty accounts."""
+    from app_core.credential_repository import create_default_credential_repository
+    from app_core.schedule_repository import ScheduleRepository, business_roc_date
+    day = ScheduleRepository(package / "runtime_outputs")._official_duty_day(business_roc_date())
+    staff = (day or {}).get("staff") or {}
+    if not staff:
+        return {}
+    saved = create_default_credential_repository().load()
+    if saved.invalid_file or not saved.can_persist:
+        return {}
+    leaders = {}
+    names = [str(person.get("name") or "").strip() for person in staff.values()]
+    for number, person in staff.items():
+        name = str(person.get("name") or "").strip()
+        if not number or not name or names.count(name)!=1 or person.get("role") not in {
+                "分隊長","副分隊長","小隊長","副小隊長"}:
+            continue
+        matches = []
+        for account in saved.accounts:
+            label = account.get("name") or re.sub(r"^\s*\d{1,2}\s*番\s*", "", account.get("display_name",""))
+            label = re.sub(r"^(?:分隊長|副分隊長|小隊長|副小隊長|隊員)\s+", "", label.strip())
+            if "".join(label.split())=="".join(name.split()):
+                matches.append(account)
+        if len(matches)==1 and matches[0].get("user_id") and matches[0].get("password"):
+            leaders[name] = (matches[0]["user_id"],matches[0]["password"])
+    return leaders
+
+
 def query_main(version):
     from app_core.operational_sync_service import OperationalSyncService
     from app_core import overtime_browser
@@ -510,7 +547,7 @@ def query_main(version):
     os.environ.pop("SINPOSMART_CREDENTIAL_SYNC_TOKEN",None)
     stop = threading.Event()
     job = None
-    def run(auth, saved_path):
+    def run(auth, saved_path, independent=False):
         def workbook(year, month):
             fixed = fixed_workbook(year, month)
             if fixed:
@@ -524,21 +561,30 @@ def query_main(version):
                 return None
         try:
             root = duty_worker_root()
-            if root and auth and not stop.is_set():
+            if root and (auth or independent) and not stop.is_set():
+                if independent:
+                    try:
+                        auth = local_leaders(Path(sys.argv[1]))
+                    except Exception:
+                        auth = {}
+                    if stop.is_set() or duty_worker_root()!=root:
+                        return
                 guard = QueryGuard(service.overtime_request)
                 try:
-                    execute_one(guard.send,auth,root,workbook,stop.is_set,channel="query")
+                    execute_one(guard.send,auth,root,workbook,stop.is_set,
+                                channel="independent" if independent else "query")
                 finally:
                     guard.done.set()
         finally:
             auth.clear()
             print("OT_IDLE",flush=True)
 
+    next_poll = time.monotonic()+AUTO_POLL
     print("OT_READY",flush=True)
     try:
         while True:
             # Keep the command pipe free during native imports while still accepting CANCEL.
-            if job and job.is_alive() and os.name=="nt":
+            if os.name=="nt":
                 import ctypes, msvcrt
                 from ctypes import wintypes
                 available = wintypes.DWORD()
@@ -546,16 +592,28 @@ def query_main(version):
                 if not ctypes.windll.kernel32.PeekNamedPipe(handle,None,0,None,ctypes.byref(available),None):
                     break
                 if not available.value:
-                    job.join(0.25)
+                    if job and job.is_alive():
+                        job.join(0.25)
+                    elif time.monotonic()>=next_poll:
+                        stop.clear()
+                        next_poll = time.monotonic()+AUTO_POLL
+                        job = threading.Thread(target=run,args=({},"",True),daemon=True)
+                        job.start()
+                    else:
+                        time.sleep(0.25)
                     continue
             line = sys.stdin.buffer.readline()
             if not line or line==b"STOP\n":
                 break
             if line==b"CANCEL\n":
                 stop.set()
+                next_poll = time.monotonic()+AUTO_POLL
                 continue
-            if job:
-                job.join()
+            next_poll = time.monotonic()+AUTO_POLL
+            if job and job.is_alive():
+                # Never overlap a periodic check and a legacy GUI pulse.
+                line = None
+                continue
             stop.clear()
             job = threading.Thread(target=run,args=tuple(json.loads(line)),daemon=True)
             line = None
