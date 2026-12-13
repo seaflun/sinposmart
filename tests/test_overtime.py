@@ -379,6 +379,84 @@ class TestOvertime(unittest.TestCase):
             self.assertEqual(login.call_args.kwargs["submit_limit"],1)
             driver.quit.assert_called_once()
 
+    def test_worker_boot_before_login_only_on_duty_pc(self):
+        from unittest.mock import Mock, patch
+        from qt_app.overtime_dialog import OvertimeAgent
+        agent = Mock()
+        host = agent.host
+        agent.supervisor.child = None
+        host._worker_admissions_closed = host.readOnlyAcceptance = False
+        host._operational_sync_service.heartbeat_enabled = True
+        host._daily_tools_idle.return_value = False
+        with patch("qt_app.overtime_dialog.duty_worker_root",side_effect=[None,Path.cwd()]):
+            OvertimeAgent.pulse_worker(agent)
+            agent.supervisor.pulse.assert_not_called()
+            OvertimeAgent.pulse_worker(agent)
+            agent.supervisor.pulse.assert_called_once_with(host._operational_sync_service.overtime_request,{},agent.session_cancel)
+            agent.leaders.assert_not_called()
+
+    def test_worker_real_restart_and_zip_upgrade(self):
+        import hashlib, io, os, tempfile, threading, zipfile
+        from unittest.mock import patch
+        from qt_app import overtime_dialog as q
+        cancel = threading.Event()
+        control = {}
+        send = lambda data: control
+        s = q.QuerySupervisor()
+        self.addCleanup(lambda: s.child and s.child.close())
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {
+                "LOCALAPPDATA":temp,"SINPOSMART_CREDENTIAL_SYNC_TOKEN":"synthetic-test",
+                "SINPOSMART_BACKEND_EVENT_URL":"http://127.0.0.1:1/api/sinposmart/events"}):
+            s.tick(send,{},cancel)
+            initial = s.child
+            initial.submit({},cancel)
+            self.assertTrue(initial.idle.wait(5))
+            initial.idle.clear()
+            control["restart"] = "restart1"
+            s.tick(send,{},cancel)
+            self.assertIs(initial,s.child)
+            initial.idle.set()
+            s.tick(send,{},cancel)
+            self.assertNotEqual(initial.proc.pid,s.child.proc.pid)
+            self.assertEqual(initial.proc.poll(),0)
+            prior = s.child
+            version = "2099.01.01.0001"
+            raw = io.BytesIO()
+            with zipfile.ZipFile(raw,"w") as archive:
+                for name in q.WORKER_FILES:
+                    code = (Path(q.__file__).parents[1]/name).read_bytes()
+                    archive.writestr(name,code.replace(q.WORKER_VERSION.encode(),version.encode()))
+            digest = hashlib.sha256(raw.getvalue()).hexdigest()
+            control.update(restart="",release=dict(version=version,sha256=digest))
+            def fetch(url,timeout):
+                response = io.BytesIO(digest.encode() if url.endswith(".txt") else raw.getvalue())
+                response.geturl = lambda:url
+                return response
+            with patch("urllib.request.urlopen",side_effect=fetch):
+                s.tick(send,{},cancel)
+                self.assertEqual(s.child.version,version)
+                self.assertEqual(prior.proc.poll(),0)
+                active = s.child
+                control["release"] = dict(version="2099.01.01.0002",sha256="0"*64)
+                s.tick(send,{},cancel)
+                self.assertTrue(s.failed)
+                self.assertIs(s.child,active)
+                self.assertIsNone(active.proc.poll())
+                active.close()
+
+    def test_independent_claim(self):
+        from qt_app.overtime_dialog import execute_one
+        sent=[]
+        def send(data):
+            sent.append(data)
+            return {"task":None}
+        for channel in ("desk","query"):
+            execute_one(send,{},None,None,lambda:False,channel=channel)
+        self.assertTrue(sent[0]["team"])
+        self.assertFalse(sent[0]["daily"])
+        self.assertFalse(sent[1]["team"])
+        self.assertTrue(sent[1]["daily"])
+
     def test_private_pc_disabled(self):
         from unittest.mock import Mock, patch
         from qt_app.overtime_dialog import OvertimeAgent
@@ -405,7 +483,8 @@ class TestOvertime(unittest.TestCase):
         caller=threading.get_ident()
         seen=[]
 
-        def process_one(send,auth,folder,workbook,cancelled):
+        def process_one(send,auth,folder,workbook,cancelled,channel):
+            self.assertEqual(channel,"desk")
             seen.append((threading.get_ident()!=caller,folder,cancelled()))
 
         with patch("qt_app.overtime_dialog.duty_worker_root",return_value=root), \

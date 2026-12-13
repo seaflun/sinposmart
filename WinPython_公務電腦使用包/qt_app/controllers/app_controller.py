@@ -1802,7 +1802,7 @@ class AppController(QObject):
         ):
             return
         if hasattr(self, "_overtime_agent"):
-            self._overtime_agent.stop.set()
+            self._overtime_agent.invalidate()
         if previous_actor_no or previous_user_id:
             self._duty_execution_controller.close_entry_session()
         self._automatic_verified_context = None
@@ -3859,8 +3859,7 @@ class AppController(QObject):
 
     @Slot()
     def shutdown(self) -> None:
-        self._overtime_agent.timer.stop()
-        self._overtime_agent.stop.set()
+        self._overtime_agent.close()
         self._alarm_controller.shutdown()
         self._login_failure_exit_timer.stop()
         if not self._heartbeat_stopped:

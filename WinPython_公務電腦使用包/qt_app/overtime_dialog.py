@@ -6,6 +6,9 @@ import base64
 import hashlib
 import json
 import os
+import sys
+import subprocess
+import re
 import threading
 import time
 
@@ -215,11 +218,16 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
     send(dict(ticket, action="team_result", text=text, ready=ready, **extra))
 
 
-def execute_one(send, auth, root, workbook, cancelled):
-    task = send({"action":"claim", "leaders":list(auth or {}), "daily":True, "team":True, "cleanup":True, "books":True, "completedList":True}).get("task")
+def execute_one(send, auth, root, workbook, cancelled, channel="legacy"):
+    task = send({"action":"claim", "leaders":list(auth or {}), "channel":channel,
+                 "daily":channel!="desk", "team":channel!="query", "cleanup":channel!="query",
+                 "books":True, "completedList":channel!="desk"}).get("task")
     if not task:
         return
-    if task["action"] in ("preview","confirm"):
+    team = task["action"] in ("preview","confirm")
+    if (team and channel=="query") or (not team and channel=="desk"):
+        return
+    if team:
         return run_web_team(send, task, auth, cancelled, workbook)
     ticket = {k:task[k] for k in ("job","lease")}
     last = ""
@@ -271,7 +279,7 @@ def local_fixed_drive(path):
     return ctypes.windll.kernel32.GetDriveTypeW(path.anchor) == 3  # DRIVE_FIXED
 
 
-def duty_worker_root():
+def duty_worker_root(*, require_idle=True):
     """Use the duty desk Worker heartbeat from this Windows user's local profile."""
     local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
     try:
@@ -280,7 +288,7 @@ def duty_worker_root():
         path = local / "AmbulanceReturnBot" / "worker_heartbeat.json"
         payload = json.loads(path.read_text(encoding="utf-8-sig"))
         if (not isinstance(payload, dict) or payload.get("worker_id") != "sinposmart-duty-desk"
-                or payload.get("state") != "idle" or type(payload.get("pid")) is not int
+                or (require_idle and payload.get("state") != "idle") or type(payload.get("pid")) is not int
                 or payload["pid"] <= 0):
             return None
         observed = datetime.fromisoformat(payload["observed_at"])
@@ -297,6 +305,232 @@ def duty_worker_root():
     return None
 
 
+WORKER_VERSION = "2026.12.13.1645"
+WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
+WORKER_LIMIT = 2 * 1024 * 1024
+
+
+def worker_bundle(release, cache):
+    """Only the fixed public GitHub release channel may provide executable updates."""
+    import io
+    import urllib.request
+    import zipfile
+    version, digest = release["version"], release["sha256"]
+    if not re.fullmatch(r"20\d\d\.\d\d\.\d\d\.\d{4}",version) or not re.fullmatch("[a-f0-9]{64}",digest):
+        raise ValueError
+    url = "https://github.com/seaflun/sinposmart/releases/download/overtime-worker-"+version+"/overtime-worker.zip"
+    def fetch(suffix, limit):
+        with urllib.request.urlopen(url+suffix,timeout=20) as reply:
+            if not reply.geturl().startswith("https://"):
+                raise ValueError
+            return reply.read(limit+1)
+    target = cache / (version+"-"+digest+".zip")
+    if fetch(".sha256.txt",256).decode("utf-8-sig").split()[0] != digest:
+        raise ValueError
+    if target.is_file() and target.stat().st_size <= WORKER_LIMIT:
+        raw = target.read_bytes()
+    else:
+        raw = fetch("",WORKER_LIMIT)
+    if len(raw)>WORKER_LIMIT or hashlib.sha256(raw).hexdigest()!=digest:
+        raise ValueError
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        if (len(archive.namelist())!=len(WORKER_FILES) or set(archive.namelist())!=WORKER_FILES
+                or sum(item.file_size for item in archive.infolist())>WORKER_LIMIT):
+            raise ValueError
+        for name in WORKER_FILES:
+            compile(archive.read(name),name,"exec")
+    if not target.exists():
+        cache.mkdir(parents=True,exist_ok=True)
+        stage = target.with_suffix(".part")
+        stage.write_bytes(raw)
+        os.replace(stage,target)
+    return target
+
+
+# Use the installed interpreter and libraries, overlay only the three verified query modules.
+_BOOT = """
+import sys, os
+sys.path.insert(0,sys.argv[1])
+import app_core, qt_app
+if sys.argv[2]:
+    for package in (app_core,qt_app):
+        package.__path__=[os.path.join(sys.argv[2],package.__name__)]+list(package.__path__)
+from qt_app.overtime_dialog import query_main
+query_main(sys.argv[3])
+"""
+
+
+def query_main(version):
+    from app_core.operational_sync_service import OperationalSyncService
+    from app_core import overtime_browser
+    if WORKER_VERSION!=version:
+        raise ValueError
+    service = OperationalSyncService(Path(sys.argv[1]))
+    if not service.heartbeat_enabled:
+        raise ValueError
+    # Keep the sync token out of descendant browser processes.
+    os.environ.pop("SINPOSMART_CREDENTIAL_SYNC_TOKEN",None)
+    stop = threading.Event()
+    job = None
+    def run(auth, saved_path):
+        def workbook(year, month):
+            fixed = fixed_workbook(year, month)
+            if fixed:
+                return fixed
+            try:
+                from app_core.duty_sheet_service import DutySheetService
+                resolver = DutySheetService(Path(sys.argv[1]))
+                saved = saved_path or resolver.load_defaults().workbook_path
+                return resolver.resolve_automatic_workbook(saved, f"{year:03}{month:02}01", record_selection=False)
+            except Exception:
+                return None
+        try:
+            root = duty_worker_root()
+            if root and auth and not stop.is_set():
+                execute_one(service.overtime_request,auth,root,workbook,stop.is_set,channel="query")
+        finally:
+            auth.clear()
+            print("OT_IDLE",flush=True)
+
+    print("OT_READY",flush=True)
+    try:
+        for line in sys.stdin.buffer:
+            if line==b"STOP\n":
+                break
+            if line==b"CANCEL\n":
+                stop.set()
+                continue
+            if job:
+                job.join()
+            stop.clear()
+            job = threading.Thread(target=run,args=tuple(json.loads(line)),daemon=True)
+            line = None
+            job.start()
+    finally:
+        stop.set()
+        if job:
+            job.join(15)
+
+
+class QueryProcess:
+    """No account data in command lines, files or environment variables."""
+    def __init__(self, version, archive=None):
+        self.version = version
+        root = Path(__file__).resolve().parents[1]
+        python = Path(sys.executable)
+        if python.name.lower()=="pythonw.exe":
+            python = python.with_name("python.exe")
+        env = {k:v for k,v in os.environ.items() if not k.upper().startswith(
+            ("DUTY_","WORKER_","SINPOSMART_")) or k.upper() in
+            ("SINPOSMART_CREDENTIAL_SYNC_TOKEN","SINPOSMART_BACKEND_EVENT_URL")}
+        self.proc = subprocess.Popen([str(python),"-I","-B","-u","-c",_BOOT,str(root),str(archive or ""),version],
+            cwd=root,env=env,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.idle = threading.Event()
+        self.cancel = None
+        threading.Thread(target=self._read,daemon=True).start()
+        if not self.idle.wait(25) or self.proc.poll() is not None:
+            self.close()
+            raise RuntimeError("超勤程序啟動未確認")
+
+    def _read(self):
+        with self.proc.stdout as stream:
+            for line in stream:
+                if line.strip() in (b"OT_READY",b"OT_IDLE"):
+                    self.idle.set()
+        self.idle.set()
+
+    def write(self, line):
+        self.proc.stdin.write(line+b"\n")
+        self.proc.stdin.flush()
+
+    def submit(self, auth, cancel):
+        self.cancel = cancel
+        self.idle.clear()
+        self.write(json.dumps([auth, getattr(self,"saved_path","")]).encode("ascii"))
+
+    def close(self):
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.proc.wait(timeout=18)
+        except subprocess.TimeoutExpired:
+            self.proc.terminate()
+            self.proc.wait(timeout=5)
+
+
+class QuerySupervisor:
+    def __init__(self):
+        self.saved_path = ""
+        self.child = None
+        self.closed = threading.Event()
+        self.thread = None
+        self.seen = ""
+        self.failed = ""
+        self.retry = 0
+
+    def pulse(self, send, auth, cancel):
+        if self.closed.is_set() or self.thread and self.thread.is_alive():
+            return
+        self.thread = threading.Thread(target=self._step,args=(send,auth,cancel),daemon=True,
+                                       name="Overtime-supervisor")
+        self.thread.start()
+
+    def _step(self, send, auth, cancel):
+        try:
+            self.tick(send,auth,cancel)
+        except Exception:
+            # A lost heartbeat must not stop an active query or enqueue it a second time.
+            return
+        finally:
+            if self.closed.is_set() and self.child:
+                self.child.close()
+
+    def tick(self, send, auth, cancel):
+        if not self.child or self.child.proc.poll() is not None:
+            if self.child:
+                self.child.close()
+            self.child = QueryProcess(WORKER_VERSION)
+            self.failed = ""
+        child = self.child
+        idle = child.idle.is_set()
+        if not idle and child.cancel and child.cancel.is_set():
+            child.write(b"CANCEL")
+        state = "busy" if not idle else "failed" if self.failed else "idle" if auth else "waiting"
+        control = send(dict(action="worker",pid=child.proc.pid,version=child.version,state=state,seen=self.seen))
+        if not idle or self.closed.is_set():
+            return
+        release = control.get("release") or {}
+        target = max(child.version,release.get("version",""))
+        restart = control.get("restart","")
+        if (restart and restart!=self.seen or target>child.version) and (
+                self.failed!=target+restart or time.monotonic()>=self.retry):
+            try:
+                cache = Path(os.environ["LOCALAPPDATA"]) / "SinpoSmartOvertime" / "versions"
+                path = worker_bundle(release,cache) if target!=WORKER_VERSION else None
+                replacement = QueryProcess(target,path)
+            except Exception:
+                self.failed = target+restart
+                self.retry = time.monotonic()+300
+            else:
+                self.child = replacement
+                self.seen = restart
+                self.failed = ""
+                child.close()
+                send(dict(action="worker",pid=replacement.proc.pid,version=target,state="waiting",seen=restart))
+                return
+        if auth and not cancel.is_set() and not self.closed.is_set():
+            child.saved_path = self.saved_path
+            child.submit(auth,cancel)
+
+    def close(self):
+        self.closed.set()
+        if self.child and not (self.thread and self.thread.is_alive()):
+            threading.Thread(target=self.child.close,daemon=True).start()
+
+
 class OvertimeAgent(QObject):
     def __init__(self, host):
         super().__init__(host)
@@ -306,8 +540,36 @@ class OvertimeAgent(QObject):
         self.timer.timeout.connect(self.poll)
         self.stop = threading.Event()
         self.thread = None
+        self.supervisor = QuerySupervisor()
+        self.session_cancel = threading.Event()
+        self.worker_timer = QTimer(self)
+        self.worker_timer.setInterval(10000)
+        self.worker_timer.timeout.connect(self.pulse_worker)
         if not host.readOnlyAcceptance:
             self.timer.start()
+            self.worker_timer.start()
+            QTimer.singleShot(0, self.pulse_worker)
+
+    def pulse_worker(self):
+        host = self.host
+        service = host._operational_sync_service
+        if (host.readOnlyAcceptance or host._worker_admissions_closed or service.heartbeat_enabled is not True
+                or (not self.supervisor.child and not duty_worker_root(require_idle=False))):
+            return
+        auth = self.leaders() if host._daily_tools_idle() and duty_worker_root() else {}
+        self.supervisor.saved_path = str(host._duty_sheet_controller.workbookPath or "")
+        self.supervisor.pulse(service.overtime_request, auth, self.session_cancel)
+
+    def invalidate(self):
+        self.stop.set()
+        self.session_cancel.set()
+        self.session_cancel = threading.Event()
+
+    def close(self):
+        self.timer.stop()
+        self.worker_timer.stop()
+        self.invalidate()
+        self.supervisor.close()
 
     def leaders(self):
         host = self.host
@@ -354,7 +616,7 @@ class OvertimeAgent(QObject):
 
         def run():
             try:
-                execute_one(service.overtime_request, auth, root, workbook, stop.is_set)
+                execute_one(service.overtime_request, auth, root, workbook, stop.is_set, channel="desk")
             except Exception:
                 # Never enqueue personal reports into the general GUI event outbox.
                 return
