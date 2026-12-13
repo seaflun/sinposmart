@@ -327,3 +327,142 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
         db.close()
         if driver:
             driver.quit()
+
+
+@dataclass(frozen=True)
+class Removal:
+    no: int
+    name: str
+    role: str
+    day: int
+    top: str
+    lower: str
+    key: tuple
+    other: tuple
+
+    def label(self):
+        return f"{self.no} 番 {self.name} · {self.day} 日 · {self.top} → {without_rest(self.top)}"
+
+
+def without_rest(top):
+    return re.sub(r"休[0-9]+", "", top)
+
+
+def cleanup_members(path, year, month):
+    book = openpyxl.load_workbook(io.BytesIO(path.read_bytes()), read_only=True, data_only=True, keep_links=False)
+    try:
+        if rt.workbook_date_info(book) != (year, month, calendar.monthrange(year+1911, month)[1]):
+            raise ValueError
+        members = roster(book)
+    finally:
+        book.close()
+    names = Counter(name for _, name, _ in members)
+    numbers = Counter(no for no, _, _ in members)
+    return [(no, name) for no, name, kind in members
+            if kind in ("幹部", "隊員", "A班", "B班") and names[name] == numbers[no] == 1
+            and re.fullmatch(r"[\u3400-\u9fffA-Za-z·・]{1,20}", name)]
+
+
+def protected_rows(driver, day):
+    from app_core.overtime_browser import table_rows
+    return tuple(sorted(tuple(row[:8]) for row in table_rows(driver)
+                        if len(row) >= 7 and row[2].isdigit() and int(row[2]) == day and row[1] != "休息"))
+
+
+def candidate(no, name, pair, day, rows, other):
+    role, top, lower = pair
+    value = compact(top[day-1])
+    if (not re.fullmatch(r"連?[○⊙](?:停[0-9]+)*休[0-9]+(?:停[0-9]+)*", value)
+            or "實習" in role):
+        return None
+    stops = [r[5] for r in other if r[1] == "停休"]
+    if any(not h.isdigit() for h in stops) or sum(map(int, stops)) != sum(map(int, re.findall(r"停(\d+)", value))):
+        return None
+    matches = [r for r in rows if r.entry.duty_day == day]
+    if len(matches) != 1:
+        return None
+    row = matches[0]
+    if (not row.calendar_matches or row.delete_button is None
+            or row.recorded_hours != int(re.search(r"休(\d+)", value)[1])):
+        return None
+    return Removal(no, name, role, day, value, lower[day-1], row.key, other)
+
+
+def remove_one(driver, main, year, month, item, status, check):
+    def fresh():
+        rt.select_base_month(driver, year, month, acknowledge_alerts=True)
+        pair = page_rows(driver, year, month).get(item.name)
+        if not pair:
+            raise ValueError
+        rows = popup(driver, item.name, year, month)
+        return pair, rows, protected_rows(driver, item.day)
+
+    pair, rows, other = fresh()
+    if candidate(item.no, item.name, pair, item.day, rows, other) != item:
+        rt.close_current_popup(driver, main)
+        return False
+    target, = [r for r in rows if r.key == item.key]
+    expected = rt.rest_row_counts(rows)
+    expected.subtract([item.key])
+    status(f"逐筆核對中　{item.no} 番 {item.day} 日")
+    check()
+    try:
+        target.delete_button.click()
+    except Exception:
+        # A lost response can still mean a committed change. Never click twice.
+        pass
+    rt.wait_for_alert_if_any(driver)
+    rt.close_current_popup(driver, main)
+    (role, top, lower), after, protected = fresh()
+    rt.close_current_popup(driver, main)
+    if (role != item.role or compact(top[item.day-1]) != without_rest(item.top)
+            or lower[item.day-1] != item.lower or protected != item.other or rt.rest_row_counts(after) != +expected):
+        raise ValueError("刪除後回查不符")
+    return True
+
+
+def run_cleanup(auth, path, year, month, approved, status, check):
+    import secrets
+    members = cleanup_members(path, year, month)
+    check()
+    driver = background_driver()
+    choices, lines = {}, []
+    try:
+        login(driver, *auth)
+        rt.open_duty_base_table(driver)
+        main = driver.current_window_handle
+        if approved is None:
+            rt.select_base_month(driver, year, month, acknowledge_alerts=True)
+            pairs = page_rows(driver, year, month)
+            for no, name in members:
+                check()
+                pair = pairs.get(name)
+                if not pair:
+                    lines.append(f"{no} 番　姓名無法唯一比對")
+                    continue
+                days = [i for i, cell in enumerate(pair[1], 1)
+                        if re.search("[○⊙]", cell) and re.search(r"休\s*\d", cell)]
+                if not days:
+                    continue
+                status(f"核對 {no} 番休息與停休明細")
+                rows = popup(driver, name, year, month)
+                for day in days:
+                    item = candidate(no, name, pair, day, rows, protected_rows(driver, day))
+                    if item:
+                        choices[secrets.token_hex(16)] = item
+                    else:
+                        lines.append(f"{no} 番 {day} 日　明細無法唯一核對，跳過")
+                rt.close_current_popup(driver, main)
+            return choices, "\n".join([f"可勾選 {len(choices)} 筆，尚未刪除。", *lines])
+        for index, item in enumerate(approved):
+            label = f"{item.no} 番 {item.name} · {item.day} 日"
+            try:
+                check()
+                done = (item.no, item.name) in members and remove_one(driver, main, year, month, item, status, check)
+            except Exception:
+                lines.append(f"{label}　未確認，請勿重送。其餘 {len(approved)-index-1} 筆未執行。")
+                break
+            lines.append(label + ("　已回查，休息已刪、輪休及停休保留" if done else "　資料變動，跳過"))
+        return {}, "\n".join([*lines, "請重新查詢全隊以更新月報。"])
+    finally:
+        driver.quit()

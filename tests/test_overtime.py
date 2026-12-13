@@ -47,6 +47,22 @@ class TestOvertime(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_base([(row, top), ([], [""]*8)], 8)
 
+    def test_rest_on_rotation_day_is_error_not_a_transfer(self):
+        from app_core.overtime import rest_days, reports, pending_days
+        p = Person("測試甲", "隊員", ["○\n休0\n停2", "○停2", "休0", "連○休4", "⊙休2"],
+                   ["停2", "停2", "", "", ""], number="2", plan={3:2,4:4})
+        gaps, capacity, notes = rest_days(p, defaults(115))
+        self.assertEqual(gaps, {3:2})
+        self.assertEqual(capacity, {})
+        self.assertNotIn(2, notes)
+        for day in (1,4,5):
+            self.assertIn("登打錯誤", notes[day])
+        self.assertEqual(pending_days(p), {1,2})
+        self.assertIn("12/01 停休2小時", reports(p,12,defaults(115))[2])
+        self.assertIn("登打錯誤", audit(p,defaults(115))[0])
+        p.moves = [(1,4,2,"救護")]
+        self.assertIn("遞補無效", audit(p,defaults(115))[0])
+
     def test_rules(self):
         self.assertEqual(defaults(116)["monthly"], 3)
         self.assertEqual(defaults(117)["monthly"], 3)

@@ -118,7 +118,7 @@ _team_cache = {}
 
 
 def run_web_team(send, task, auth, cancelled):
-    from app_core.team_monthly import run_team
+    from app_core.team_monthly import run_team, run_cleanup
     ticket = {k:task[k] for k in ("job","lease")}
     key = tuple(task[k] for k in ("job","month","leader","mode"))
     preview = task["action"] == "preview"
@@ -140,6 +140,7 @@ def run_web_team(send, task, auth, cancelled):
             progress("公務機核對中，請稍候")
 
     ready = False
+    extra = {}
     try:
         if not preview and (not prior or time.monotonic()-prior[0] > 1200):
             raise ValueError
@@ -149,20 +150,31 @@ def run_web_team(send, task, auth, cancelled):
             text = "找不到當月 Excel 名冊，未執行。"
         else:
             check()
-            ledger = Path(__file__).resolve().parents[2] / "local_data/DutyAutomation/team_provisional.sqlite"
-            changes, text = run_team(auth[task["leader"]], path, year, month, task["mode"] == "correct",
-                                     None if preview else prior[1], progress, check, ledger)
+            if task["mode"] == "cleanup":
+                approved = None
+                if not preview:
+                    ids = task["selected"]
+                    if not ids or len(ids) != len(set(ids)):
+                        raise ValueError
+                    approved = [prior[1][token] for token in ids]
+                changes, text = run_cleanup(auth[task["leader"]], path, year, month, approved, progress, check)
+                if preview:
+                    extra["choices"] = {token:item.label() for token,item in changes.items()}
+            else:
+                ledger = Path(__file__).resolve().parents[2] / "local_data/DutyAutomation/team_provisional.sqlite"
+                changes, text = run_team(auth[task["leader"]], path, year, month, task["mode"] == "correct",
+                                         None if preview else prior[1], progress, check, ledger)
             if preview and changes and not cancelled():
                 _team_cache[key] = (time.monotonic(), changes)
                 ready = True
     except Exception:
         text = ("預覽未完成，請確認幹部、勤務表及 Google 來源月份。" if preview else
                 "預覽失效或作業中斷。請先回查已送出的資料，勿重送。")
-    send(dict(ticket, action="team_result", text=text, ready=ready))
+    send(dict(ticket, action="team_result", text=text, ready=ready, **extra))
 
 
 def execute_one(send, auth, root, workbook, cancelled):
-    task = send({"action":"claim", "leaders":list(auth or {}), "daily":True, "team":True}).get("task")
+    task = send({"action":"claim", "leaders":list(auth or {}), "daily":True, "team":True, "cleanup":True}).get("task")
     if not task:
         return
     if task["action"] in ("preview","confirm"):

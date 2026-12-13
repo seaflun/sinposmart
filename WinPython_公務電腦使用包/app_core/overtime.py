@@ -45,10 +45,17 @@ def classify(total, stats, approvals):
     return "統計暫列 " + ("超勤加班費" if paid else "補休") + f"{total}小時"
 
 
+def rotation_rest_error(cell):
+    return bool(re.search("[○⊙]", cell) and re.search(r"休\s*\d+", cell))
+
+
 def rest_days(p, rule):
     duty = rule["member"] if p.role == "隊員" else rule["officer"]
     gaps, capacity, notes = {}, {}, {}
     for d, cell in enumerate(p.top, 1):
+        if rotation_rest_error(cell):
+            notes[d] = "登打錯誤：輪休日不可登記休息，不列入遞補"
+            continue
         plan = p.plan.get(d)
         val = hours(cell, "休")
         simple = re.fullmatch(r"(?:休\d+\s*)+", cell)
@@ -90,6 +97,9 @@ def audit(p, rule):
         return "遞補無效，須保留每月固定加休或補齊排班證據", []
     missing = sum(gaps.values()) - sum(used.values())
     summary = [f"待補 {missing} 小時" if missing else ("已補足" if gaps else "未見一般班缺額")]
+    errors = [str(day) for day, cell in enumerate(p.top, 1) if rotation_rest_error(cell)]
+    if errors:
+        summary.append("登打錯誤，" + "、".join(errors) + " 日輪休含休息")
     count = sum("⊙" in c for c in p.top)
     q = rule["monthly"]
     summary.append(f"⊙ 月輪休 {count}／{q} 天" + (" 待核" if count != q else ""))
@@ -102,8 +112,10 @@ def audit(p, rule):
     base = rule["member"] if p.role == "隊員" else rule["officer"]
     if p.workdays is not None:
         expected = p.workdays * base + (extra if p.workdays else 0)
-        actual = sum(hours(c, "休") for c in p.top)
+        actual = sum(hours(c, "休") for c in p.top if not rotation_rest_error(c))
         summary.append(f"網站上班{p.workdays}日，一般班試算應休{expected}／實登{actual}小時")
+        if errors:
+            summary[-1] = summary[-1].replace("實登", "可計")
         if actual < expected:
             summary.append("總時數不足，請核對假別")
     if not p.plan:
@@ -114,7 +126,7 @@ def audit(p, rule):
         options = [str(k) for k, h in spare.items() if k > d and h and
                    (not extra or h > extra or any(x != k and a >= extra for x, a in spare.items()))]
         lines.append(f"{d:02}日尚缺{gap-used[d]}小時，候選日 " + ("、".join(options) or "無"))
-    if notes:
+    if len(notes) > len(errors):
         summary.append("排班差異或特殊日請核對")
     return "　".join(summary), lines
 

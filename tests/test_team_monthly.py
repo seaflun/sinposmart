@@ -9,6 +9,41 @@ import rest_time_automation as rt
 
 
 class TestTeam(unittest.TestCase):
+    def test_rotation_cleanup_only_exact_rest(self):
+        row = rt.RestPopupRow(rt.RestEntry(1,1,8,1,8),0,Mock())
+        stop = (("小時假","停休","1","10","12","2","交班","通過"),)
+        def match(text, rows, protected=stop):
+            return team.candidate(2,"甲",("隊員",[text],["停2"]),1,rows,protected)
+        self.assertIsNotNone(match("⊙ 休0 停2",[row]))
+        for text in ("休0停2","○休2停2","○休0","○停2","○休0停2公1"):
+            self.assertIsNone(match(text,[row]))
+        self.assertIsNone(match("○休0停2",[row,row]))
+        self.assertIsNone(match("○休0停2",[row],()))
+        row.delete_button.click.assert_not_called()
+
+    def test_cleanup_readback_and_no_retry(self):
+        from contextlib import ExitStack
+        pair = ("隊員",["○ 休0 停2"],["停2"])
+        after = ("隊員",["○停2"],["停2"])
+        stop = (("小時假","停休","1","10","12","2","交班","通過"),)
+        for case in ("changed","ok","lost_stop","still_present","lost_lower"):
+            row = rt.RestPopupRow(rt.RestEntry(1,1,8,1,8),0,Mock())
+            item = team.candidate(2,"甲",pair,1,[row],stop)
+            with ExitStack() as stack:
+                for name in ("select_base_month","close_current_popup","wait_for_alert_if_any"):
+                    stack.enter_context(patch.object(rt,name))
+                final = ("隊員",["○停2"],[""]) if case=="lost_lower" else after
+                stack.enter_context(patch.object(team,"page_rows",side_effect=[{"甲":pair},{"甲":final}]))
+                stack.enter_context(patch.object(team,"popup",side_effect=[[row],[row] if case=="still_present" else []]))
+                stack.enter_context(patch.object(team,"protected_rows",side_effect=[
+                    () if case=="changed" else stop, () if case=="lost_stop" else stop]))
+                args = (Mock(),"main",115,12,item,Mock(),Mock())
+                if case in ("ok","changed"):
+                    self.assertEqual(team.remove_one(*args),case=="ok")
+                else:
+                    self.assertRaises(ValueError,team.remove_one,*args)
+                self.assertEqual(row.delete_button.click.call_count,int(case!="changed"))
+
     def test_initial_only_blank_and_grade(self):
         for year, kind, hours in [(115, "幹部", 2), (116, "幹部", 4), (116, "A班", 2)]:
             self.assertEqual(team.provisional(year, kind, 1).hours, hours)
