@@ -158,6 +158,34 @@ def background_driver():
         raise
 
 
+BASE_ROWS_SCRIPT = r"""
+    const target=arguments[0];
+    const visible=r=>r && r.tagName==='TR' && r.offsetWidth && !r.querySelector('table');
+    let rows=Array.from(document.querySelectorAll('tr')).filter(visible);
+    if(target){
+      // A personal page shows single rows for peers. Never pair by global row parity.
+      const compact=e=>e?.innerText.replace(/\s/g,'');
+      const mine=rows.filter(r=>compact(r.cells[2])===target);
+      if(mine.length!==1)return [];
+      const top=mine[0], lower=top.nextElementSibling;
+      const links=top.cells[2].querySelectorAll('a._name');
+      if(links.length!==1 || compact(links[0])!==target || !visible(lower)
+          || lower.querySelector('a._name') || lower.cells[0]?.innerText.trim()==='新坡分隊')return [];
+      rows=[top,lower];
+    }else{
+      rows=rows.filter(r=>r.querySelectorAll('textarea').length>=28);
+    }
+    return rows.map(r=>{
+      const meta=Array.from(r.cells).slice(0,5).map((c,i)=>{
+        if(i<3)return c.innerText.trim();
+        const field=c.querySelector('input[type=text],input:not([type])');
+        return (field?.offsetWidth ? field.value : c.innerText).trim();
+      });
+      return [meta,Array.from(r.querySelectorAll('textarea'),e=>e.value.trim())];
+    });
+"""
+
+
 def parse_base(rows, days):
     people = []
     if not rows or len(rows) % 2:
@@ -372,18 +400,8 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None, 
             notice = ""
             days = calendar.monthrange(year+1911, month)[1]
             stage = "table"
-            rows = driver.execute_script("""
-                return Array.from(document.querySelectorAll('tr')).filter(r=>r.offsetWidth &&
-                  !r.querySelector('table') && r.querySelectorAll('textarea').length>=28).map(r=>{
-                  const cells=Array.from(r.cells);
-                  const meta=cells.slice(0,5).map((c,i)=>{
-                    if(i<3)return c.innerText.trim();
-                    const field=c.querySelector('input[type=text],input:not([type])');
-                    return (field?.offsetWidth ? field.value : c.innerText).trim();
-                  });
-                  return [meta, Array.from(r.querySelectorAll('textarea'),e=>e.value.trim())];
-                });
-            """)
+            target = next(iter(selected)) if include_stats else None
+            rows = driver.execute_script(BASE_ROWS_SCRIPT,target)
             stage = "pairs"
             people = parse_base(rows, days)
             if selected is not None:

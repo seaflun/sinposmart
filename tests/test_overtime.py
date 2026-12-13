@@ -826,6 +826,33 @@ query_main(sys.argv[3])
         self.assertNotIn("private",detail)
         row["deleteButton"].click.assert_not_called()
 
+    def test_person_single_pair_on_mixed_base_page(self):
+        from app_core.overtime_browser import BASE_ROWS_SCRIPT, parse_base
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("需 Playwright")
+        def row(name, link=False):
+            who = f'<a class="_name">{name}</a>' if link else name
+            prefix = f"<td>新坡分隊</td><td>隊員</td><td>{who}</td><td>1</td><td>2</td>" if name else ""
+            return "<tr>"+prefix+"<td><textarea>休2</textarea></td>"*31+"</tr>"
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="chrome",headless=True)
+            page = browser.new_page()
+            def read(html, name="甲"):
+                page.set_content("<table>"+html+"</table>")
+                return page.evaluate("(name)=>{return (function(){"+BASE_ROWS_SCRIPT+"})(name)}",name)
+            upper, lower = row("甲",True), row("")
+            html = row("乙")*6+upper+lower+row("乙")*18
+            with self.assertRaises(ValueError):
+                parse_base(read(html,None),31)
+            person, = parse_base(read(html),31)
+            self.assertEqual((person.name,len(person.lower)),("甲",31))
+            for bad in (upper+row("乙")+lower, upper+lower+upper+lower, row("甲")+lower, upper):
+                with self.assertRaises(ValueError):
+                    parse_base(read(bad),31)
+            browser.close()
+
     def test_person_duty_base_diagnostics(self):
         from unittest.mock import Mock, patch
         from app_core.overtime_browser import collect, BaseReadError
