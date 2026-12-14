@@ -256,6 +256,62 @@ class TestOvertime(unittest.TestCase):
         p.moves[0][2]=3
         self.assertIn("無效",audit(p,defaults(116))[0])
 
+    def test_match_fire_days_against_excel(self):
+        from app_core.overtime_browser import read_changes
+        from unittest.mock import patch
+        import openpyxl
+        def read(src,to,plan):
+            book=openpyxl.Workbook()
+            sheet=book.active
+            sheet.title="115年"
+            sheet.append(["姓名","未休日期","未休時段","時數","原因","補回日期","補回時段"])
+            sheet.append(["甲",src,"06-08",2,"火警",to,"04-06"])
+            p=Person("甲","隊員",[""]*31,[""]*31)
+            p._rest_slots=plan
+            with patch("app_core.overtime_browser.export_book",return_value=(book,"id")):
+                read_changes("id",[p],115,12)
+            return p
+        plan={5:[30,31],11:[28,29,30,31]}
+        for src,to in [("12/05","12/11"),("12/06","12/12"),("12/06","12/11")]:
+            p=read(src,to,plan)
+            self.assertEqual(p.rest_sheet,[[5,2,"火警",11]])
+            self.assertEqual([r[0] for r in p.rest_changes],[5,11])
+        self.assertEqual(read("12/05","12/11",{**plan,4:[30,31]}).rest_sheet,[[5,2,"火警",11]])
+        for ambiguous in ({**plan,5:[30]},{**plan,5:[8,9]}):
+            p=read("12/05","12/11",ambiguous)
+            self.assertFalse(p.rest_changes)
+            self.assertIn("待核",p.warnings[0])
+        self.assertFalse(read("12/05","12/11",{5:[30,31],11:[28,29]}).rest_changes)
+        self.assertEqual(read("12/05","12/11",{**plan,10:[28,29,30,31],11:[28,29]}).rest_sheet,
+                         [[5,2,"火警",10]])
+        p=read("11/27","12/01",{1:[28,29,30,31]})
+        self.assertEqual(p.rest_changes[0][:3],[1,[28,29],"return"])
+
+    def test_repayment_safety(self):
+        from app_core.overtime_browser import read_changes
+        from unittest.mock import patch
+        import openpyxl
+        def check(repayments,plans,edges=None):
+            book=openpyxl.Workbook()
+            sheet=book.active
+            sheet.title="115年"
+            sheet.append(["姓名","未休日期","未休時段","時數","原因","補回日期","補回時段"])
+            for i,(day,span) in enumerate(repayments,1):
+                sheet.append(["甲",f"12/{i}","12-13",1,"勤務",day,span])
+            p=Person("甲","隊員",[""]*31,[""]*31)
+            p._rest_slots={1:[12,13],2:[12,13],**plans}
+            with patch("app_core.overtime_browser.export_book",return_value=(book,"id")):
+                read_changes("id",[p],115,12,edges)
+            return p
+        both=[("12/7","16-17"),("12/7","17-18")]
+        self.assertEqual(len(check(both,{7:[14,15,16,17]}).rest_sheet),2)
+        for p in (check(both,{7:[15,16,17]}),check([both[0]]*2,{7:[14,15,16,17]}),
+                  check([("12/7","18-19")],{7:[14,15,16,17]}),check([("1/5","12-13")],{})):
+            self.assertTrue(p.warnings)
+            self.assertFalse(p.rest_changes)
+        p=check([("1/5","12-13")],{},{"2027-01-05":{"甲":[12,13,14]}})
+        self.assertEqual(p.rest_changes[0][2],"away")
+
     def test_calendar_changes(self):
         from app_core.overtime_browser import read_changes
         from unittest.mock import patch
@@ -269,9 +325,11 @@ class TestOvertime(unittest.TestCase):
         book["115年"].append(["","甲","11/26","16-18",2,"訓練","12/01","04-06"])
         book["116年"].append(["","甲","01/01","06-08",2,"勤務","01/03","06-08"])
         def query(month):
-            p=Person("甲","隊員",[],[])
+            p=Person("甲","隊員",[""]*31,[""]*31)
+            p._rest_slots={26:[16,17],30:[28,29,30,31]} if month==11 else {1:[8,9,29,30],2:[29,30,31],31:[30,31]}
+            edges={"2026-12-02":{"甲":[]},"2026-12-01":{"甲":[8,9,29,30]},"2027-01-03":{"甲":[]},"2027-01-02":{"甲":[28,29,30,31]},"2026-11-30":{"甲":[28,29,30,31]},"2027-01-01":{"甲":[]}}
             with patch("app_core.overtime_browser.export_book",return_value=(book,"id")):
-                read_changes("id",[p],115,month)
+                read_changes("id",[p],115,month,edges)
             return p
         november=query(11)
         self.assertEqual(november.rest_changes[0][:3],[30,[30,31],"away"])
@@ -625,6 +683,7 @@ class TestOvertime(unittest.TestCase):
         with patch("openpyxl.load_workbook", return_value=wb), patch("pathlib.Path.stat"), patch("pathlib.Path.read_bytes", return_value=b""):
             read_schedule([p], "synthetic.xlsm", 115, 11)
         self.assertEqual(p.plan, {1:2,2:4,3:4})
+        self.assertEqual(p._rest_slots[2],[8,9,10,11])
         self.assertEqual(p.number, "7")
         self.assertIn("候選日 2、3", audit(p, defaults(115))[1][0])
 

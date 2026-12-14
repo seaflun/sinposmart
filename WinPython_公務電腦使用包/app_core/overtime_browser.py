@@ -274,6 +274,8 @@ def read_schedule(people, path, year, month):
                 p.warnings.append("Excel 輪休表姓名或番號無法唯一對應")
                 continue
             index[ids[0]] = p
+            # Transient source evidence, excluded from the serialized person snapshot.
+            p._rest_slots = {}
         for day in range(1, len(people[0].top)+1):
             if f"{day}號" not in wb.sheetnames:
                 continue
@@ -313,6 +315,7 @@ def read_schedule(people, path, year, month):
                         slots[no].add(slot)
             for no, spans in slots.items():
                 if no in index:
+                    index[no]._rest_slots[day] = sorted(rt.duty_relative_hour(start) for start,_ in spans)
                     index[no].plan[day] = sum(e.hours for e in rt.group_rest_entries(
                         {day: list(spans)}, len(people[0].top)))
         for no, p in index.items():
@@ -1185,9 +1188,30 @@ def calendar_span(date, period):
     return date-timedelta(days=int(start<8)),list(range(pos,pos+h))
 
 
-def read_changes(key,people,year,month):
+def match_rest_day(person,written,converted,slots,local,edges,reserve=0):
+    """Prefer the date on the sheet. Only an early morning can fall back one duty day."""
+    if not reserve and not (local(written) or local(converted)):
+        return converted
+    for date in dict.fromkeys((written,converted)):
+        if local(date):
+            hours = getattr(person,"_rest_slots",{}).get(date.day,[])
+        else:
+            hours = edges.get(date.isoformat(),{}).get(person.name)
+            if hours is None:
+                raise ValueError("相鄰月份缺少原班表")
+        if isinstance(hours,list) and set(slots)<=set(hours) and len(set(hours))-len(slots)>=reserve:
+            return date
+    raise ValueError("原班表時段或加休時數不符")
+
+
+def read_changes(key,people,year,month,edges=None,rule=None):
+    from app_core.overtime import defaults
+    rules = {**defaults(year),**(rule or {})}
+    def daily(person,date):
+        active = rules if date.year==year+1911 else defaults(date.year-1911)
+        return active["member" if person.role=="隊員" else "officer"]
     book,_ = export_book(f"https://docs.google.com/spreadsheets/d/{key}/edit")
-    records,changes = defaultdict(list),defaultdict(list)
+    records,changes,credits = defaultdict(list),defaultdict(list),defaultdict(list)
     def local(date):
         return date is not None and (date.year,date.month)==(year+1911,month)
     try:
@@ -1221,6 +1245,20 @@ def read_changes(key,people,year,month):
                     end,returned = dest,[]
                     if dest and data.get("補回時段"):
                         end,returned = calendar_span(dest,data["補回時段"])
+                    if not any(local(d) for d in (civil,start,dest,end)):
+                        continue
+                    if "補回時段" in header:
+                        try:
+                            side = "未休"
+                            start = match_rest_day(p,civil,start,slots,local,edges or {})
+                            if not local(start) and not (local(dest) or local(end)):
+                                continue
+                            if returned:
+                                side = "補回"
+                                end = match_rest_day(p,dest,end,returned,local,edges or {},daily(p,dest))
+                        except ValueError:
+                            p.warnings.append(f"休息異動表{tab}年第 {i} 列{side}日期、時段或可用加休與原班表不符，待核")
+                            continue
                     if not local(start) and not local(end):
                         continue
                     why = str(data["原因"] or "").strip()
@@ -1237,6 +1275,8 @@ def read_changes(key,people,year,month):
                     if bool(dest)!=bool(returned) or (not dest and data.get("補回時段")):
                         raise ValueError
                     evidence = [why,civil.isoformat(),dest.isoformat() if dest else ""]
+                    if returned:
+                        credits[p.name].append((end,returned,tuple(evidence)))
                     if local(start):
                         cross = end and not local(end)
                         changes[p.name].append([start.day,slots,"away" if cross else "missed",*evidence])
@@ -1249,8 +1289,19 @@ def read_changes(key,people,year,month):
     finally:
         book.close()
     for p in people:
-        p.rest_sheet = records[p.name]
-        p.rest_changes = changes[p.name]
+        by_day = defaultdict(list)
+        for date,span,_ in credits[p.name]:
+            by_day[date].extend(span)
+        conflicts = set()
+        for date,hours in by_day.items():
+            plan = p._rest_slots[date.day] if local(date) else edges[date.isoformat()][p.name]
+            if len(set(hours))!=len(hours) or len(hours)+daily(p,date)>len(set(plan)):
+                conflicts.add(date)
+                p.warnings.append(f"休息異動表{date:%m/%d}補回重疊或合計超過原排加休，待核")
+        blocked = {key for date,_,key in credits[p.name] if date in conflicts}
+        bad_days = {date.day for date in conflicts if local(date)}
+        p.rest_sheet = [r for r in records[p.name] if r[3] not in bad_days]
+        p.rest_changes = [r for r in changes[p.name] if tuple(r[3:]) not in blocked]
 
 
 def notice_rows(year, month):

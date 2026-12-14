@@ -10,6 +10,14 @@ import rest_time_automation as rt
 
 
 class TestTeam(unittest.TestCase):
+    def test_month_floor_waiver_only_while_open(self):
+        from datetime import date
+        pair=("隊員",[],[],11,24)
+        item=dict(old=2,hours=[],floor=24,total=24,workdays=11)
+        self.assertTrue(team.month_safe([item],pair,115,12,date(2026,12,31)))
+        self.assertFalse(team.month_safe([item],pair,115,12,date(2027,1,1)))
+        self.assertFalse(team.month_safe([dict(item,total=25)],pair,115,12,date(2026,12,15)))
+
     def test_calendar_shortening(self):
         src=rt.RestEntry(1,2,6,2,8)
         plan=(1,"甲","隊員",{1:""},{1:[src]})
@@ -54,9 +62,13 @@ class TestTeam(unittest.TestCase):
                   lease="a",nasBook=True,restSheet="x"*25,review=[
                       dict(name="甲",day=1,role="隊員",changes=[[1,[29],"return","火警","2026-11-27","2026-12-02"]])])
         replies=[]
-        with patch("app_core.overtime_browser.read_changes"),patch.object(q,"receive_book") as read:
+        import hashlib
+        task["digest"]=hashlib.sha256(b"book").hexdigest()
+        with patch("app_core.overtime_browser.read_changes"),patch.object(q,"receive_book",return_value=b"book"), \
+                patch("app_core.overtime_browser.read_schedule") as read,patch.object(team,"background_driver") as browser:
             q.run_web_team(replies.append,task,{},lambda:False)
-        read.assert_not_called()
+        read.assert_called_once()
+        browser.assert_not_called()
         self.assertIn("未登打",replies[-1]["text"])
 
     def test_receive_book(self):

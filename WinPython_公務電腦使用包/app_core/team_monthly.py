@@ -223,7 +223,10 @@ def compare(plan, pair, actual, saved, correction, protected=()):
     return tuple(changes), line
 
 
-def month_safe(items,pair):
+def month_safe(items,pair,year=None,month=None,today=None):
+    from datetime import datetime, timedelta, timezone
+    today = today or datetime.now(timezone(timedelta(hours=8))).date()
+    open_month = (year,month)==(today.year-1911,today.month)
     cuts = [item for item in items if item["old"]>len(item["hours"])]
     if not cuts:
         return True
@@ -232,7 +235,7 @@ def month_safe(items,pair):
     days,total = pair[3:5]
     after = total-sum(item["old"]-len(item["hours"]) for item in cuts)
     return all(item.get("total")==total and item.get("workdays")==days
-               and type(item.get("floor"))==int and after>=item["floor"] for item in cuts)
+               and type(item.get("floor"))==int and (open_month or after>=item["floor"]) for item in cuts)
 
 
 def calendar_change(plan,pair,rows,item):
@@ -346,7 +349,7 @@ def save_person(driver, db, year, month, plan, changes, check, *, direct=False, 
     check()
     current = page_rows(driver, year, month)[name]
     if any(c.action in ("shorten","calendar") for c in rest):
-        if not direct or not review or not month_safe(review,current):
+        if not direct or not review or not month_safe(review,current,year,month):
             raise ValueError("校正後月休息時數不足或已變更")
         if any(c.action=="shorten" and not any(i["day"]==c.day and matches_review(c,i) for i in review) for c in rest):
             raise ValueError("未確認休4調整")
@@ -502,7 +505,7 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                         candidate = calendar_change(plan,pair,rows,item)
                         if candidate:
                             changes += (candidate,)
-                if len(changes)!=len(chosen) or not month_safe(reviewed,pair):
+                if len(changes)!=len(chosen) or not month_safe(reviewed,pair,year,month):
                     lines.append(f"{no} 番　時段、假別或來源已變動，該員已跳過")
                     continue
             if correction=="manual" and approved is not None:

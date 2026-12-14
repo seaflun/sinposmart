@@ -2,6 +2,7 @@
 from dataclasses import asdict, fields
 from datetime import datetime, timezone
 from pathlib import Path
+import calendar
 import base64
 import hashlib
 import json
@@ -428,7 +429,7 @@ def process(task, auth, root, workbook, progress, cancelled):
         if task.get("restSheet") and task["action"]=="query":
             from app_core.overtime_browser import read_changes
             try:
-                read_changes(task["restSheet"],targets,year,month)
+                read_changes(task["restSheet"],targets,year,month,task.get("restEdges"),rule)
             except Exception:
                 for p in targets:
                     p.warnings.append("休息異動表未讀取，請核對年度分頁及檢視權限")
@@ -489,18 +490,6 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
         if not direct and not preview and (not prior or time.monotonic()-prior[0] > 1200):
             raise ValueError
         year, month = map(int, task["month"].split("-"))
-        if direct and (task.get("restSheet") or any(i.get("changes") for i in task["review"])):
-            from app_core.overtime_browser import read_changes
-            progress("重新核對休息異動表")
-            members = {i["name"]:Person(i["name"],i["role"],[],[]) for i in task["review"]}
-            if not re.fullmatch(r"[\w-]{20,128}",task.get("restSheet","")):
-                raise ValueError("restSheet")
-            read_changes(task["restSheet"],list(members.values()),year,month)
-            for item in task["review"]:
-                p = members[item["name"]]
-                if p.warnings or [r for r in p.rest_changes if r[0]==item["day"]]!=item.get("changes",[]):
-                    raise ValueError("restSheet")
-            progress("核對 Excel 勤務表")
         path = receive_book(send, task) if task.get("nasBook") else (workbook or fixed_workbook)(year, month)
         if task["mode"]=="manual" and not isinstance(path,bytes):
             raise ValueError("book")
@@ -509,6 +498,20 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
             raise ValueError("book")
         if not direct and not preview and digest != prior[2]:
             raise ValueError("book")
+        if direct and (task.get("restSheet") or any(i.get("changes") for i in task["review"])):
+            from app_core.overtime_browser import read_changes, read_schedule
+            progress("重新核對休息異動表")
+            days = calendar.monthrange(year+1911,month)[1]
+            members = {i["name"]:Person(i["name"],i["role"],[""]*days,[""]*days) for i in task["review"]}
+            if not re.fullmatch(r"[\w-]{20,128}",task.get("restSheet","")):
+                raise ValueError("restSheet")
+            read_schedule(list(members.values()),path,year,month)
+            read_changes(task["restSheet"],list(members.values()),year,month,task.get("restEdges"),task.get("rule"))
+            for item in task["review"]:
+                p = members[item["name"]]
+                if p.warnings or [r for r in p.rest_changes if r[0]==item["day"]]!=item.get("changes",[]):
+                    raise ValueError("restSheet")
+            progress("已核對 Excel 與休息異動表")
         if not path:
             text = "找不到當月 Excel 名冊，未執行。"
         else:
@@ -701,7 +704,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.14.2201"
+WORKER_VERSION = "2026.12.15.0043"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
