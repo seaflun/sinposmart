@@ -469,7 +469,7 @@ def save_person(driver, db, year, month, plan, changes, check, *, direct=False, 
     db.commit()
 
 
-def run_team(auth, path, year, month, correction, approved, status, check, ledger, protected=None):
+def run_team(auth, path, year, month, correction, approved, status, check, ledger, protected=None, verified=None):
     """A preview never submits. A confirmed run can only perform the exact reviewed changes."""
     check()
     status("核對名冊與來源月份…")
@@ -546,6 +546,8 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 dates = "、".join(str(c.day) for c in changes)
                 lines.append(f"{no} 番 {name}　{dates} 日 · {type(exc).__name__} · 登打或回查未確認，已停止。可能部分寫入，請重查，勿重送。")
                 break
+            if correction=="rest" and verified is not None:
+                verified.extend([no,c.day] for c in changes)
             completed += 1
             lines.append(f"{no} 番 {name}　已回查 {len(changes)} 日")
         heading = (f"預計登打 {len(preview)} 人，共 {sum(map(len, preview.values()))} 人日" if approved is None
@@ -654,7 +656,7 @@ def remove_one(driver, main, year, month, item, status, check):
     return True
 
 
-def run_cleanup(auth, path, year, month, approved, status, check):
+def run_cleanup(auth, path, year, month, approved, status, check, verified=None):
     import secrets
     members = cleanup_members(path, year, month)
     check()
@@ -715,6 +717,8 @@ def run_cleanup(auth, path, year, month, approved, status, check):
             except Exception:
                 lines.append(f"{label}　未確認，請勿重送。其餘 {len(approved)-index-1} 筆未執行。")
                 break
+            if done and verified is not None:
+                verified.append([item.no,item.day])
             lines.append(label + ("　已回查，休息已刪、輪休及停休保留" if done else "　資料變動，跳過"))
         return {}, "\n".join(lines)
     finally:

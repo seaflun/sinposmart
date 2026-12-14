@@ -489,6 +489,8 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
     extra = {}
     try:
         direct = task["mode"] in ("rest","rotation")
+        if direct:
+            extra["verified"] = []
         if direct and (preview or not task.get("review") or not task.get("nasBook")):
             raise ValueError("invalid")
         if not direct and not preview and (not prior or time.monotonic()-prior[0] > 1200):
@@ -527,7 +529,8 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                     if not ids or len(ids) != len(set(ids)):
                         raise ValueError
                     approved = [prior[1][token] for token in ids]
-                changes, text = run_cleanup(auth[task["leader"]], path, year, month, approved, progress, check)
+                changes, text = run_cleanup(auth[task["leader"]], path, year, month, approved, progress, check,
+                                            verified=extra.get("verified"))
                 if preview:
                     extra["choices"] = {token:item.label() for token,item in changes.items()}
             else:
@@ -552,7 +555,7 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                     raise ValueError
                 changes, text = run_team(auth[task["leader"]], path, year, month,
                                          "rest" if direct else "manual" if manual else task["mode"]=="correct",
-                                         approved, progress, check, ledger, **({"protected":task["protected"]}
+                                         approved, progress, check, ledger, verified=extra.get("verified"), **({"protected":task["protected"]}
                                          if "protected" in task else {}))
                 if manual and preview:
                     import secrets
@@ -708,7 +711,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.15.0140"
+WORKER_VERSION = "2026.12.15.0153"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

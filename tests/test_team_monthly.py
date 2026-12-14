@@ -373,6 +373,19 @@ class TestTeam(unittest.TestCase):
             self.assertIn("勿重送", run(preview)[1])
             write.assert_called_once()
 
+    def test_verified_correction_receipt(self):
+        from qt_app import overtime_dialog as q
+        import hashlib
+        task=dict(action="confirm",mode="rest",leader="乙",month="115-12",job="j",lease="a",
+                  nasBook=True,digest=hashlib.sha256(b"book").hexdigest(),review=[dict(no=2,name="甲",day=d) for d in (1,2)])
+        replies=[]
+        def partial(*args,**kw):
+            kw["verified"].append([2,1])
+            raise TimeoutError
+        with patch.object(q,"receive_book",return_value=b"book"),patch.object(team,"run_team",side_effect=partial):
+            q.run_web_team(replies.append,task,{"乙":("x","y")},lambda:False)
+        self.assertEqual(replies[-1]["verified"],[[2,1]])
+
     def test_manual_selected_days_only(self):
         from qt_app import overtime_dialog as q
         from types import SimpleNamespace
