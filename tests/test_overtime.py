@@ -1046,6 +1046,9 @@ query_main(sys.argv[3])
         from app_core.overtime_browser import parse_base
         from qt_app.overtime_dialog import restore_person, snapshot
         from app_core.overtime import defaults
+        for raw,base in [("168",168),("0",0),("",None),("160天",None)]:
+            person, = parse_base([(["新坡分隊","隊員","甲","12","24","29","193",raw],["休2"]*31),([],[""]*31)],31)
+            self.assertEqual(restore_person(snapshot(person,12,defaults(115))).basic_hours,base)
         for hours,expected in [(["104","265"],(104,265)),(["0",""],(0,None)),([], (None,None))]:
             p, = parse_base([(["新坡分隊","隊員","甲","12","24"]+hours,[""]*31),([],[""]*31)],31)
             restored=restore_person(snapshot(p,12,defaults(115)))
@@ -1071,6 +1074,11 @@ query_main(sys.argv[3])
             html = row("乙")*6+upper+lower+row("乙")*18
             with self.assertRaises(ValueError):
                 parse_base(read(html,None),31)
+            header="<tr><td>基本<br>工時</td><td>168</td></tr>"
+            totals="<td>29</td><td>193</td></tr>"
+            sample=header+upper.replace("</tr>",totals)+lower
+            self.assertEqual(parse_base(read(sample),31)[0].basic_hours,168)
+            self.assertIsNone(parse_base(read(header.replace("168","176")+sample),31)[0].basic_hours)
             person, = parse_base(read(html),31)
             self.assertEqual((person.name,len(person.lower)),("甲",31))
             for bad in (upper+row("乙")+lower, upper+lower+upper+lower, row("甲")+lower, upper):

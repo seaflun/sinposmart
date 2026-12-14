@@ -162,6 +162,15 @@ BASE_ROWS_SCRIPT = r"""
     const target=arguments[0];
     const visible=r=>r && r.tagName==='TR' && r.offsetWidth && !r.querySelector('table');
     let rows=Array.from(document.querySelectorAll('tr')).filter(visible);
+    const bases=new Set();
+    for(const row of rows){
+      for(const cell of row.cells){
+        if(cell.innerText.replace(/\s/g,"")!=="基本工時")continue;
+        const next=cell.nextElementSibling;
+        const value=(next?.querySelector('input[type=text]')?.value||next?.innerText||"").trim();
+        if(/^\d{1,3}$/.test(value))bases.add(value);
+      }
+    }
     if(target){
       // A personal page shows single rows for peers. Never pair by global row parity.
       const compact=e=>e?.innerText.replace(/\s/g,'');
@@ -190,6 +199,7 @@ BASE_ROWS_SCRIPT = r"""
           meta.push((input?.value||cell?.innerText||'').trim());
         }
       }
+      if(meta.length===7)meta.push(bases.size===1?[...bases][0]:"");
       return [meta,days.map(e=>e.value.trim())];
     });
 """
@@ -208,6 +218,8 @@ def parse_base(rows, days):
                 and re.search(r"[\u3400-\u9fff\U00020000-\U000323af]", name)):
             raise ValueError("基準表姓名欄異常")
         p = Person(name, meta[1], top, lower)
+        if len(meta)>7 and re.fullmatch(r"[0-9]{1,3}",meta[7]) and int(meta[7])<=744:
+            p.basic_hours = int(meta[7])
         p.workdays = int(meta[3]) if meta[3].isdigit() else None
         p.rest_total = int(meta[4]) if meta[4].isdigit() else None
         for key,value in zip(("overtime_hours","duty_hours"),meta[5:7]):

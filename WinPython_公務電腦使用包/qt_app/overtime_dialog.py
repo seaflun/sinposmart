@@ -28,8 +28,8 @@ def personal(*args, **options):
 
 
 def restore_person(raw):
-    values = {f.name: raw[f.name] for f in fields(Person) if f.name not in ("rest_sheet","hourly_leave","duty_slots","public_leave","notices","duty_hours","overtime_hours")}
-    for key in ("duty_hours","overtime_hours"):
+    values = {f.name: raw[f.name] for f in fields(Person) if f.name not in ("rest_sheet","hourly_leave","duty_slots","public_leave","notices","duty_hours","overtime_hours","basic_hours")}
+    for key in ("duty_hours","overtime_hours","basic_hours"):
         values[key] = raw.get(key)
     values["rest_sheet"] = raw.get("rest_sheet",[])
     values["public_leave"] = raw.get("public_leave", {})
@@ -273,6 +273,7 @@ def process(task, auth, root, workbook, progress, cancelled):
                     p.plan[day] = current.plan[day]
                 p.workdays,p.rest_total = current.workdays,current.rest_total
                 p.duty_hours,p.overtime_hours = current.duty_hours,current.overtime_hours
+                p.basic_hours = current.basic_hours
             progress(("finish",0,0,""))
             return dict(month=task["month"],queried=queried,rule=rule,
                         people=[snapshot(p,month,rule) for p in people])
@@ -678,7 +679,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.14.1156"
+WORKER_VERSION = "2026.12.14.1824"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
