@@ -1,4 +1,4 @@
-"""Read-only duty and personal attendance adapters for the duty desktop."""
+"""Duty and attendance queries with explicit team-only stop-hours synchronization."""
 import calendar
 import ctypes
 from ctypes import wintypes
@@ -333,11 +333,108 @@ def table_rows(driver):
     """)
 
 
-def query_statistics(driver, people, year, month, *, only_selected=False):
+def stats_range(year, month, today=None):
+    from datetime import timezone
+    today = today or datetime.now(timezone(timedelta(hours=8))).date()
+    first = today.replace(day=1)
+    end = today if (year+1911,month)==(today.year,today.month) else first-timedelta(days=1)
+    if (year+1911,month)!=(end.year,end.month) or (end!=today and today.day>5):
+        return None
+    return f"{year:03}{month:02}01",f"{year:03}{month:02}{end.day:02}"
+
+
+def sync_statistics(driver, dates, cancelled):
+    """Submit once. A matching period prompt alone is not proof of success."""
+    from selenium.common.exceptions import NoAlertPresentException, TimeoutException
+    if cancelled():
+        raise InterruptedError
+    # Never click a calendar field. Locate the two visible inputs beside the sync control.
+    button = driver.execute_script(r"""
+        const visible=e=>e.getClientRects().length && !e.disabled && getComputedStyle(e).visibility!=='hidden';
+        const buttons=Array.from(document.querySelectorAll('input[type=button],input[type=submit],button,a'))
+          .filter(e=>visible(e)&&(e.innerText||e.value||'').replace(/\s/g,'')==='資料同步');
+        if(buttons.length!==1 || !document.body.innerText.includes('人員停休統計表'))return null;
+        const btn=buttons[0];
+        for(let root=btn.parentElement;root;root=root.parentElement){
+          if(!root.innerText.replace(/\s/g,'').includes('更新人員停補休時數'))continue;
+          const fields=Array.from(root.querySelectorAll('input')).filter(e=>visible(e)&&['text','tel','number'].includes(e.type));
+          if(fields.length!==2)return null;
+          for(let i=0;i<2;i++){
+            const el=fields[i];
+            el.value=arguments[i];
+            el.dispatchEvent(new Event('input',{bubbles:true}));
+            el.dispatchEvent(new Event('change',{bubbles:true}));
+          }
+          return fields.every((el,i)=>el.isConnected&&el.value===arguments[i])?btn:null;
+        }
+        return null;
+    """,*dates)
+    if not button:
+        return "unavailable"
+    if cancelled():
+        raise InterruptedError
+    def display(d):
+        return d[:3]+"/"+d[3:5]+"/"+d[5:]
+    period = "同步期間:"+display(dates[0])+"~"+display(dates[1])
+    def reply(browser):
+        try:
+            return browser.switch_to.alert
+        except NoAlertPresentException:
+            return False
+    success = r"return /(^|\n)\s*(資料)?同步(成功|完成)[!！。]?\s*($|\n)/.test(document.body.innerText)"
+    already_shown = driver.execute_script(success)
+    accepted = False
+    try:
+        button.click()
+        alert = WebDriverWait(driver,8,0.2).until(reply)
+        message = re.sub(r"\s+","",alert.text).replace("：",":").replace("～","~")
+        if message!=period or cancelled():
+            alert.dismiss()
+            if cancelled():
+                raise InterruptedError
+            return "mismatch"
+        alert.accept()
+        accepted = True
+        def finished(browser):
+            result = reply(browser)
+            if result:
+                text = result.text.strip()
+                if re.fullmatch(r"(?:資料)?同步(?:完成|成功)[!！。]?",text):
+                    result.accept()
+                    return "confirmed"
+                result.dismiss()
+                return "unknown"
+            return "confirmed" if not already_shown and browser.execute_script(success) else False
+        return WebDriverWait(driver,5,0.25).until(finished)
+    except TimeoutException:
+        return "submitted" if accepted else "unknown"
+
+
+def query_statistics(driver, people, year, month, *, only_selected=False, sync=None, cancelled=None):
     from duty_rehearsal import open_ap
     open_ap(driver, "wap119.RPS105102")
     wait = WebDriverWait(driver, 20)
     wait.until(lambda b: "人員停休統計表" in b.find_element(By.TAG_NAME, "body").text)
+    if sync is not None and not only_selected:
+        dates = stats_range(year,month)
+        if not dates:
+            sync["state"] = "outside"
+        elif urlsplit(driver.current_url).scheme=="https" and urlsplit(driver.current_url).hostname=="dutymgt.tyfd.gov.tw":
+            sync.update(start=dates[0],end=dates[1],state="unknown")
+            try:
+                sync["state"] = sync_statistics(driver,dates,cancelled)
+            except InterruptedError:
+                raise
+            except Exception:
+                # Never repeat a sync after an ambiguous response.
+                sync["state"] = "unknown"
+            if cancelled():
+                raise InterruptedError
+            # A fresh GET avoids resubmitting a POST or reading a stale table.
+            open_ap(driver,"wap119.RPS105102")
+            wait.until(lambda b: "人員停休統計表" in b.find_element(By.TAG_NAME,"body").text)
+    if cancelled and cancelled():
+        raise InterruptedError
     for wanted in (str(year), f"{month:02}"):
         choices = [Select(e) for e in driver.find_elements(By.TAG_NAME, "select") if e.is_displayed()]
         matches = [s for s in choices if wanted in [o.text.strip() for o in s.options]]
@@ -420,7 +517,7 @@ def base_failure(driver, selected, stage):
     return BaseReadError(stage)
 
 
-def collect(year, month, credentials, path, progress, cancelled, selected=None, *, include_stats=False):
+def collect(year, month, credentials, path, progress, cancelled, selected=None, *, include_stats=False, sync=None):
     import rest_time_automation as rt
     from duty_rehearsal import login
     progress("啟動背景瀏覽器")
@@ -537,7 +634,10 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None, 
                 people[0].warnings.append(notice)
         progress("比對人員停休統計表")
         try:
-            query_statistics(driver, people, year, month, only_selected=include_stats)
+            query_statistics(driver, people, year, month, only_selected=include_stats,
+                             sync=sync if selected is None else None,cancelled=cancelled)
+        except InterruptedError:
+            raise
         except Exception as exc:
             known = {"查無統計列", "未確認統計欄位", "統計年月選單不明", "統計人員無法對應", "統計範圍錯誤"}
             reason = str(exc) if str(exc) in known else "請核對本人單"

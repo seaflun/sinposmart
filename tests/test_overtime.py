@@ -7,6 +7,73 @@ from app_core.overtime import audit, defaults, Person, classify
 
 
 class TestOvertime(unittest.TestCase):
+    def test_stats_sync_range(self):
+        from app_core.overtime_browser import stats_range
+        from datetime import date
+        self.assertEqual(stats_range(115,12,date(2026,12,14)),("1151201","1151214"))
+        self.assertEqual(stats_range(115,12,date(2027,1,5)),("1151201","1151231"))
+        self.assertEqual(stats_range(117,2,date(2028,3,1)),("1170201","1170229"))
+        self.assertIsNone(stats_range(115,12,date(2027,1,6)))
+        self.assertIsNone(stats_range(116,1,date(2026,12,14)))
+
+    @unittest.skipUnless(__import__("os").environ.get("SINPOSMART_FORM_TEST_CHROMEDRIVER"),"需本機 ChromeDriver")
+    def test_stats_sync_dialog(self):
+        import os
+        from urllib.parse import quote
+        from selenium import webdriver
+        from selenium.webdriver.chrome.service import Service
+        from app_core.overtime_browser import sync_statistics
+        opts=webdriver.ChromeOptions()
+        opts.add_argument("--headless=new")
+        driver=webdriver.Chrome(service=Service(os.environ["SINPOSMART_FORM_TEST_CHROMEDRIVER"]),options=opts)
+        self.addCleanup(driver.quit)
+        html="""<meta charset="utf-8"><h1>人員停休統計表</h1>
+          <div>更新人員停補休時數(選擇同步日期)：
+          <input id="start" readonly onclick="window.open('about:blank')">～
+          <input id="end" maxlength="7">
+          <button onclick="window.n++;if(confirm('同步期間:115/12/01~115/12/14'))document.querySelector('p').textContent='同步完成'">資料同步</button>
+          </div><p></p><script>window.n=0</script>"""
+        def test(page,cancel=False):
+            driver.get("data:text/html;charset=utf-8,"+quote(page))
+            return sync_statistics(driver,("1151201","1151214"),lambda:cancel)
+        self.assertEqual(test(html),"confirmed")
+        self.assertEqual(driver.execute_script("return [start.value,end.value,n]"),["1151201","1151214",1])
+        self.assertEqual(len(driver.window_handles),1)
+        self.assertEqual(test(html.replace("同步完成","處理中")),"submitted")
+        self.assertEqual(driver.execute_script("return n"),1)
+        self.assertEqual(test(html.replace("12/14","12/13")),"mismatch")
+        self.assertEqual(driver.execute_script("return [document.querySelector('p').textContent,n]"),["",1])
+        self.assertEqual(test(html.replace("～","<input>～")),"unavailable")
+        self.assertEqual(driver.execute_script("return n"),0)
+        with self.assertRaises(InterruptedError):
+            test(html,True)
+        self.assertEqual(driver.execute_script("return n"),0)
+
+    def test_stats_sync_requeries_and_personal_is_read_only(self):
+        from unittest.mock import Mock,patch
+        from app_core import overtime_browser as app
+        driver=Mock(current_url="https://dutymgt.tyfd.gov.tw/tyfd119/")
+        driver.find_element.return_value.text="人員停休統計表 查詢完成"
+        query=Mock()
+        query.get_attribute.return_value="查詢"
+        driver.find_elements.side_effect=lambda by,selector:[Mock(key=1),Mock(key=2)] if selector=="select" else [query]
+        def select(i):
+            return Mock(options=[Mock(text="115" if i.key==1 else "12")])
+        p=Person("甲","隊員",[],[])
+        rows=[["申請日期","單位","職稱","姓名","停休時數","報支時數"],["115/12/14","新坡分隊","隊員","甲","2","1"]]
+        with patch("duty_rehearsal.open_ap") as opened,patch.object(app,"Select",side_effect=select),patch.object(
+                app,"stats_range",return_value=("1151201","1151214")),patch.object(
+                app,"table_rows",return_value=rows),patch.object(app,"sync_statistics",side_effect=TimeoutError) as submit:
+            sync={}
+            app.query_statistics(driver,[p],115,12,sync=sync,cancelled=lambda:False)
+            self.assertEqual(sync["state"],"unknown")
+            self.assertEqual(opened.call_count,2)
+            self.assertEqual(p.stats,{14:[(2,1)]})
+            app.query_statistics(driver,[p],115,12,only_selected=True,sync=sync)
+            app.query_statistics(driver,[p],115,12)
+            submit.assert_called_once()
+            self.assertEqual(query.click.call_count,3)
+
     def test_staff_identity(self):
         from qt_app.overtime_dialog import identity_map, same_person, bind_task
         key = b"x"*32

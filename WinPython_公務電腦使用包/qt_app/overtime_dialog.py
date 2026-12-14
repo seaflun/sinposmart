@@ -165,6 +165,7 @@ def process(task, auth, root, workbook, progress, cancelled):
     rule.update({key: saved[key] for key in rule if key in saved})
     action = task["action"]
     queried = old.get("queried")
+    sync = None
     if action=="signed":
         from app_core.overtime_browser import supplement_signed_hours
         index,day = task["index"], task["day"]
@@ -280,7 +281,10 @@ def process(task, auth, root, workbook, progress, cancelled):
             progress(("finish",0,0,""))
             return dict(month=task["month"],queried=queried,rule=rule,
                         people=[snapshot(p,month,rule) for p in people])
-        people = collect(year, month, auth[task["leader"]], path, progress, cancelled)
+        if task.get("syncStats") is True and not task.get("targets"):
+            sync = {"state":"unavailable"}
+        people = collect(year, month, auth[task["leader"]], path, progress, cancelled,
+                         **({"sync":sync} if sync is not None else {}))
         if not people or cancelled():
             raise InterruptedError
         queried = datetime.now().isoformat(timespec="seconds")
@@ -432,6 +436,8 @@ def process(task, auth, root, workbook, progress, cancelled):
         progress(("finish",0,0,""))
     result = dict(month=task["month"], queried=queried, rule=rule,
                   people=[snapshot(p, month, rule) for p in people])
+    if sync is not None:
+        result["statsSync"] = sync
     if task.get("readCalendar") and task["action"]=="query":
         from app_core.overtime_browser import read_red_days
         try:
@@ -695,7 +701,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.14.1911"
+WORKER_VERSION = "2026.12.14.2201"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
