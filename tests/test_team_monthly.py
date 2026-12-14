@@ -18,6 +18,31 @@ class TestTeam(unittest.TestCase):
         self.assertFalse(team.month_safe([item],pair,115,12,date(2027,1,1)))
         self.assertFalse(team.month_safe([dict(item,total=25)],pair,115,12,date(2026,12,15)))
 
+    def test_settlement_clock_and_stale_review(self):
+        from datetime import datetime
+        before=datetime(2027,1,1,7,59)
+        after=datetime(2027,1,1,8)
+        pair=("隊員",[],[],11,24)
+        item=dict(old=2,hours=[],floor=24,total=24,workdays=11,
+                  changes=[[1,[30,31],"missed","救護","2026-12-02",""]])
+        self.assertTrue(team.month_safe([item],pair,115,12,before))
+        self.assertFalse(team.month_safe([item],pair,115,12,after))
+        item.update(old=0,hours=[30,31],restore=True)
+        self.assertFalse(team.month_safe([item],pair,115,12,before))
+        self.assertTrue(team.month_safe([item],pair,115,12,after))
+
+    def test_restore_closed_calendar(self):
+        src=rt.RestEntry(1,2,6,2,8)
+        plan=(1,"甲","隊員",{1:""},{1:[src]})
+        for old in (0,1):
+            item=dict(day=1,role="隊員",top=f"休{old}",lower="",old=old,hours=[30,31],original=[30,31],
+                      restore=True,changes=[[1,list(range(30+old,32)),"missed","火警","2026-12-02",""]])
+            pair=("隊員",[item["top"]],[""])
+            rows=[rt.RestPopupRow(rt.RestEntry(1,2,6,2,6+old),old,Mock())]
+            self.assertEqual(team.calendar_change(plan,pair,rows,item).entries,(src,))
+            item["hours"]=[30]
+            self.assertIsNone(team.calendar_change(plan,pair,rows,item))
+
     def test_calendar_shortening(self):
         src=rt.RestEntry(1,2,6,2,8)
         plan=(1,"甲","隊員",{1:""},{1:[src]})

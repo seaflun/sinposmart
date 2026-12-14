@@ -225,7 +225,13 @@ def compare(plan, pair, actual, saved, correction, protected=()):
 
 def month_safe(items,pair,year=None,month=None,today=None):
     from datetime import datetime, timedelta, timezone
-    today = today or datetime.now(timezone(timedelta(hours=8))).date()
+    today = today or datetime.now(timezone(timedelta(hours=8)))
+    if isinstance(today,datetime):
+        today = (today-timedelta(hours=8)).date()
+    closed = year is not None and month is not None and (year,month)<(today.year-1911,today.month)
+    for item in items:
+        if any(r[2]=="missed" and not r[5] for r in item.get("changes",[])) and bool(item.get("restore"))!=closed:
+            return False
     open_month = (year,month)==(today.year-1911,today.month)
     cuts = [item for item in items if item["old"]>len(item["hours"])]
     if not cuts:
@@ -239,32 +245,43 @@ def month_safe(items,pair,year=None,month=None,today=None):
 
 
 def calendar_change(plan,pair,rows,item):
-    """Rebuild a reviewed subtraction from the exact duty-day slots."""
+    """Rebuild a reviewed cut or restoration from the exact duty-day slots."""
     d = item["day"]
     if (not pair or pair[0]!=item["role"] or compact(pair[1][d-1])!=item["top"]
-            or compact(pair[2][d-1]) or item["lower"] or not re.fullmatch(r"(休[1-9]\d*)+",item["top"])):
+            or compact(pair[2][d-1]) or item["lower"] or not re.fullmatch(r"休0|(休[1-9]\d*)+",item["top"])):
         return
     def slots(entries):
         return sorted(h for e in entries for h in range(rt.duty_relative_hour(e.start_hour),
                                                        rt.duty_relative_hour(e.start_hour)+e.hours))
     prior = tuple(r.key for r in rows if r.entry.duty_day==d)
     original = slots(plan[4].get(d,()))
-    if (not prior or any(not ok or e.hours!=h or h<=0 for e,h,ok in prior)
-            or slots([e for e,_,_ in prior])!=original or original!=item["original"]
-            or item["old"]!=len(original) or len(set(original))!=len(original)
-            or sum(map(int,re.findall(r"\d+",item["top"])))!=len(original)):
+    restore = item.get("restore",False)
+    if (not prior or any(not ok or e.hours!=h or h<0 for e,h,ok in prior)
+            or original!=item["original"] or len(set(original))!=len(original)
+            or sum(map(int,re.findall(r"\d+",item["top"])))!=item["old"]):
         return
     seen,cut = set(),set()
-    for day,span,kind,*_ in item["changes"]:
+    for day,span,kind,_,_,dest in item["changes"]:
         if day!=d or seen.intersection(span) or not set(span)<=set(original):
             return
         seen.update(span)
-        if kind in ("missed","return"):
+        if restore:
+            if kind!="away" and not (kind=="missed" and not dest):
+                return
             cut.update(span)
-    target = sorted(set(original)-cut)
-    if not cut or target!=item["hours"]:
+        elif kind in ("missed","return"):
+            cut.update(span)
+    reduced = sorted(set(original)-cut)
+    expected,target = (reduced,original) if restore else (original,reduced)
+    if (not cut or target!=item["hours"] or item["old"]!=len(expected)
+            or slots([e for e,_,_ in prior])!=expected):
         return
-    if target:
+    if any(h==0 for _,h,_ in prior) and (not restore or len(prior)!=1 or item["top"]!="休0"
+            or rt.duty_relative_hour(prior[0][0].start_hour) not in original):
+        return
+    if restore:
+        entries = plan[4][d]
+    elif target:
         entries = rt.group_rest_entries({d:[(h%24,(h+1)%24) for h in target]},len(plan[3]))
     else:
         # A cancelled rest is a real zero-hour row, never an empty date.
