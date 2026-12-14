@@ -189,6 +189,45 @@ class TestOvertime(unittest.TestCase):
         p.moves[0][2]=3
         self.assertIn("無效",audit(p,defaults(116))[0])
 
+    def test_calendar_changes(self):
+        from app_core.overtime_browser import read_changes
+        from unittest.mock import patch
+        import openpyxl
+        book=openpyxl.Workbook()
+        for year in [115,116]:
+            sheet=book.create_sheet(f"{year}年")
+            sheet.append(["","姓名","未休日期","未休時段","時數","原因","補回日期","補回時段"])
+        book["115年"].append(["","甲","12/01","06-08",2,"火警","12/02","05-07"])
+        book["115年"].append(["","甲","12/01","08-09",1,"救護","12/03","05-06"])
+        book["115年"].append(["","甲","11/26","16-18",2,"訓練","12/01","04-06"])
+        book["116年"].append(["","甲","01/01","06-08",2,"勤務","01/03","06-08"])
+        def query(month):
+            p=Person("甲","隊員",[],[])
+            with patch("app_core.overtime_browser.export_book",return_value=(book,"id")):
+                read_changes("id",[p],115,month)
+            return p
+        november=query(11)
+        self.assertEqual(november.rest_changes[0][:3],[30,[30,31],"away"])
+        self.assertEqual(november.rest_sheet,[[26,2,"訓練",30]])
+        p=query(12)
+        self.assertEqual(p.rest_sheet,[[1,1,"救護",2]])
+        self.assertEqual([r[:3] for r in p.rest_changes],[[1,[29,30],"return"],[1,[8],"missed"],
+            [2,[29],"paid"],[31,[30,31],"away"]])
+
+    def test_duty_boundary_and_carried_credit(self):
+        from app_core.overtime_browser import calendar_span
+        from app_core.overtime import rest_days
+        from datetime import date
+        civil = date(2026,12,1)
+        self.assertEqual(calendar_span(civil,"06-08"),(date(2026,11,30),[30,31]))
+        self.assertEqual(calendar_span(civil,"08-10"),(civil,[8,9]))
+        self.assertEqual(calendar_span(civil,"23-01"),(civil,[23,24]))
+        with self.assertRaises(ValueError):
+            calendar_span(civil,"07-09")
+        p=Person("甲","隊員",["休3"],[""],plan={1:3})
+        p.rest_changes=[[1,[29],"return","救護","2026-11-27","2026-12-02"]]
+        self.assertEqual(rest_days(p,defaults(115))[1].get(1,0),0)
+
     def test_changes_by_year(self):
         from app_core.overtime_browser import read_changes
         from unittest.mock import patch

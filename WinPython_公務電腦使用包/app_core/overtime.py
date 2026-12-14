@@ -19,6 +19,7 @@ class Person:
     warnings: list = field(default_factory=list)
     workdays: int | None = None
     rest_total: int | None = None
+    rest_changes: list = field(default_factory=list)
     rest_sheet: list = field(default_factory=list)
     hourly_leave: dict = field(default_factory=dict)
     duty_slots: dict = field(default_factory=dict)
@@ -141,7 +142,9 @@ def rest_days(p, rule):
         elif "休0" in cell:
             notes[d] = "含取消時段，須核對原排"
         if val > duty and plan is not None:
-            capacity[d] = max(0, min(val, plan) - duty)
+            # A prior month's repayment must never fund another transfer.
+            carried = sum(len(r[1]) for r in p.rest_changes if r[0]==d and r[2]=="return")
+            capacity[d] = max(0, min(val, plan-carried) - duty)
         if plan is None:
             notes[d] = "無 Excel 原排"
         elif plan != val:

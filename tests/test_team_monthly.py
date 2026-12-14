@@ -10,6 +10,55 @@ import rest_time_automation as rt
 
 
 class TestTeam(unittest.TestCase):
+    def test_calendar_shortening(self):
+        src=rt.RestEntry(1,2,6,2,8)
+        plan=(1,"甲","隊員",{1:""},{1:[src]})
+        item=dict(day=1,role="隊員",top="休2",lower="",old=2,hours=[],original=[30,31],
+                  changes=[[1,[30,31],"missed","火警","2026-12-02","2026-12-05"]])
+        def check():
+            return team.calendar_change(plan,("隊員",["休2"],[""]),[rt.RestPopupRow(src,2,Mock())],item)
+        self.assertEqual(check().entries[0].hours,0)
+        item["hours"]=[31]
+        self.assertIsNone(check())
+
+    def test_calendar_preserves_unaffected_segment_and_verifies(self):
+        keep = rt.RestPopupRow(rt.RestEntry(2,2,12,2,14),2,Mock())
+        extra = rt.RestPopupRow(rt.RestEntry(2,2,18,2,20),2,Mock())
+        plan = (15,"甲","隊員",{1:"",2:""},{2:[keep.entry,extra.entry]})
+        pair = ("隊員",["","休4"],["",""],10,24)
+        item = dict(day=2,role="隊員",top="休4",lower="",old=4,hours=[12,13],original=[12,13,18,19],
+                    changes=[[2,[18,19],"return","救護","2026-11-27","2026-12-02"]],
+                    total=24,workdays=10,floor=22)
+        rows = [extra,keep]
+        change = team.calendar_change(plan,pair,rows,item)
+        self.assertEqual(change.entries,(keep.entry,))
+        self.assertFalse(team.month_safe([item,item],pair))
+        table = [["","休息","2","","","",""] for _ in rows]
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            for name in ("close_current_popup","select_base_month","wait_for_alert_if_any"):
+                stack.enter_context(patch.object(rt,name))
+            stack.enter_context(patch("app_core.overtime_browser.table_rows",return_value=table))
+            stack.enter_context(patch.object(team,"page_rows",return_value={"甲":pair}))
+            stack.enter_context(patch.object(team,"popup",side_effect=[rows,[keep]]))
+            stack.enter_context(patch.object(rt,"wait_for_rest_popup",return_value=[keep]))
+            edit = stack.enter_context(patch.object(team,"edit_single_rest"))
+            team.save_person(Mock(),Mock(),115,12,plan,[change],lambda:None,direct=True,review=[item])
+            extra.delete_button.click.assert_called_once()
+            keep.delete_button.click.assert_not_called()
+            edit.assert_not_called()
+
+    def test_stale_calendar_stops_before_browser(self):
+        from qt_app import overtime_dialog as q
+        task=dict(action="confirm",mode="rest",leader="乙",month="115-12",job="test",
+                  lease="a",nasBook=True,restSheet="x"*25,review=[
+                      dict(name="甲",day=1,role="隊員",changes=[[1,[29],"return","火警","2026-11-27","2026-12-02"]])])
+        replies=[]
+        with patch("app_core.overtime_browser.read_changes"),patch.object(q,"receive_book") as read:
+            q.run_web_team(replies.append,task,{},lambda:False)
+        read.assert_not_called()
+        self.assertIn("未登打",replies[-1]["text"])
+
     def test_receive_book(self):
         import hashlib, base64
         from qt_app.overtime_dialog import receive_book

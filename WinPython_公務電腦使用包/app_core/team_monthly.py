@@ -235,6 +235,44 @@ def month_safe(items,pair):
                and type(item.get("floor"))==int and after>=item["floor"] for item in cuts)
 
 
+def calendar_change(plan,pair,rows,item):
+    """Rebuild a reviewed subtraction from the exact duty-day slots."""
+    d = item["day"]
+    if (not pair or pair[0]!=item["role"] or compact(pair[1][d-1])!=item["top"]
+            or compact(pair[2][d-1]) or item["lower"] or not re.fullmatch(r"(休[1-9]\d*)+",item["top"])):
+        return
+    def slots(entries):
+        return sorted(h for e in entries for h in range(rt.duty_relative_hour(e.start_hour),
+                                                       rt.duty_relative_hour(e.start_hour)+e.hours))
+    prior = tuple(r.key for r in rows if r.entry.duty_day==d)
+    original = slots(plan[4].get(d,()))
+    if (not prior or any(not ok or e.hours!=h or h<=0 for e,h,ok in prior)
+            or slots([e for e,_,_ in prior])!=original or original!=item["original"]
+            or item["old"]!=len(original) or len(set(original))!=len(original)
+            or sum(map(int,re.findall(r"\d+",item["top"])))!=len(original)):
+        return
+    seen,cut = set(),set()
+    for day,span,kind,*_ in item["changes"]:
+        if day!=d or seen.intersection(span) or not set(span)<=set(original):
+            return
+        seen.update(span)
+        if kind in ("missed","return"):
+            cut.update(span)
+    target = sorted(set(original)-cut)
+    if not cut or target!=item["hours"]:
+        return
+    if target:
+        entries = rt.group_rest_entries({d:[(h%24,(h+1)%24) for h in target]},len(plan[3]))
+    else:
+        # A cancelled rest is a real zero-hour row, never an empty date.
+        first = prior[0][0]
+        hour = first.start_hour
+        entries = [rt.RestEntry(d,first.start_day,hour,first.start_day,hour)]
+    if slots(entries)!=target:
+        return
+    return Change(d,"calendar","",tuple(entries),prior,item["top"],"")
+
+
 def matches_review(change, item):
     if change.action not in ("manual","replace","shorten") or len(change.prior)!=1:
         return False
@@ -307,11 +345,16 @@ def save_person(driver, db, year, month, plan, changes, check, *, direct=False, 
         return
     check()
     current = page_rows(driver, year, month)[name]
-    if any(c.action=="shorten" for c in rest):
+    if any(c.action in ("shorten","calendar") for c in rest):
         if not direct or not review or not month_safe(review,current):
             raise ValueError("校正後月休息時數不足或已變更")
         if any(c.action=="shorten" and not any(i["day"]==c.day and matches_review(c,i) for i in review) for c in rest):
             raise ValueError("未確認休4調整")
+        for c in rest:
+            if c.action=="calendar" and not any(i["day"]==c.day and i.get("changes")
+                    and calendar_change(plan,current,[rt.RestPopupRow(e,h,None,ok) for e,h,ok in c.prior],i)==c
+                    for i in review):
+                raise ValueError("異動時段未確認")
     if any((compact(current[1][c.day-1]), compact(current[2][c.day-1])) != (c.top, c.lower) for c in rest):
         raise ValueError("休息來源變更")
     rows = popup(driver, name, year, month)
@@ -322,6 +365,40 @@ def save_person(driver, db, year, month, plan, changes, check, *, direct=False, 
         if tuple(r.key for r in today) != c.prior:
             raise ValueError("暫排已變更")
         receipt = key(year, month, name, c.day)
+        if c.action=="calendar":
+            from app_core.overtime_browser import table_rows
+            fresh = [r for r in table_rows(driver) if len(r)>=7 and r[2].isdigit() and int(r[2])==c.day]
+            if (len(fresh)!=len(today) or any(r[1]!="休息" or r[6].strip() for r in fresh)
+                    or any(r.delete_button is None for r in today)):
+                raise ValueError("異動事由或明細已變更")
+            db.execute("DELETE FROM provisional WHERE id=?", (receipt,))
+            db.commit()
+            pending = list(c.entries)
+            unchanged = {prior[0] for prior in c.prior if prior[0] in pending}
+            pending = [entry for entry in pending if entry not in unchanged]
+            for prior in c.prior:
+                if prior[0] in unchanged:
+                    continue
+                old, = [r for r in rows if r.key==prior]
+                check()
+                if pending:
+                    entry = pending.pop(0)
+                    edit_single_rest(driver,old,entry,check)
+                    expected.update([(entry,entry.hours,True)])
+                else:
+                    try:
+                        old.delete_button.click()
+                    except rt.UnexpectedAlertPresentException:
+                        pass
+                    rt.wait_for_alert_if_any(driver)
+                expected.subtract([prior])
+                rows = rt.wait_for_rest_popup(driver,year,month,+expected)
+            for entry in pending:
+                check()
+                rt.fill_and_insert_entry(driver,entry)
+                expected.update([(entry,entry.hours,True)])
+                rows = rt.wait_for_rest_popup(driver,year,month,+expected)
+            continue
         if c.action in ("replace","manual","shorten"):
             old, = today
             saved = saved_entries(db, year, month, name, c.day).get(c.day)
@@ -418,8 +495,13 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
             if correction=="rest" and approved is not None:
                 reviewed = approved[no,name]
                 chosen = {item["day"]:item for item in reviewed}
-                changes = tuple(c for c in changes if c.day in chosen and pair[0]==chosen[c.day]["role"]
+                changes = tuple(c for c in changes if c.day in chosen and not chosen[c.day].get("changes") and pair[0]==chosen[c.day]["role"]
                                 and matches_review(c,chosen[c.day]))
+                for item in reviewed:
+                    if item.get("changes"):
+                        candidate = calendar_change(plan,pair,rows,item)
+                        if candidate:
+                            changes += (candidate,)
                 if len(changes)!=len(chosen) or not month_safe(reviewed,pair):
                     lines.append(f"{no} 番　時段、假別或來源已變動，該員已跳過")
                     continue

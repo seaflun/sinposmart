@@ -28,9 +28,10 @@ def personal(*args, **options):
 
 
 def restore_person(raw):
-    values = {f.name: raw[f.name] for f in fields(Person) if f.name not in ("rest_sheet","hourly_leave","duty_slots","public_leave","notices","duty_hours","overtime_hours","basic_hours")}
+    values = {f.name: raw[f.name] for f in fields(Person) if f.name not in ("rest_changes","rest_sheet","hourly_leave","duty_slots","public_leave","notices","duty_hours","overtime_hours","basic_hours")}
     for key in ("duty_hours","overtime_hours","basic_hours"):
         values[key] = raw.get(key)
+    values["rest_changes"] = raw.get("rest_changes",[])
     values["rest_sheet"] = raw.get("rest_sheet",[])
     values["public_leave"] = raw.get("public_leave", {})
     values["notices"] = raw.get("notices", {})
@@ -211,6 +212,8 @@ def process(task, auth, root, workbook, progress, cancelled):
             raise ValueError("identity")
         fresh.moves = before.moves
         fresh.rest_sheet = before.rest_sheet
+        fresh.rest_changes = before.rest_changes
+        fresh.warnings.extend(w for w in before.warnings if w.startswith("休息異動表"))
         for day,value in enumerate(fresh.lower,1):
             if value!=before.lower[day-1]:
                 continue
@@ -480,6 +483,18 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
         if not direct and not preview and (not prior or time.monotonic()-prior[0] > 1200):
             raise ValueError
         year, month = map(int, task["month"].split("-"))
+        if direct and (task.get("restSheet") or any(i.get("changes") for i in task["review"])):
+            from app_core.overtime_browser import read_changes
+            progress("重新核對休息異動表")
+            members = {i["name"]:Person(i["name"],i["role"],[],[]) for i in task["review"]}
+            if not re.fullmatch(r"[\w-]{20,128}",task.get("restSheet","")):
+                raise ValueError("restSheet")
+            read_changes(task["restSheet"],list(members.values()),year,month)
+            for item in task["review"]:
+                p = members[item["name"]]
+                if p.warnings or [r for r in p.rest_changes if r[0]==item["day"]]!=item.get("changes",[]):
+                    raise ValueError("restSheet")
+            progress("核對 Excel 勤務表")
         path = receive_book(send, task) if task.get("nasBook") else (workbook or fixed_workbook)(year, month)
         if task["mode"]=="manual" and not isinstance(path,bytes):
             raise ValueError("book")
@@ -537,6 +552,7 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
     except Exception as exc:
         text = (f"{stage} · 休息明細格式無法確認，本筆未執行。請回查先前項目。" if
                 str(exc)=="網站休息時間清單格式無法確認，已停止變更。" and stage.endswith("日輪休明細") else
+                "休息異動表已變更或讀取失敗，未登打。請更新全隊查核後重新預覽。" if stage=="重新核對休息異動表" and str(exc)!="book" else
                 "NAS 勤務表讀取失敗或已變動，請重新選檔並預覽。" if str(exc) == "book" else
                 f"{stage} · {type(exc).__name__} · " + ("預覽未完成，未登打。" if preview else
                 "作業中斷。請先回查已送出的資料，勿重送。"))
@@ -679,7 +695,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.14.1824"
+WORKER_VERSION = "2026.12.14.1911"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

@@ -1072,44 +1072,85 @@ def read_red_days(year, month):
         return calendar_days(response.read(131072).decode("utf-8-sig"),year,month)
 
 
+def calendar_span(date, period):
+    """Civil 00–08 belongs to the previous duty date, including Jan 1."""
+    span = re.fullmatch(r"(\d{1,2})(?::?00)?\s*[-/~～–至]\s*(\d{1,2})(?::?00)?",str(period).strip())
+    if not span:
+        raise ValueError
+    start,end = map(int,span.groups())
+    h = (end-start)%24
+    pos = start+24 if start<8 else start
+    if start>23 or end>24 or not h or pos+h>32:
+        raise ValueError
+    return date-timedelta(days=int(start<8)),list(range(pos,pos+h))
+
+
 def read_changes(key,people,year,month):
     book,_ = export_book(f"https://docs.google.com/spreadsheets/d/{key}/edit")
-    records = defaultdict(list)
+    records,changes = defaultdict(list),defaultdict(list)
+    def local(date):
+        return date is not None and (date.year,date.month)==(year+1911,month)
     try:
-        rows = book[f"{year}年"].iter_rows(max_col=5,values_only=True)
-        if next(rows)!=("日期","姓名","未休時段","原因","補回日期"):
+        if f"{year}年" not in book.sheetnames:
             raise ValueError
-        for i,(day,name,period,why,paid) in enumerate(rows,2):
-            if i>10000:
+        for tab in range(year-int(month==1),year+1+int(month==12)):
+            if f"{tab}年" not in book.sheetnames:
+                continue
+            rows = book[f"{tab}年"].iter_rows(max_col=12,values_only=True)
+            header = [str(c or "").strip() for c in next(rows,())]
+            label = "未休日期" if "未休日期" in header else "日期"
+            if any(header.count(c)!=1 for c in (label,"姓名","未休時段","原因","補回日期")):
                 raise ValueError
-            if not any((day,name,period,why,paid)):
-                continue
-            matches = [p for p in people if p.name=="".join(str(name).split())]
-            if len(matches)!=1:
-                continue
-            p = matches[0]
-            try:
-                start = change_date(day,year)
-                if (start.year,start.month)!=(year+1911,month):
+            for i,row in enumerate(rows,2):
+                if i>10000:
+                    raise ValueError
+                if "範例" in row or not any(row):
                     continue
-                dest = change_date(paid,year) if paid else None
-                span = re.fullmatch(r"(\d{1,2})(?::?00)?\s*[-~～–至]\s*(\d{1,2})(?::?00)?",str(period).strip())
-                reason = str(why or "").strip()
-                if not span or not reason or len(reason)>40 or not reason.isprintable():
-                    raise ValueError
-                a,b = map(int,span.groups())
-                if a>23 or b>24 or not (b-a)%24 or (dest and dest<=start):
-                    raise ValueError
-                if dest and (dest.month!=month or dest.year!=start.year):
-                    p.warnings.append(f"{start.day}日異動表跨月補回 {dest:%Y/%m/%d}，不抵當月缺額")
-                    dest = None
-                records[p.name].append([start.day,(b-a)%24,reason,dest.day if dest else 0])
-            except ValueError:
-                p.warnings.append(f"休息異動表第 {i} 列格式待核")
+                data = dict(zip(header,row))
+                matches = [p for p in people if p.name=="".join(str(data["姓名"]).split())]
+                if len(matches)!=1 or not data[label]:
+                    continue
+                p, = matches
+                try:
+                    civil = change_date(data[label],tab)
+                    start,slots = calendar_span(civil,data["未休時段"])
+                    paid = data["補回日期"]
+                    dest = change_date(paid,tab) if paid else None
+                    if dest and civil.month==12 and dest.month==1 and dest.year==civil.year and re.fullmatch(r"\d{1,2}[./-]\d{1,2}",str(paid)):
+                        dest = dest.replace(year=civil.year+1)
+                    end,returned = dest,[]
+                    if dest and data.get("補回時段"):
+                        end,returned = calendar_span(dest,data["補回時段"])
+                    if not local(start) and not local(end):
+                        continue
+                    why = str(data["原因"] or "").strip()
+                    if (not why or len(why)>40 or not why.isprintable() or (end and end<=start)
+                            or (returned and len(returned)!=len(slots))
+                            or (data.get("時數") not in (None,"") and float(data["時數"])!=len(slots))):
+                        raise ValueError
+                    if "補回時段" not in header:
+                        if local(start):
+                            records[p.name].append([start.day,len(slots),why,end.day if local(end) else 0])
+                            if end and not local(end):
+                                p.warnings.append(f"{start.day}日異動表跨月補回，缺補回時段待核")
+                        continue
+                    if bool(dest)!=bool(returned) or (not dest and data.get("補回時段")):
+                        raise ValueError
+                    evidence = [why,civil.isoformat(),dest.isoformat() if dest else ""]
+                    if local(start):
+                        cross = end and not local(end)
+                        changes[p.name].append([start.day,slots,"away" if cross else "missed",*evidence])
+                        if not cross:
+                            records[p.name].append([start.day,len(slots),why,end.day if end else 0])
+                    if local(end):
+                        changes[p.name].append([end.day,returned,"paid" if local(start) else "return",*evidence])
+                except (ValueError,TypeError,OverflowError):
+                    p.warnings.append(f"休息異動表{tab}年第 {i} 列日期、時段或時數待核")
     finally:
         book.close()
     for p in people:
         p.rest_sheet = records[p.name]
+        p.rest_changes = changes[p.name]
 
 
 def notice_rows(year, month):
