@@ -1,6 +1,6 @@
 """Automatic duty desk discovery and background processing for NAS overtime requests."""
 from dataclasses import asdict, fields
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import calendar
 import base64
@@ -29,9 +29,10 @@ def personal(*args, **options):
 
 
 def restore_person(raw):
-    values = {f.name: raw[f.name] for f in fields(Person) if f.name not in ("rest_changes","rest_sheet","hourly_leave","duty_slots","public_leave","notices","duty_hours","overtime_hours","basic_hours")}
+    values = {f.name: raw[f.name] for f in fields(Person) if f.name not in ("attendance_checked","rest_changes","rest_sheet","hourly_leave","duty_slots","public_leave","notices","duty_hours","overtime_hours","basic_hours")}
     for key in ("duty_hours","overtime_hours","basic_hours"):
         values[key] = raw.get(key)
+    values["attendance_checked"] = dict(raw.get("attendance_checked",{}))
     values["rest_changes"] = raw.get("rest_changes",[])
     values["rest_sheet"] = raw.get("rest_sheet",[])
     values["public_leave"] = raw.get("public_leave", {})
@@ -157,6 +158,60 @@ def bind_task(task, directory):
     task["_staff"] = directory
 
 
+def attendance_today():
+    return datetime.now(timezone(timedelta(hours=8))).date()
+
+
+def attendance_due(p,field,day,today):
+    if not getattr(p,field).get(day):
+        return True
+    try:
+        checked = date.fromisoformat(p.attendance_checked[f"{field}:{day}"])
+    except (KeyError,ValueError,TypeError):
+        return True
+    age = (today-checked).days
+    return age<0 or age>=7 or (age>0 and today.day in (1,calendar.monthrange(today.year,today.month)[1]))
+
+
+def reuse_attendance(before,fresh):
+    """Keep only the same person's unchanged daily entries. Rest edits are independent."""
+    def leave(p,d):
+        return (re.sub(r"休\s*\d+|\s+","",p.top[d-1]),"".join(p.lower[d-1].split()))
+    def stop(p,d):
+        detail = [tuple(row) for row in p.details.get(d,[]) if row and row[0]=="停休"]
+        return (tuple(tuple(r) for r in p.stats.get(d,[])),detail)
+    for field in ("public_leave","hourly_leave","approvals"):
+        for d,value in getattr(before,field).items():
+            if not 1<=d<=min(len(fresh.top),len(before.top)) or leave(before,d)!=leave(fresh,d):
+                continue
+            if field=="approvals" and stop(before,d)!=stop(fresh,d):
+                continue
+            getattr(fresh,field)[d]=value
+            key=f"{field}:{d}"
+            if key in before.attendance_checked:
+                fresh.attendance_checked[key]=before.attendance_checked[key]
+
+
+def rest_sheet_only(task,old,workbook,year,month,rule,progress,cancelled):
+    from app_core.overtime_browser import read_changes, read_schedule
+    if not task.get("nasBook") or not task.get("restSheet") or not old.get("people"):
+        raise ValueError("book")
+    people=[restore_person(raw) for raw in old["people"]]
+    roster=[Person(p.name,p.role,p.top,p.lower) for p in people]
+    progress(("sheet",0,0,""))
+    read_schedule(roster,workbook(year,month),year,month)
+    if cancelled():
+        raise InterruptedError
+    if any(not hasattr(p,"_rest_slots") for p in roster):
+        raise ValueError("book")
+    read_changes(task["restSheet"],roster,year,month,task.get("restEdges"),rule)
+    for p,source in zip(people,roster):
+        p.rest_changes,p.rest_sheet=source.rest_changes,source.rest_sheet
+        p.warnings=[w for w in p.warnings if not w.startswith("休息異動表")]+source.warnings
+    return dict(month=task["month"],queried=old["queried"],rule=rule,
+                people=[snapshot(p,month,rule) for p in people])
+
+
 def process(task, auth, root, workbook, progress, cancelled):
     year, month = map(int, task["month"].split("-"))
     old = task.get("previous") or {}
@@ -167,6 +222,8 @@ def process(task, auth, root, workbook, progress, cancelled):
     action = task["action"]
     queried = old.get("queried")
     sync = None
+    if action=="restSheet":
+        return rest_sheet_only(task,old,workbook,year,month,rule,progress,cancelled)
     if action in ("verify","duty") and old["people"][task["index"]].get("role")=="分隊長":
         raise ValueError("account")
     if action=="signed":
@@ -218,16 +275,11 @@ def process(task, auth, root, workbook, progress, cancelled):
         fresh.rest_sheet = before.rest_sheet
         fresh.rest_changes = before.rest_changes
         fresh.warnings.extend(w for w in before.warnings if w.startswith("休息異動表"))
+        reuse_attendance(before,fresh)
         for day,value in enumerate(fresh.lower,1):
             if value!=before.lower[day-1]:
                 continue
-            if day in before.public_leave:
-                fresh.public_leave[day] = before.public_leave[day]
             if fresh.top[day-1]==before.top[day-1]:
-                if day in before.hourly_leave:
-                    fresh.hourly_leave[day] = before.hourly_leave[day]
-                if day in before.approvals:
-                    fresh.approvals[day] = before.approvals[day]
                 if day in before.notices and json.dumps(fresh.details.get(day))==json.dumps(before.details.get(day)):
                     fresh.notices[day] = before.notices[day]
         people = list(old["people"])
@@ -300,13 +352,10 @@ def process(task, auth, root, workbook, progress, cancelled):
                 raise ValueError("identity")
             if raw and same_person(raw,p.name,p.number,directory):
                 previous = restore_person(raw)
+                reuse_attendance(previous,p)
                 if (previous.top, previous.lower, previous.plan) == (p.top, p.lower, p.plan):
                     p.moves = previous.moves
-                    p.approvals = previous.approvals
-                    p.public_leave = previous.public_leave
-                    if p.approvals:
-                        p.warnings.append("沿用上次本人單，必要時重新補查")
-                elif previous.moves or previous.approvals:
+                elif previous.moves:
                     p.warnings.append("原始資料變更，請重核遞補與本人單")
         action = "missing"
     else:
@@ -348,6 +397,8 @@ def process(task, auth, root, workbook, progress, cancelled):
                             if hourly_kind(p.top[day-1],p.lower[day-1]):
                                 p.duty_slots.pop(day,None)
         checks = []
+        today = attendance_today()
+        force = action=="verify" or "targets" in task
         for p in targets:
             if p.role=="分隊長":
                 continue
@@ -359,15 +410,15 @@ def process(task, auth, root, workbook, progress, cancelled):
                     continue
             if cancelled():
                 raise InterruptedError
-            days = pending_days(p) if action == "missing" and "targets" not in task else {
-                d for d, row in enumerate(p.lower, 1) if "停" in row+p.top[d-1] or d in p.stats}
-            leave = {d: row for d, row in enumerate(p.lower, 1)
-                     if "公" in row and (action == "verify" or d not in p.public_leave)}
-            hourly = {d:kind for d,(top,low) in enumerate(zip(p.top,p.lower),1)
-                      if (kind:=hourly_kind(top,low)) and "公" not in low}
-            leave.update(hourly)
-            for d in hourly:
-                p.hourly_leave.pop(d,None)
+            stops = {d for d,row in enumerate(p.lower,1) if "停" in row+p.top[d-1] or d in p.stats}
+            days = stops if force else pending_days(p) | {
+                d for d in stops if d in p.approvals and attendance_due(p,"approvals",d,today)}
+            leave = {d:row for d,row in enumerate(p.lower,1)
+                     if "公" in row and (force or attendance_due(p,"public_leave",d,today))}
+            for d,(top,low) in enumerate(zip(p.top,p.lower),1):
+                kind = hourly_kind(top,low)
+                if kind and "公" not in low and (force or attendance_due(p,"hourly_leave",d,today)):
+                    leave[d] = kind
             if days and task["action"] == "query" and any(w.startswith("統計查詢未確認") for w in p.warnings):
                 p.warnings.append("統計來源未確認，暫停自動補查，請重查全隊或手動補查")
                 days = set()
@@ -379,6 +430,11 @@ def process(task, auth, root, workbook, progress, cancelled):
             if progress:
                 progress(("portal",index,len(checks),str(p.number or "")))
             p.warnings = [s for s in p.warnings if not s.startswith(("本人補查","沿用上次本人單","公假時段待核","公假核准區間","小時假未見"))]
+            requested = [("approvals",d) for d in days]+[
+                ("hourly_leave" if kind in ("補","△") else "public_leave",d) for d,kind in leave.items()]
+            for field,d in requested:
+                p.attendance_checked.pop(f"{field}:{d}",None)
+                getattr(p,field).pop(d,None)
             try:
                 # Include previously verified neighbours when checking a multi-day application.
                 periods = {}
@@ -391,19 +447,12 @@ def process(task, auth, root, workbook, progress, cancelled):
                     options["check_account"] = lambda uid: identity_map(
                         [dict(name=p.name,user_id=uid)],identity_seed()).get(p.name)==directory[p.name]
                 results = personal(root, p.name, year, month, days, progress, cancelled, *extra, **options)
-                for d in leave:
-                    p.public_leave.pop(d,None)
-                if action=="verify":
-                    for d in days:
-                        p.approvals.pop(d,None)
-                p.approvals.update(results)
-                for d,k in leave.items():
-                    if k in ("補","△"):
-                        p.hourly_leave.pop(d,None)
-                        if d in periods:
-                            p.hourly_leave[d] = periods[d]
-                    elif d in periods:
-                        p.public_leave[d] = periods[d]
+                for field,d in requested:
+                    value = (results if field=="approvals" else periods).get(d)
+                    if value:
+                        getattr(p,field)[d] = value
+                        if field!="approvals" or d not in pending_days(p):
+                            p.attendance_checked[f"{field}:{d}"] = today.isoformat()
                 absent_hours = [str(d) for d,k in leave.items() if k in ("補","△") and d not in p.hourly_leave]
                 if absent_hours and not any(s.startswith("小時假未見") for s in sources):
                     p.warnings.append("小時假未見相符核准時段："+"、".join(absent_hours)+" 日")
@@ -434,9 +483,12 @@ def process(task, auth, root, workbook, progress, cancelled):
             from app_core.overtime_browser import read_changes
             try:
                 read_changes(task["restSheet"],targets,year,month,task.get("restEdges"),rule)
-            except Exception:
+            except InterruptedError:
+                raise
+            except Exception as exc:
                 for p in targets:
-                    p.warnings.append("休息異動表未讀取，請核對年度分頁及檢視權限")
+                    p.warnings.append("休息異動表欄名缺少或重複，請核對日期、姓名、時段及原因" if str(exc)=="rest_header"
+                                      else "休息異動表未讀取，請核對年度分頁及檢視權限")
     if progress:
         progress(("finish",0,0,""))
     result = dict(month=task["month"], queried=queried, rule=rule,
@@ -656,7 +708,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
     try:
         if cancelled():
             raise InterruptedError
-        if task.get("nasBook") and task["action"] in ("query","duty","verify","missing"):
+        if task.get("nasBook") and task["action"] in ("query","duty","verify","missing","restSheet"):
             workbook = lambda year, month: receive_book(send, task)
         result = process(task, auth, root, workbook, progress, stopped)
         if directory is not None:
@@ -711,7 +763,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.15.0153"
+WORKER_VERSION = "2026.12.15.0206"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

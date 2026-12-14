@@ -332,7 +332,7 @@ class TestOvertime(unittest.TestCase):
         book=openpyxl.Workbook()
         for year in [115,116]:
             sheet=book.create_sheet(f"{year}年")
-            sheet.append(["","姓名","未休日期","未休時段","時數","原因","補回日期","補回時段"])
+            sheet.append(["","姓名","未休日期(勤務表日)","未休時段","時數","原因","補回日期（勤務表日）","補回時段"])
         book["115年"].append(["","甲","12/01","06-08",2,"火警","12/02","05-07"])
         book["115年"].append(["","甲","12/01","08-09",1,"救護","12/03","05-06"])
         book["115年"].append(["","甲","11/26","16-18",2,"訓練","12/01","04-06"])
@@ -567,6 +567,75 @@ class TestOvertime(unittest.TestCase):
         self.assertFalse(public_periods([a],"甲",115,11,{1:"公10"}))
         self.assertFalse(public_periods([a],"甲",115,12,{1:"公11"}))
         self.assertFalse(public_periods([a],"甲",115,12,{1:"公10\n公2"}))
+
+    def test_daily_attendance_cache(self):
+        import json
+        from datetime import date
+        from unittest.mock import patch
+        from qt_app import overtime_dialog as q
+        def fetch(*args,**kw):
+            return [Person("甲","隊員",list(top),list(low),"7",plan={1:2})]
+        top=["補8休12","公8","○停2","休2"]
+        low=["補8","公8","停2",""]
+        def lookup(*args,**kw):
+            if len(args)>7:
+                args[8].update({d:["08-16"] if d==2 else ["12-20"] for d in args[7]})
+            return {d:[(2,"補休","08–10","勤務")] for d in args[4]}
+        def run(old=None,action="query"):
+            task=dict(action=action,index=0,month="115-12",leader="乙",previous=old)
+            return json.loads(json.dumps(q.process(task,{"乙":("x","y")},None,lambda *_:"book",None,lambda:False)))
+        with patch.object(q,"collect",side_effect=fetch),patch.object(q,"personal",side_effect=lookup) as login,                 patch.object(q,"attendance_today",return_value=date(2026,12,15)) as clock,                 patch("app_core.overtime_browser.check_notices"):
+            first=run()
+            self.assertEqual(login.call_count,1)
+            clock.return_value=date(2026,12,21)
+            top[3]="休4"
+            top[0]="補8休10"
+            again=run(first)
+            self.assertEqual(login.call_count,1)
+            self.assertEqual(again["people"][0]["hourly_leave"],{"1":["12-20"]})
+            self.assertTrue(again["people"][0]["approvals"])
+            top[0]="補7休12"
+            low[0]="補7"
+            changed=run(again)
+            self.assertEqual(login.call_count,2)
+            self.assertFalse(login.call_args.args[4])
+            clock.return_value=date(2026,12,22)
+            weekly=run(changed)
+            self.assertEqual(login.call_args.args[4],{3})
+            self.assertNotIn(1,login.call_args.args[7])
+            run(weekly,"verify")
+            self.assertEqual(login.call_count,4)
+            self.assertIn(1,login.call_args.args[7])
+            clock.return_value=date(2026,12,30)
+            recent=run(weekly)
+            clock.return_value=date(2026,12,31)
+            end=run(recent)
+            run(end)
+            self.assertEqual(login.call_count,6)
+            clock.return_value=date(2027,1,1)
+            login.side_effect=lambda *a,**k:{}
+            absent=run(end)
+            self.assertFalse(absent["people"][0]["hourly_leave"])
+            self.assertFalse(absent["people"][0]["approvals"])
+            run(absent)
+            self.assertEqual(login.call_count,8)
+
+    def test_rest_sheet_only_never_logs_in(self):
+        from unittest.mock import patch
+        from qt_app import overtime_dialog as q
+        raw=q.snapshot(Person("甲","隊員",["休0"],[""],"2",warnings=["休息異動表未讀取，請核對年度分頁及檢視權限"]),12,defaults(115))
+        task=dict(action="restSheet",month="115-12",nasBook=True,restSheet="x"*44,previous=dict(people=[raw],queried="old"))
+        def schedule(people,*args):
+            people[0]._rest_slots={1:[8,9]}
+        def read(key,people,*args):
+            people[0].rest_sheet=[[1,2,"勤務",0]]
+        with patch.object(q,"personal") as login,patch.object(q,"collect") as duty,                 patch("app_core.overtime_browser.read_schedule",side_effect=schedule),                 patch("app_core.overtime_browser.read_changes",side_effect=read):
+            out=q.process(task,{},None,lambda *_:b"book",lambda *_:None,lambda:False)
+            self.assertEqual(out["people"][0]["rest_sheet"],[[1,2,"勤務",0]])
+            self.assertEqual(out["queried"],"old")
+            self.assertFalse(out["people"][0]["warnings"])
+            login.assert_not_called()
+            duty.assert_not_called()
 
     def test_public_leave_missing_and_cached(self):
         from unittest.mock import patch

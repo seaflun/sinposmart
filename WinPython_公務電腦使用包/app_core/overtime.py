@@ -28,6 +28,7 @@ class Person:
     duty_hours: int | float | None = None
     overtime_hours: int | float | None = None
     basic_hours: int | None = None
+    attendance_checked: dict = field(default_factory=dict)
 
 
 def rest_time_fields(fields):

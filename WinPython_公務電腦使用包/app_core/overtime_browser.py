@@ -1221,10 +1221,11 @@ def read_changes(key,people,year,month,edges=None,rule=None):
             if f"{tab}年" not in book.sheetnames:
                 continue
             rows = book[f"{tab}年"].iter_rows(max_col=12,values_only=True)
-            header = [str(c or "").strip() for c in next(rows,())]
+            header = [re.sub(r"^(未休日期|補回日期|日期)\s*[（(]\s*勤務表日\s*[）)]$",r"\1",str(c or "").strip())
+                      for c in next(rows,())]
             label = "未休日期" if "未休日期" in header else "日期"
             if any(header.count(c)!=1 for c in (label,"姓名","未休時段","原因","補回日期")):
-                raise ValueError
+                raise ValueError("rest_header")
             for i,row in enumerate(rows,2):
                 if i>10000:
                     raise ValueError
