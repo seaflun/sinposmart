@@ -22,9 +22,9 @@ def collect(*args, **options):
     return query(*args, **options)
 
 
-def personal(*args):
+def personal(*args, **options):
     from app_core.overtime_browser import personal as verify
-    return verify(*args)
+    return verify(*args, **options)
 
 
 def restore_person(raw):
@@ -91,9 +91,74 @@ def approved_refresh(task, person):
     return hashlib.sha256(scope.encode()).hexdigest()=="24136694dfc2e5a1ba55c33cbc9769e2e33edf3f1defa2e3e3a69c705393b3c1"
 
 
+def identity_map(accounts, key):
+    """Only the stable account identifier enters the keyed digest, never the password or shift number."""
+    import hmac
+    from collections import Counter
+    pairs = [("".join(str(r.get("name") or r.get("person_name") or "").split()),
+              str(r.get("user_id") or "").strip().casefold()) for r in accounts]
+    names = Counter(n for n,_ in pairs)
+    ids = Counter(uid for _,uid in pairs)
+    # Alphabetic encoding cannot be mistaken for a national ID by the web result filter.
+    alphabet = str.maketrans("0123456789abcdef","abcdefghijklmnop")
+    return {name:hmac.new(key,("overtime:v1:"+uid).encode(),hashlib.sha256).hexdigest()[:32].translate(alphabet)
+            for name,uid in pairs if name and uid and names[name]==ids[uid]==1}
+
+
+def identity_seed():
+    local = Path(os.environ["LOCALAPPDATA"])/"SinpoSmartOvertime"
+    local.mkdir(parents=True,exist_ok=True)
+    seed = local/"staff-v1.key"
+    if not seed.exists():
+        try:
+            with seed.open("xb") as output:
+                output.write(os.urandom(32))
+        except FileExistsError:
+            pass
+    key = seed.read_bytes()
+    if len(key)!=32:
+        raise ValueError("identity")
+    return key
+
+
+def staff_directory(root):
+    folder = Path(root).resolve()
+    path = folder / "local_data" / "DutyAutomation" / "saved_login.json"
+    if not path.resolve().is_relative_to(folder) or not (folder/"worker_gui.py").is_file():
+        raise ValueError("identity")
+    accounts = json.loads(path.read_text("utf-8-sig"))["accounts"]
+    key = identity_seed()
+    return identity_map(accounts,key)
+
+
+def same_person(old, name, number, directory):
+    if old["name"]!=name:
+        return False
+    if directory is None:
+        return "personId" not in old and str(old["number"])==str(number)
+    return bool(old.get("personId") and old["personId"]==directory.get(name))
+
+
+def bind_task(task, directory):
+    people = (task.get("previous") or {}).get("people",[])
+    if task["action"] in ("verify","duty","signed","review"):
+        person = people[task["index"]]
+        if not same_person(person,person["name"],person["number"],directory):
+            raise ValueError("identity")
+    for _,name,_ in task.get("teamDays",[]):
+        matches = [p for p in people if p["name"]==name and p.get("personId") and p["personId"]==directory.get(name)]
+        if len(matches)!=1:
+            raise ValueError("identity")
+    for item in task.get("review",[]):
+        if not item.get("personId") or item["personId"]!=directory.get(item["name"]):
+            raise ValueError("identity")
+    task["_staff"] = directory
+
+
 def process(task, auth, root, workbook, progress, cancelled):
     year, month = map(int, task["month"].split("-"))
     old = task.get("previous") or {}
+    directory = task.get("_staff")
     rule = defaults(year)
     saved = task.get("rule") or old.get("rule") or {}
     rule.update({key: saved[key] for key in rule if key in saved})
@@ -137,9 +202,12 @@ def process(task, auth, root, workbook, progress, cancelled):
             credentials = proposed
         if not credentials:
             raise ValueError("account")
+        if directory is not None and staff_directory(root).get(before.name)!=directory.get(before.name):
+            raise ValueError("identity")
         path = workbook(year,month)
         fresh, = collect(year,month,credentials,path,progress,cancelled,selected={before.name},include_stats=True)
-        if (fresh.name,fresh.number,fresh.role)!=(before.name,before.number,before.role) or not before.number:
+        if (not fresh.number or fresh.role!=before.role or
+                not same_person(old["people"][index],fresh.name,fresh.number,directory)):
             raise ValueError("identity")
         fresh.moves = before.moves
         fresh.rest_sheet = before.rest_sheet
@@ -185,13 +253,15 @@ def process(task, auth, root, workbook, progress, cancelled):
             selected = {name for _,name,_ in task["teamDays"]}
             refreshed = collect(year,month,auth[task["leader"]],path,progress,cancelled,selected)
             people = [restore_person(raw) for raw in old["people"]]
-            prior = {(str(p.number),p.name):p for p in people}
+            prior = {(raw.get("personId") if directory is not None else str(p.number),p.name):p
+                     for raw,p in zip(old["people"],people)}
             fresh = {(str(p.number),p.name):p for p in refreshed}
             for no,name,day in task["teamDays"]:
-                key = str(no),name
-                if key not in fresh or key not in prior:
+                key = (directory.get(name) if directory is not None else str(no)),name
+                if (str(no),name) not in fresh or key not in prior:
                     raise ValueError("invalid")
-                p, current = prior[key],fresh[key]
+                p, current = prior[key],fresh[str(no),name]
+                p.number = current.number
                 if p.role!=current.role or p.lower[day-1]!=current.lower[day-1]:
                     raise ValueError("invalid")
                 other = lambda obj: sorted(tuple(x) for x in obj.details.get(day,[]) if x[0]!="休息")
@@ -210,10 +280,15 @@ def process(task, auth, root, workbook, progress, cancelled):
         if not people or cancelled():
             raise InterruptedError
         queried = datetime.now().isoformat(timespec="seconds")
-        prior = {raw["name"]: restore_person(raw) for raw in old.get("people", [])}
+        prior = {raw.get("personId") if directory is not None else raw["name"]:raw
+                 for raw in old.get("people",[]) if directory is None or raw.get("personId")}
         for p in people:
-            previous = prior.get(p.name)
-            if previous and previous.number == p.number and previous.role == p.role:
+            raw = prior.get(directory.get(p.name) if directory is not None else p.name)
+            if directory is not None and any(x.get("personId") and
+                    ((x["name"]==p.name)!=(x["personId"]==directory.get(p.name))) for x in old.get("people",[])):
+                raise ValueError("identity")
+            if raw and same_person(raw,p.name,p.number,directory):
+                previous = restore_person(raw)
                 if (previous.top, previous.lower, previous.plan) == (p.top, p.lower, p.plan):
                     p.moves = previous.moves
                     p.approvals = previous.approvals
@@ -235,7 +310,7 @@ def process(task, auth, root, workbook, progress, cancelled):
     elif action in ("verify","missing"):
         targets = people if action == "missing" else [people[task["index"]]]
         if "targets" in task:
-            targets = [p for p in people if [str(p.number),p.name] in task["targets"]]
+            targets = [p for p in people if [(directory.get(p.name) if directory is not None else str(p.number)),p.name] in task["targets"]]
             if not targets or len(targets) != len(task["targets"]) or len({p.name for p in targets}) != len(targets):
                 raise ValueError("invalid")
         if task["action"] in ("verify","missing") and task.get("nasBook"):
@@ -256,13 +331,19 @@ def process(task, auth, root, workbook, progress, cancelled):
                     copies = [None]*len(hourly_people)
                 for p,copy in zip(hourly_people,copies):
                     p.duty_slots = {}
-                    if copy and copy.number and str(copy.number)==str(p.number):
+                    if copy and copy.number and (directory is not None or str(copy.number)==str(p.number)):
                         p.duty_slots = copy.duty_slots
                         for day in copy.plan:
                             if hourly_kind(p.top[day-1],p.lower[day-1]):
                                 p.duty_slots.pop(day,None)
         checks = []
         for p in targets:
+            if directory is not None:
+                stored = next((x for x in old.get("people",[]) if x["name"]==p.name),None)
+                if not directory.get(p.name) or (task["action"]!="query" and
+                        (not stored or not same_person(stored,p.name,p.number,directory))):
+                    p.warnings.append("固定身分待核，已略過本人補查")
+                    continue
             if cancelled():
                 raise InterruptedError
             days = pending_days(p) if action == "missing" and "targets" not in task else {
@@ -292,7 +373,11 @@ def process(task, auth, root, workbook, progress, cancelled):
                 all_leave.update({d:k for d,k in leave.items() if k in ("補","△")})
                 sources = []
                 extra = (all_leave,periods,sources) if leave else ()
-                results = personal(root, p.name, year, month, days, progress, cancelled, *extra)
+                options = {}
+                if directory is not None:
+                    options["check_account"] = lambda uid: identity_map(
+                        [dict(name=p.name,user_id=uid)],identity_seed()).get(p.name)==directory[p.name]
+                results = personal(root, p.name, year, month, days, progress, cancelled, *extra, **options)
                 for d in leave:
                     p.public_leave.pop(d,None)
                 if action=="verify":
@@ -457,16 +542,25 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
     send(dict(ticket, action="team_result", text=text, ready=ready, **extra))
 
 
-def execute_one(send, auth, root, workbook, cancelled, channel="legacy"):
+def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directory=None):
     read_only = channel in ("query","independent")
     claim = dict(action="claim", leaders=list(auth or {}), channel=channel,
                  daily=channel!="desk", directReview=channel=="desk", teamRefresh=read_only, personDuty=read_only,
                  manualExcel=channel=="desk", team=not read_only, cleanup=not read_only,
                  books=True, completedList=channel!="desk")
     if channel=="independent":
+        if directory is None and root:
+            directory = staff_directory(root)
         claim.update(pid=os.getpid(), version=WORKER_VERSION, teamWriter=True,
                      team=True, directReview=True, cleanup=True)
-    task = send(claim).get("task")
+    if directory is not None:
+        claim["staffSupport"] = True
+    reply = send(claim)
+    if directory is not None and reply.get("bind"):
+        request = reply["bind"]
+        claim["binding"] = dict(job=request["job"],ids=[directory.get(n,"") for n in request["names"]])
+        reply = send(claim)
+    task = reply.get("task")
     if not task:
         return
     team = task["action"] in ("preview","confirm")
@@ -475,6 +569,14 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy"):
         return
     if (team and channel=="query") or (not team and channel=="desk"):
         return
+    if directory is not None:
+        try:
+            bind_task(task,directory)
+        except (ValueError,KeyError,IndexError):
+            ticket = dict(job=task["job"],lease=task["lease"])
+            send(dict(ticket,action="team_result",ready=False,text="固定身分無法核對，未登打，請重查全隊。")
+                 if team else dict(ticket,action="failed",code="identity"))
+            return
     if team:
         return run_web_team(send, task, auth, cancelled, workbook)
     ticket = {k:task[k] for k in ("job","lease")}
@@ -524,6 +626,11 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy"):
         if task.get("nasBook") and task["action"] in ("query","duty","verify","missing"):
             workbook = lambda year, month: receive_book(send, task)
         result = process(task, auth, root, workbook, progress, stopped)
+        if directory is not None:
+            previous = (task.get("previous") or {}).get("people",[])
+            full = task["action"]=="query" and not task.get("teamDays")
+            for i,p in enumerate(result["people"]):
+                p["personId"] = directory.get(p["name"],"") if full else previous[i].get("personId","")
     except Exception as error:
         if lease_lost:
             return
@@ -571,7 +678,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.14.1050"
+WORKER_VERSION = "2026.12.14.1156"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

@@ -976,7 +976,7 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
         raise PortalError(stage+"未完成") from exc
 
 
-def personal(root, name, year, month, wanted, progress, cancelled, leave=None, public_leave=None, warnings=None):
+def personal(root, name, year, month, wanted, progress, cancelled, leave=None, public_leave=None, warnings=None, *, check_account=None):
     from app_core.login_verifier import run_oa_login
 
     def check():
@@ -986,6 +986,8 @@ def personal(root, name, year, month, wanted, progress, cancelled, leave=None, p
     check()
     try:
         account, password = worker_login(root, name)
+        if check_account is not None and not check_account(account):
+            raise ValueError("identity")
     except Exception as exc:
         raise LoginFailure("oa_saved") from None
     driver = background_driver()

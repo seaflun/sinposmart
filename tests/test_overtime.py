@@ -7,6 +7,49 @@ from app_core.overtime import audit, defaults, Person, classify
 
 
 class TestOvertime(unittest.TestCase):
+    def test_staff_identity(self):
+        from qt_app.overtime_dialog import identity_map, same_person, bind_task
+        key = b"x"*32
+        a,b = dict(name="甲", user_id="account-one"),dict(name="乙",user_id="account-two")
+        roster = identity_map([a,b],key)
+        self.assertEqual(roster,identity_map([dict(b,actor_no=4),dict(a,actor_no=8)],key))
+        self.assertNotIn("甲",identity_map([a,dict(b,name="甲")],key))
+        self.assertNotIn("甲",identity_map([a,dict(a,name="丙")],key))
+        self.assertNotIn("account",str(roster))
+        p=dict(name="甲",number="6",personId=roster["甲"])
+        self.assertTrue(same_person(p,"甲","17",roster))
+        self.assertFalse(same_person(p,"乙","6",roster))
+        self.assertFalse(same_person(p,"甲","6",{"甲":roster["乙"]}))
+        task=dict(action="duty",index=0,previous={"people":[p]})
+        with self.assertRaises(ValueError):
+            bind_task(task,{"甲":roster["乙"]})
+        bind_task(task,roster)
+
+    def test_identity_upgrade_and_reassignment(self):
+        from qt_app import overtime_dialog as q
+        from unittest.mock import patch
+        from tempfile import TemporaryDirectory
+        import os
+        with TemporaryDirectory() as tmp,patch.dict(os.environ,{"LOCALAPPDATA":tmp}):
+            self.assertEqual(q.identity_seed(),q.identity_seed())
+        roster={"甲":"a"*32,"乙":"b"*32}
+        calls=[]
+        def send(payload):
+            calls.append(dict(payload))
+            return {"bind":{"job":"a","names":["乙","甲","丙"]}} if len(calls)==1 else {"task":None}
+        q.execute_one(send,{},None,None,lambda:False,channel="independent",directory=roster)
+        self.assertEqual(calls[-1]["binding"]["ids"],["b"*32,"a"*32,""])
+        with self.assertRaises(ValueError):
+            q.bind_task(dict(action="confirm",review=[dict(name="乙",personId="a"*32)]),roster)
+        q.bind_task(dict(action="confirm",review=[dict(name="乙",personId="b"*32)]),roster)
+        old = q.snapshot(Person("甲","隊員",["○"],[""],number="6"),12,defaults(115))
+        old.update(personId=roster["甲"],approvals={1:[[2,"補休","08–10","測試"]]})
+        task=dict(action="query",month="115-12",previous={"people":[old]},leader="甲",_staff=roster)
+        with patch.object(q,"collect",return_value=[Person("甲","隊員",["○"],[""],number="17")]), \
+                patch("app_core.overtime_browser.check_notices"):
+            result=q.process(task,{"甲":("test","test")},None,lambda *_:"book",lambda *_:None,lambda:False)
+            self.assertEqual(result["people"][0]["approvals"],old["approvals"])
+
     def test_red_calendar(self):
         from app_core.overtime_browser import calendar_days
         rows = "國定假日匯入\n日期\n"+"".join(f"2026/12/{i:02}\n" for i in (5,6,12,13,19,20,25,26,27))
