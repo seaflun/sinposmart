@@ -7,6 +7,13 @@ from app_core.overtime import audit, defaults, Person, classify
 
 
 class TestOvertime(unittest.TestCase):
+    def test_red_calendar(self):
+        from app_core.overtime_browser import calendar_days
+        rows = "國定假日匯入\n日期\n"+"".join(f"2026/12/{i:02}\n" for i in (5,6,12,13,19,20,25,26,27))
+        self.assertEqual(calendar_days(rows,115,12),[5,6,12,13,19,20,25,26,27])
+        self.assertEqual(calendar_days(rows,116,12),[])
+        self.assertEqual(calendar_days("2026/12/19",115,12),[])
+
     def test_collect_handles_monthly_base_notice(self):
         from unittest.mock import Mock, patch
         from selenium.common.exceptions import UnexpectedAlertPresentException

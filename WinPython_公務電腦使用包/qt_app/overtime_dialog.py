@@ -341,8 +341,15 @@ def process(task, auth, root, workbook, progress, cancelled):
                     p.warnings.append("休息異動表未讀取，請核對年度分頁及檢視權限")
     if progress:
         progress(("finish",0,0,""))
-    return dict(month=task["month"], queried=queried, rule=rule,
-                people=[snapshot(p, month, rule) for p in people])
+    result = dict(month=task["month"], queried=queried, rule=rule,
+                  people=[snapshot(p, month, rule) for p in people])
+    if task.get("readCalendar") and task["action"]=="query":
+        from app_core.overtime_browser import read_red_days
+        try:
+            result["redDays"] = read_red_days(year,month)
+        except Exception:
+            result["redDays"] = []  # Website uses the official calendar or flags review.
+    return result
 
 
 # Keep the reviewed changes on this duty PC only. A restart invalidates confirmation.
@@ -564,7 +571,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.14.0213"
+WORKER_VERSION = "2026.12.14.1050"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

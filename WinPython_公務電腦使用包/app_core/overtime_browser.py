@@ -1037,6 +1037,27 @@ def change_date(value, year):
     return date(y+1911 if y<1000 else y,int(m[2]),int(m[3]))
 
 
+def calendar_days(text, year, month):
+    import csv
+    import io
+    rows = list(csv.reader(io.StringIO(text)))
+    if rows[:2] != [["國定假日匯入"],["日期"]]:
+        return []
+    dates = [datetime.strptime(r[0].strip(),"%Y/%m/%d") for r in rows[2:] if r and r[0].strip()]
+    days = sorted({d.day for d in dates if (d.year,d.month)==(year+1911,month)})
+    return days if len(days)>=4 else []
+
+
+def read_red_days(year, month):
+    from urllib.request import urlopen
+    from rest_time_automation import MONTHLY_BASE_SHEET_ID
+    # Matches the conditional formatting in 輪休基準表 column B.
+    url = (f"https://docs.google.com/spreadsheets/d/{MONTHLY_BASE_SHEET_ID}/gviz/tq?"
+           "tqx=out:csv&gid=2105620352&range=BM1:BM500&headers=0")
+    with urlopen(url,timeout=10) as response:
+        return calendar_days(response.read(131072).decode("utf-8-sig"),year,month)
+
+
 def read_changes(key,people,year,month):
     book,_ = export_book(f"https://docs.google.com/spreadsheets/d/{key}/edit")
     records = defaultdict(list)

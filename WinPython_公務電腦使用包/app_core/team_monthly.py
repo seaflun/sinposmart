@@ -43,7 +43,10 @@ def manual_action(top, lower, entries, actual, saved, blocked):
     if blocked or saved or lower or top!="休2" or len(actual)!=1 or not entries:
         return "keep"
     prior = provisional(115, "隊員", entries[0].duty_day)
-    if actual != ((prior,2,True),) or entries==(prior,) or sum(e.hours for e in entries) not in (2,3,4):
+    old, hours, valid = actual[0]
+    if not valid or old.hours!=2 or hours!=2 or old.duty_day!=prior.duty_day or entries==(old,):
+        return "keep"
+    if sum(e.hours for e in entries) not in ((2,3,4) if old==prior else (2,)):
         return "keep"
     return "manual"
 
@@ -243,8 +246,9 @@ def matches_review(change, item):
                 and item.get("time")==f"{old.start_hour:02}–{old.end_hour:02}"
                 and change.top==item["top"]=="休4" and change.lower==item["lower"]==""
                 and slots==item["hours"] and len(slots)==2)
-    return (valid and old.start_hour==8 and old.hours==hours==item["old"]
-            and old.duty_day==old.start_day==old.end_day==change.day
+    expected = item.get("time",f"08–{8+item['old']:02}")
+    return (valid and expected==f"{old.start_hour:02}–{old.end_hour:02}" and old.hours==hours==item["old"]
+            and old.duty_day==change.day
             and change.top==item["top"] and change.lower==item["lower"] and slots==item["hours"])
 
 
@@ -323,6 +327,13 @@ def save_person(driver, db, year, month, plan, changes, check, *, direct=False, 
             saved = saved_entries(db, year, month, name, c.day).get(c.day)
             if c.action=="manual" and manual_action(c.top,c.lower,c.entries,c.prior,saved,False)!="manual":
                 raise ValueError("人工暫排已變更")
+            if direct and c.top=="休2":
+                from app_core.overtime_browser import table_rows
+                fresh = [r for r in table_rows(driver) if len(r)>=7 and r[2].isdigit() and int(r[2])==c.day]
+                if len(fresh)!=1 or fresh[0][1]!="休息" or fresh[0][6].strip():
+                    raise ValueError("休息事由或明細已變更")
+            if c.action=="manual" and old.entry.start_hour!=8 and not direct:
+                raise ValueError("非暫排時段限勾選核對")
             if old.delete_button is None or (c.action=="replace" and saved != old.entry):
                 raise ValueError("暫排無法確認")
             # Consume ownership before a destructive step. Never retry an uncertain submission.

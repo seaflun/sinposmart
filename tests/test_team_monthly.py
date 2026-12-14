@@ -201,6 +201,19 @@ class TestTeam(unittest.TestCase):
             self.assertFalse(team.matches_review(changes[0],dict(top="休2",lower="",hours=[13,14],old=2)))
             self.assertFalse(team.compare(plan,pair,rows,saved,"rest",[1])[0])
 
+    def test_evening_review(self):
+        old=rt.build_entry(14,18,20,31)
+        target=rt.build_entry(14,16,18,31)
+        plan=(25,"甲","A班",{14:""},{14:(target,)})
+        pair=("隊員",[""]*13+["休2"],[""]*14)
+        rows=[rt.RestPopupRow(old,2,Mock())]
+        changes,_=team.compare(plan,pair,rows,{},"rest")
+        self.assertEqual(len(changes),1)
+        item=dict(top="休2",lower="",old=2,time="18–20",hours=[16,17])
+        self.assertTrue(team.matches_review(changes[0],item))
+        self.assertFalse(team.matches_review(changes[0],dict(item,time="08–10")))
+        self.assertFalse(team.compare(plan,pair,rows,{},"rest",[14])[0])
+
     def test_shortening_review(self):
         for start in (4,8):
             old=rt.build_entry(9,start,start+4,31)
