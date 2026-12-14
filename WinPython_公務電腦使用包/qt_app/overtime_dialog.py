@@ -167,6 +167,8 @@ def process(task, auth, root, workbook, progress, cancelled):
     action = task["action"]
     queried = old.get("queried")
     sync = None
+    if action in ("verify","duty") and old["people"][task["index"]].get("role")=="分隊長":
+        raise ValueError("account")
     if action=="signed":
         from app_core.overtime_browser import supplement_signed_hours
         index,day = task["index"], task["day"]
@@ -347,6 +349,8 @@ def process(task, auth, root, workbook, progress, cancelled):
                                 p.duty_slots.pop(day,None)
         checks = []
         for p in targets:
+            if p.role=="分隊長":
+                continue
             if directory is not None:
                 stored = next((x for x in old.get("people",[]) if x["name"]==p.name),None)
                 if not directory.get(p.name) or (task["action"]!="query" and
@@ -704,7 +708,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.15.0043"
+WORKER_VERSION = "2026.12.15.0100"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
@@ -842,7 +846,7 @@ def local_leaders(package):
     for number, person in staff.items():
         name = str(person.get("name") or "").strip()
         if not number or not name or names.count(name)!=1 or person.get("role") not in {
-                "分隊長","副分隊長","小隊長","副小隊長"}:
+                "副分隊長","小隊長","副小隊長"}:
             continue
         credentials = saved_person(saved,name)
         if credentials:
@@ -1258,7 +1262,7 @@ class OvertimeAgent(QObject):
         leaders = {}
         for number, info in today.get("staff", {}).items():
             name = str(info.get("name") or "").strip()
-            if name and info.get("role") in {"分隊長","副分隊長","小隊長","副小隊長"}:
+            if name and info.get("role") in {"副分隊長","小隊長","副小隊長"}:
                 auth = host.sessionController.saved_credentials_for_person(str(number), name)
                 if auth:
                     leaders[name] = auth

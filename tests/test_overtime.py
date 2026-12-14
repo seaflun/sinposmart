@@ -1018,6 +1018,28 @@ query_main(sys.argv[3])
                 self.assertEqual(child.proc.returncode,0)
                 self.assertTrue(marker.with_suffix(".closed").exists())
 
+    def test_captain_team_data_without_personal_login(self):
+        from unittest.mock import patch
+        from qt_app import overtime_dialog as q
+        p=Person("甲","分隊長",["○停2"],["停2"],"9",stats={1:[(2,2)]})
+        args=({"乙":("demo","mock")},None,lambda *_:None,lambda *_:None,lambda:False)
+        task=dict(month="115-12",action="query",leader="乙",_staff={})
+        with patch.object(q,"collect",return_value=[p]),patch.object(q,"personal") as login, \
+                patch("app_core.overtime_browser.check_notices"):
+            out=q.process(task,*args)
+            self.assertEqual(out["people"][0]["stats"],p.stats)
+            self.assertEqual(p.warnings,[])
+            task["_staff"]={"甲":"a"*32}
+            p.stats={}
+            q.process(task,*args)
+            login.assert_not_called()
+            task.update(index=0,previous=out)
+            for action in ("verify","duty"):
+                task["action"]=action
+                with self.assertRaisesRegex(ValueError,"account"):
+                    q.process(task,*args)
+            login.assert_not_called()
+
     def test_independent_leaders_require_unique_current_officer(self):
         from qt_app import overtime_dialog as q
         from unittest.mock import patch
@@ -1028,6 +1050,8 @@ query_main(sys.argv[3])
             saved=stores.return_value.load.return_value
             saved.invalid_file=False
             saved.accounts=[dict(name=n,user_id=n,password="test") for n in "甲乙"]
+            self.assertEqual(q.local_leaders(Path.cwd()),{})
+            staff["1"]["role"]="副分隊長"
             self.assertEqual(q.local_leaders(Path.cwd()),{"甲":("甲","test")})
             saved.accounts.append(saved.accounts[0])
             self.assertEqual(q.local_leaders(Path.cwd()),{})
