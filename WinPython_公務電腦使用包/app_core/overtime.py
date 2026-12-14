@@ -152,11 +152,34 @@ def rest_days(p, rule):
     return gaps, capacity, notes
 
 
+def sheet_credit(p):
+    """Bound manual exceptions to paired, confirmed same-month sheet hours."""
+    credit = Counter()
+    if any(w.startswith("休息異動表") for w in p.warnings):
+        return credit
+    paid = [r for r in p.rest_changes if r[2]=="paid"]
+    for src, amount, why, dest in p.rest_sheet:
+        if not dest or dest<=src:
+            continue
+        for day, span, kind, reason, start, end in p.rest_changes:
+            if day!=src or kind!="missed" or reason!=why or not end or len(span)!=amount:
+                continue
+            match = next((r for r in paid if r[0]==dest and len(r[1])==amount
+                          and r[3:]==[why,start,end]),None)
+            if match:
+                paid.remove(match)
+                credit[src,dest] += amount
+                break
+    return credit
+
+
 def audit(p, rule):
     gaps, capacity, notes = rest_days(p, rule)
     used, given = Counter(), Counter()
     lines = []
+    manual = Counter()
     for src, dest, h, reason in p.moves:
+        manual[src,dest] += h
         used[src] += h
         given[dest] += h
         if (not 1 <= src < dest <= len(p.top) or h <= 0 or used[src] > gaps.get(src, 0)
@@ -165,7 +188,7 @@ def audit(p, rule):
         lines.append(f"{src:02}日休息時間因{reason or '原因待補'}延誤，補於{dest:02}日（{h}小時）")
     spare = {d: n - given[d] for d, n in capacity.items()}
     extra = rule["extra"]
-    if given and extra and sum(spare.values()) < extra:
+    if given and extra and sum(spare.values()) < extra and (manual - sheet_credit(p)):
         return "遞補無效，須保留每月固定加休或補齊排班證據", []
     missing = sum(gaps.values()) - sum(used.values())
     summary = [f"待補 {missing} 小時" if missing else ("已補足" if gaps else "未見一般班缺額")]
@@ -175,7 +198,7 @@ def audit(p, rule):
     count = sum("⊙" in c for c in p.top)
     q = rule["monthly"]
     summary.append(f"⊙ 月輪休 {count}／{q} 天" + (" 待核" if count != q else ""))
-    if extra and p.workdays is None and sum(spare.values()) < extra:
+    if extra and (p.workdays is None or given) and sum(spare.values()) < extra:
         summary.append("固定加休待核")
     if p.role not in ("隊員", "分隊長", "小隊長", "副分隊長", "副小隊長"):
         summary.append("職稱待核，暫按幹部")

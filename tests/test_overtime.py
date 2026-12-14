@@ -249,6 +249,19 @@ class TestOvertime(unittest.TestCase):
             p.hourly_leave[1]=["12-16","17-21"]
             self.assertIn("不符",departure(p,1))
 
+    def test_sheet_credit_and_monthly_extra_are_separate(self):
+        p=Person("甲","隊員",["休0","休4"],["",""],plan={1:2,2:4},workdays=2,rest_total=4)
+        p.moves=[[1,2,2,"火警"]]
+        p.rest_sheet=[[1,2,"火警",2]]
+        p.rest_changes=[[1,[30,31],"missed","火警","2026-12-01","2026-12-02"],
+                        [2,[26,27],"paid","火警","2026-12-01","2026-12-02"]]
+        p.details={1:[["休息","06–06","0",""]],2:[["休息","00–04","4",""]]}
+        summary,_=audit(p,defaults(115))
+        self.assertIn("已補足",summary)
+        self.assertIn("總時數不足",summary)
+        p.rest_changes.pop()
+        self.assertIn("遞補無效",audit(p,defaults(115))[0])
+
     def test_four_hour_deficit(self):
         p=Person("甲","小隊長",["休0","休6","休6"],[""]*3,plan={1:4,2:6,3:6})
         p.moves=[[1,2,2,"救護"],[1,3,2,"救護"]]
