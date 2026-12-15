@@ -397,6 +397,7 @@ def process(task, auth, root, workbook, progress, cancelled):
                             if hourly_kind(p.top[day-1],p.lower[day-1]):
                                 p.duty_slots.pop(day,None)
         checks = []
+        notice_reasons = {}
         today = attendance_today()
         force = action=="verify" or "targets" in task
         for p in targets:
@@ -446,7 +447,12 @@ def process(task, auth, root, workbook, progress, cancelled):
                 if directory is not None:
                     options["check_account"] = lambda uid: identity_map(
                         [dict(name=p.name,user_id=uid)],identity_seed()).get(p.name)==directory[p.name]
+                # Keep application text in memory only, for this verified employee and run.
+                if any(kind not in ("補","△") for kind in leave.values()):
+                    options["reasons"] = {}
                 results = personal(root, p.name, year, month, days, progress, cancelled, *extra, **options)
+                notice_reasons[p.name] = {day:title for day,title in options.get("reasons",{}).items()
+                                          if day in leave and day in periods}
                 for field,d in requested:
                     value = (results if field=="approvals" else periods).get(d)
                     if value:
@@ -478,7 +484,26 @@ def process(task, auth, root, workbook, progress, cancelled):
         raise InterruptedError
     if action in ("missing","verify"):
         from app_core.overtime_browser import check_notices
-        check_notices(targets, year, month, progress, cancelled)
+        saved = {v["name"]:v for v in old.get("people",[]) if v.get("personId")}
+        for p in targets:
+            before = saved.get(p.name)
+            if not before or not directory or before["personId"]!=directory.get(p.name):
+                continue
+            for d,cell in enumerate(p.top,1):
+                key = str(d)
+                if cell.strip()!="連公":
+                    continue
+                if not p.public_leave.get(d):
+                    p.notices.pop(d,None)
+                    continue
+                if (before["lower"][d-1]==p.lower[d-1] and
+                        before.get("public_leave",{}).get(key)==p.public_leave[d]):
+                    refs = before.get("notices",{}).get(key)
+                    if refs:
+                        p.notices[d] = refs
+                else:
+                    p.notices.pop(d,None)
+        check_notices(targets, year, month, progress, cancelled, notice_reasons)
         if task.get("restSheet") and task["action"]=="query":
             from app_core.overtime_browser import read_changes
             try:
@@ -627,6 +652,97 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
     send(dict(ticket, action="team_result", text=text, ready=ready, **extra))
 
 
+def notice_fields(text,month):
+    """Extract suggestions only. A blank field always requires manual input."""
+    import unicodedata
+    compact=re.sub(r"[ \t\r]+","",unicodedata.normalize("NFKC",text))
+    result={}
+    title=re.search(r"「([^」\n]{3,120})」(第\d+梯次)?",compact)
+    if title:
+        result["title"]="".join(title.groups("")).strip()
+    year,mo=map(int,month.split("-"))
+    dates=set()
+    for y,m,d in re.findall(r"(?:辦理日期|訓練日期|活動日期|上課日期|辦理時間)[:為]?(\d{3,4})年(\d{1,2})月(\d{1,2})日",compact):
+        if int(y) in (year,year+1911) and int(m)==mo and 1<=int(d)<=calendar.monthrange(year+1911,mo)[1]:
+            dates.add(int(d))
+    if len(dates)==1:
+        result["day"]=dates.pop()
+    def spans(section):
+        pairs=re.findall(r"(?<![\d:])(\d{1,2})(?:時|:00)?(?:至|到|~|–|-)(\d{1,2})(?:時|:00)?(?![\d:])",section)
+        return [f"{int(a):02}-{int(b):02}" for a,b in pairs if 0<=int(a)<int(b)<=24]
+    leave=re.search(r"公假時段[:為]?([^。；;\n]{1,100})",compact)
+    if leave:
+        periods=spans(leave[1])
+        if len(periods)==1:
+            result["leave"]=periods[0]
+    work=re.search(r"(?:核予工時(?:時段)?|核定工時|工時計算)[:為]?([^。；;\n]{1,140})",compact)
+    if work:
+        periods=sorted(spans(work[1]))
+        total=re.search(r"合計(\d+)小時",work[1])
+        if (0<len(periods)<=12 and all(x[3:]<=y[:2] for x,y in zip(periods,periods[1:]))
+                and (not total or sum(int(t[3:])-int(t[:2]) for t in periods)==int(total[1]))):
+            result["hours"]=periods
+    return result
+
+
+def local_notice_text(image):
+    # Windows inbox OCR. No image, extracted text or file path in the command line.
+    script = r"""
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null=[Windows.Storage.Streams.InMemoryRandomAccessStream,Windows.Storage.Streams,ContentType=WindowsRuntime]
+$null=[Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
+$null=[Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]
+$null=[Windows.Globalization.Language,Windows.Globalization,ContentType=WindowsRuntime]
+$method=([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+ $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and
+ $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation' + [char]96 + '1'
+})[0]
+function Wait-WindowsResult($op,$kind) {
+ $task=$method.MakeGenericMethod($kind).Invoke($null,@($op))
+ $task.GetAwaiter().GetResult()
+}
+$lang=[Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | Where-Object {$_.LanguageTag -match '^zh-(Hant|TW)'} | Select-Object -First 1
+if(!$lang){throw 'no traditional Chinese OCR'}
+$reader=[Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+$stream=[Windows.Storage.Streams.InMemoryRandomAccessStream]::new()
+$writer=[Windows.Storage.Streams.DataWriter,Windows.Storage.Streams,ContentType=WindowsRuntime]::new($stream)
+$writer.WriteBytes([Convert]::FromBase64String([Console]::In.ReadToEnd()))
+$null=Wait-WindowsResult $writer.StoreAsync() ([uint32])
+$null=$writer.DetachStream()
+$stream.Seek(0)
+$decoder=Wait-WindowsResult ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bitmap=Wait-WindowsResult $decoder.GetSoftwareBitmapAsync() ([Windows.Graphics.Imaging.SoftwareBitmap])
+$result=Wait-WindowsResult $reader.RecognizeAsync($bitmap) ([Windows.Media.Ocr.OcrResult])
+[Console]::Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($result.Lines.Text -join [Environment]::NewLine))))
+"""
+    ps=Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
+    process=subprocess.run([str(ps),"-NoProfile","-NonInteractive","-EncodedCommand",
+                            base64.b64encode(script.encode("utf-16le")).decode()],
+                           input=base64.b64encode(image),capture_output=True,timeout=45,check=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+    return base64.b64decode(process.stdout,validate=True).decode("utf8")
+
+
+def process_notice_ocr(send,ticket,cancelled):
+    fields={}
+    try:
+        raw=bytearray()
+        while not cancelled():
+            reply=send(dict(ticket,action="ocrChunk",offset=len(raw)))
+            chunk=base64.b64decode(reply["chunk"],validate=True)
+            if not chunk or not len(raw)+len(chunk)<=reply["size"]<=6*1024*1024:
+                break
+            raw.extend(chunk)
+            if len(raw)==reply["size"]:
+                fields=notice_fields(local_notice_text(raw),ticket["month"])
+                break
+    except Exception:
+        fields={}
+    if not cancelled():
+        send(dict(ticket,action="ocrResult",fields=fields))
+
+
 def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directory=None):
     read_only = channel in ("query","independent")
     claim = dict(action="claim", leaders=list(auth or {}), channel=channel,
@@ -636,7 +752,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
     if channel=="independent":
         if directory is None and root:
             directory = staff_directory(root)
-        claim.update(pid=os.getpid(), version=WORKER_VERSION, teamWriter=True,
+        claim.update(pid=os.getpid(), version=WORKER_VERSION, teamWriter=True, noticeOcr=True,
                      team=True, directReview=True, cleanup=True)
     if directory is not None:
         claim["staffSupport"] = True
@@ -645,6 +761,9 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
         request = reply["bind"]
         claim["binding"] = dict(job=request["job"],ids=[directory.get(n,"") for n in request["names"]])
         reply = send(claim)
+    if channel=="independent" and reply.get("noticeOcr"):
+        process_notice_ocr(send,reply["noticeOcr"],cancelled)
+        return
     task = reply.get("task")
     if not task:
         return
@@ -763,7 +882,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.15.0206"
+WORKER_VERSION = "2026.12.15.1810"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

@@ -509,6 +509,56 @@ class TestOvertime(unittest.TestCase):
         self.assertFalse(signed_schedule(pages+["核予工時時段為8至12時。"],"事故安全官複訓",115,12,4))
         self.assertFalse(signed_schedule(pages[:1],"事故安全官複訓",115,12,4))
 
+    def test_public_reason_fallback(self):
+        from app_core import overtime_browser as browser
+        from unittest.mock import patch
+        source=("115-11",25,10,"a"*36,"115年度化災搶救基礎班","第二梯次12月8日至10日，每日6時至19時公假。工時計算：每日8時至12時、13時至17時。")
+        rows=[["1","新坡分隊","甲","公假","化學災害搶救基礎班訓練","2026-12-09 08:00 ~ 19:00","核准",""]]
+        reasons={}
+        spans=browser.public_periods(rows,"甲",115,12,{9:"公11"},reasons=reasons)
+        self.assertEqual(reasons,{9:rows[0][4]})
+        denied={}
+        browser.public_periods(rows,"乙",115,12,{9:"公11"},reasons=denied)
+        self.assertFalse(denied)
+        p=Person("甲","隊員",["○"]*8+["連公"],[""]*8+["公11"],public_leave=spans,
+                 details={9:[["連休(公假)","08–20","8",""]]})
+        with patch.object(browser,"notice_link",True),patch.object(browser,"notice_rows",return_value=[source]):
+            browser.check_notices([p],115,12,lambda _:None,lambda:False,{"甲":reasons})
+            self.assertEqual(p.notices[9][0]["state"],"符合")
+            self.assertEqual(p.notices[9][0]["hours"],["08-12","13-17"])
+            browser.check_notices([p],115,12,lambda _:None,lambda:False,{"甲":{9:"其他班別"}})
+            self.assertEqual(p.notices[9][0]["state"],"符合")
+        self.assertFalse(browser.full_public_day(p.details[9],["08-12","13-16"]))
+        self.assertFalse(browser.full_public_day(p.details[9],["08-13","12-16"]))
+
+    def test_local_notice_job_no_duty_login(self):
+        from qt_app import overtime_dialog as q
+        from unittest.mock import patch
+        job={"token":"demo","lease":"one","month":"115-12"}
+        calls=[]
+        def send(payload):
+            calls.append(payload)
+            if payload["action"]=="claim":
+                self.assertTrue(payload["noticeOcr"])
+                return {"noticeOcr":job}
+            if payload["action"]=="ocrChunk":
+                return dict(size=3,chunk="YWJj")
+        with patch.object(q,"local_notice_text",side_effect=OSError),patch.object(q,"personal") as login:
+            q.execute_one(send,{},None,None,lambda:False,channel="independent")
+            login.assert_not_called()
+        self.assertEqual([r["action"] for r in calls],["claim","ocrChunk","ocrResult"])
+        self.assertEqual(calls[-1]["fields"],{})
+
+    def test_notice_screenshot_fields(self):
+        from qt_app.overtime_dialog import notice_fields
+        text = ("【重要】115年度職業安全衛生對策共識營第4梯次\n辦理日期：115年12月17日（星期四）上午9時至下午4時。"
+                "請於115年11月11日前提交。公假時段：請依規定覈實辦理公假登記，時間為7時至18時（人事室）。"
+                "核予工時：本案得核予工時時段為9時至12時及13時至16時，合計6小時。")
+        fields=notice_fields(text,"115-12")
+        self.assertEqual((fields["day"],fields["leave"],fields["hours"]),(17,"07-18",["09-12","13-16"]))
+        self.assertNotIn("day",notice_fields(text,"115-11"))
+        self.assertFalse(notice_fields("報名截止115年12月5日，公假07-18","115-12").get("hours"))
+
     def test_notice_matching(self):
         from app_core.overtime_browser import notice_match
         source = ("115-11",25,10,"a"*36,"115年度化災搶救基礎班","第二梯次12月8日至10日，每日6時至19時公假。工時計算：每日8時至12時、13時至17時。")
@@ -644,7 +694,8 @@ class TestOvertime(unittest.TestCase):
         raw = snapshot(p,12,defaults(115))
         raw.pop("public_leave",None)
         task = dict(action="missing",month="115-12",previous={"people":[raw]})
-        def lookup(*args):
+        def lookup(*args,reasons):
+            self.assertEqual(reasons,{})
             self.assertEqual(args[4],set())
             self.assertEqual(args[7],{1:"公10",2:"公3"})
             args[8].update({1:["08-18"],2:["09-12"]})

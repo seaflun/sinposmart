@@ -830,16 +830,17 @@ def _daily_parts(a,b,year,month,wanted,*,fire_start=False):
     return parts
 
 
-def public_periods(rows, name, year, month, wanted, warnings=None):
+def public_periods(rows, name, year, month, wanted, warnings=None, reasons=None):
     """Only match the employee's approved leave, never derive times from the duty plan."""
     groups = defaultdict(dict)
     hourly = defaultdict(dict)
+    titles = defaultdict(set)
     for row in rows:
         if len(row)==7:
             row = [*row[:4],"",*row[4:]]
         if len(row) != 8:
             continue
-        doc, unit, person, kind, _, period, status, _ = (v.strip() for v in row)
+        doc, unit, person, kind, reason, period, status, _ = (v.strip() for v in row)
         kind = "".join(kind.split()).replace("（","(").replace("）",")").replace("／","/")
         if (not doc or unit != "新坡分隊" or person != name or status != "核准"
                 or kind not in ("超勤補休","加班(停休)補休","休假/慰勞假","公假","輪休公假","請假(公假)","請假（公假）","補休","補休假","請休","休假",
@@ -871,6 +872,7 @@ def public_periods(rows, name, year, month, wanted, warnings=None):
         for anchor,x,y in daily or _duty_parts(a,b):
             if (anchor.year,anchor.month)==(year+1911,month) and anchor.day in wanted:
                 groups[anchor.day][doc,x,y] = (x,y)
+                titles[anchor.day].add(reason)
         if warnings is not None and (a.year,a.month)==(year+1911,month):
             label = f"公假核准區間 {a:%m/%d %H:%M}～{b:%m/%d %H:%M}"
             if shifted:
@@ -912,6 +914,10 @@ def public_periods(rows, name, year, month, wanted, warnings=None):
             continue
         def clock(dt):
             return dt.strftime("%H:%M" if dt.minute else "%H")
+        if reasons is not None and len(titles[day])==1:
+            title = next(iter(titles[day]))
+            if title and len(title)<=240:
+                reasons[day] = title
         result[day] = [("翌日 " if a.day!=day else "")+clock(a)+"-"+("翌日 " if b.date()!=a.date() else "")+clock(b) for a,b in spans]
     if warnings is not None:
         for day, code in wanted.items():
@@ -931,7 +937,7 @@ def public_periods(rows, name, year, month, wanted, warnings=None):
     return result
 
 
-def completed_records(driver, name, year, month, wanted, check, leave=None, public_leave=None, warnings=None):
+def completed_records(driver, name, year, month, wanted, check, leave=None, public_leave=None, warnings=None, reasons=None):
     from selenium.common.exceptions import StaleElementReferenceException, NoSuchFrameException
     wait = WebDriverWait(driver, 30, ignored_exceptions=(StaleElementReferenceException, NoSuchFrameException))
 
@@ -1078,7 +1084,7 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
                 more = [e for e in links if e.is_displayed() and e.text.strip() in ("下一頁", ">", "›", "下頁")]
             if not more:
                 if leave and public_leave is not None:
-                    public_leave.update(public_periods(leave_rows, name, year, month, leave, warnings))
+                    public_leave.update(public_periods(leave_rows, name, year, month, leave, warnings, reasons))
                 return dict(results)
             next_link, = more
             next_link.click()
@@ -1091,7 +1097,7 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
         raise PortalError(stage+"未完成") from exc
 
 
-def personal(root, name, year, month, wanted, progress, cancelled, leave=None, public_leave=None, warnings=None, *, check_account=None):
+def personal(root, name, year, month, wanted, progress, cancelled, leave=None, public_leave=None, warnings=None, *, check_account=None, reasons=None):
     from app_core.login_verifier import run_oa_login
 
     def check():
@@ -1114,7 +1120,7 @@ def personal(root, name, year, month, wanted, progress, cancelled, leave=None, p
             raise
         except Exception as exc:
             raise login_failure(exc) from None
-        return completed_records(driver, name, year, month, wanted, check, leave, public_leave, warnings)
+        return completed_records(driver, name, year, month, wanted, check, leave, public_leave, warnings, reasons)
     finally:
         driver.quit()
 
@@ -1375,6 +1381,20 @@ def notice_hours(body, ordinal):
     return []
 
 
+def full_public_day(entries, slots):
+    if (len(entries)!=1 or entries[0][0]!="連休(公假)" or str(entries[0][2])!="8"):
+        return False
+    work = set()
+    for slot in slots:
+        if not re.fullmatch(r"\d\d-\d\d",slot):
+            return False
+        start,end = map(int,slot.split("-"))
+        if not 0<=start<end<=24 or work.intersection(range(start,end)):
+            return False
+        work.update(range(start,end))
+    return len(work)>=8
+
+
 def notice_match(rows, year, month, day, reason, entries):
     key = training_key(reason)
     matches = []
@@ -1404,7 +1424,8 @@ def notice_match(rows, year, month, day, reason, entries):
     if len(schedules)>1 or any("取消" in m["title"] or "延期" in m["title"] for m in matches):
         status = "通報衝突"
     elif ref["hours"] and actual:
-        status = "符合" if sorted(ref["hours"])==actual else "工時不符"
+        matches_hours = full_public_day(entries,ref["hours"]) if entries[0][0]=="連休(公假)" else sorted(ref["hours"])==actual
+        status = "符合" if matches_hours else "工時不符"
     return dict(ref,state=status)
 
 
@@ -1554,16 +1575,18 @@ def supplement_signed_hours(work,year,month,cancelled):
                 continue
             number,slots = approved
             actual = sorted(e[1].replace("–","-").replace(":00","") for e in entries)
-            ref.update(state="符合" if actual==slots else "工時不符",hours=slots,
+            matches = full_public_day(entries,slots) if entries[0][0]=="連休(公假)" else actual==slots
+            ref.update(state="符合" if matches else "工時不符",hours=slots,
                        excerpt=f"簽准文第 {number} 頁核准工時 "+"、".join(slots))
     finally:
         browser.close()
 
 
-def check_notices(people, year, month, progress, cancelled):
+def check_notices(people, year, month, progress, cancelled, reasons=None):
     if notice_link is None:
         return
     work = []
+    previous = {id(p):p.notices for p in people}
     for p in people:
         p.notices = {}
         for day,cell in enumerate(p.top,1):
@@ -1599,9 +1622,21 @@ def check_notices(people, year, month, progress, cancelled):
                     match["state"] = "路程待確認"
                 p.notices[day] = [match]
             else:
-                p.notices[day] = [{"state":"查無通報"}]
+                reason = (reasons or {}).get(p.name,{}).get(day)
+                p.notices[day] = [notice_match(rows,year,month,day,reason,[]) if reason else {"state":"查無通報"}]
         else:
-            p.notices[day] = [notice_match(rows,year,month,day,k,v) for k,v in groups.items()]
+            refs = [notice_match(rows,year,month,day,k,v) for k,v in groups.items()]
+            if len(refs)==1 and refs[0]["state"]=="查無通報":
+                prior = previous[id(p)].get(day,[])
+                reason = (reasons or {}).get(p.name,{}).get(day)
+                if (not entries[0][3].strip() and len(prior)==1 and prior[0].get("source")
+                        and prior[0]["state"]=="符合" and full_public_day(entries,prior[0].get("hours",[]))):
+                    refs = [dict(prior[0])]
+                elif reason:
+                    refs = [notice_match(rows,year,month,day,reason,entries)]
+                    if refs[0].get("source"):
+                        entries[:] = [(*e[:3],reason) for e in entries]
+            p.notices[day] = refs
         for ref in p.notices[day]:
             if incomplete and ref["state"] in ("查無通報","符合"):
                 ref["state"] = "通報讀取不完整"
