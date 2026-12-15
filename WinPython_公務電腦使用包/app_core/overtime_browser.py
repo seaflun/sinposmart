@@ -1311,7 +1311,7 @@ def read_changes(key,people,year,month,edges=None,rule=None):
         p.rest_changes = [r for r in changes[p.name] if tuple(r[3:]) not in blocked]
 
 
-def notice_rows(year, month):
+def notice_rows(year, month, *, include_titles=False):
     book,key = export_book(notice_link(datetime(year+1911,month,1,12)))
     rows = []
     try:
@@ -1319,8 +1319,8 @@ def notice_rows(year, month):
             sheet = book[f"{d}號"]
             for r,(title,body) in enumerate(sheet.iter_rows(min_row=3,max_row=250,min_col=4,max_col=5,
                                                            values_only=True),3):
-                if title and body:
-                    rows.append((f"{year}-{month:02}",d,r,key,str(title),str(body)))
+                if title and (body or include_titles):
+                    rows.append((f"{year}-{month:02}",d,r,key,str(title),str(body or "")))
     finally:
         book.close()
     return rows

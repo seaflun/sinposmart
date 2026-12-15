@@ -724,6 +724,44 @@ $result=Wait-WindowsResult $reader.RecognizeAsync($bitmap) ([Windows.Media.Ocr.O
     return base64.b64decode(process.stdout,validate=True).decode("utf8")
 
 
+def process_notice_search(send,ticket,cancelled):
+    from app_core.overtime_browser import notice_rows
+    import unicodedata
+    def normalize(text):
+        return unicodedata.normalize("NFKC",text).casefold()
+    terms=normalize(ticket["keyword"]).split()
+    sensitive=re.compile(r"網址|https?://|電話|名冊|聯絡|電子信箱|@|\d{8}|tyfd|密碼|帳號|身分證",re.I)
+    hits,missing=[],[]
+    more=False
+    for ym in sorted(ticket["months"],reverse=True):
+        if cancelled():
+            return
+        try:
+            rows=notice_rows(*map(int,ym.split("-")),include_titles=True)
+        except Exception:
+            missing.append(ym)
+            continue
+        for month,tab,row,source,title,body in reversed(rows):
+            if cancelled():
+                return
+            text=normalize(title+" "+body)
+            if not all(term in text for term in terms) or sensitive.search(title) or not title.strip():
+                continue
+            if len(hits)>=60:
+                more=True
+                break
+            lines=[line.strip() for line in body.splitlines() if line.strip() and not sensitive.search(line)]
+            excerpt=" ".join(line for line in lines if re.search("工時|公假|辦理日期|訓練日期",line)
+                             or any(t in normalize(line) for t in terms))
+            fields=notice_fields(body,ticket["month"])
+            hits.append(dict(source=source,month=month,tab=tab,row=row,title=title.strip()[:160],
+                             excerpt=(excerpt or " ".join(lines))[:480],hours=fields.get("hours",[]),
+                             day=fields.get("day"),leave=fields.get("leave","")))
+    if not cancelled():
+        send(dict(action="noticeSearchResult",lease=ticket["lease"],token=ticket["token"],
+                  hits=hits,missing=missing,more=more))
+
+
 def process_notice_ocr(send,ticket,cancelled):
     fields={}
     try:
@@ -752,7 +790,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
     if channel=="independent":
         if directory is None and root:
             directory = staff_directory(root)
-        claim.update(pid=os.getpid(), version=WORKER_VERSION, teamWriter=True, noticeOcr=True,
+        claim.update(pid=os.getpid(), version=WORKER_VERSION, teamWriter=True, noticeOcr=True, noticeSearch=True,
                      team=True, directReview=True, cleanup=True)
     if directory is not None:
         claim["staffSupport"] = True
@@ -761,6 +799,9 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
         request = reply["bind"]
         claim["binding"] = dict(job=request["job"],ids=[directory.get(n,"") for n in request["names"]])
         reply = send(claim)
+    if channel=="independent" and reply.get("noticeSearch"):
+        process_notice_search(send,reply["noticeSearch"],cancelled)
+        return
     if channel=="independent" and reply.get("noticeOcr"):
         process_notice_ocr(send,reply["noticeOcr"],cancelled)
         return
@@ -882,7 +923,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.15.1810"
+WORKER_VERSION = "2026.12.15.1908"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

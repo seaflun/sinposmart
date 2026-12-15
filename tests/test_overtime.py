@@ -531,6 +531,44 @@ class TestOvertime(unittest.TestCase):
         self.assertFalse(browser.full_public_day(p.details[9],["08-12","13-16"]))
         self.assertFalse(browser.full_public_day(p.details[9],["08-13","12-16"]))
 
+    def test_sheet_search_includes_title_only(self):
+        from app_core import overtime_browser as browser
+        from unittest.mock import patch
+        from openpyxl import Workbook
+        book=Workbook()
+        for day in range(1,32):
+            book.create_sheet(f"{day}號")
+        book["18號"]["D4"]="安全官複訓"
+        with patch.object(browser,"notice_link",return_value="test"),patch.object(
+                browser,"export_book",return_value=(book,"a"*30)):
+            self.assertEqual(browser.notice_rows(115,12),[])
+            self.assertEqual(browser.notice_rows(115,12,include_titles=True),
+                             [("115-12",18,4,"a"*30,"安全官複訓","")])
+
+    def test_notice_keyword_search(self):
+        from qt_app import overtime_dialog as q
+        from app_core import overtime_browser as browser
+        from unittest.mock import patch
+        ticket=dict(token="abc",lease="def",month="115-01",months=["115-01","114-12"],keyword="安全官 Ａ班")
+        calls=[]
+        def send(data):
+            calls.append(data)
+            if data["action"]=="claim":
+                self.assertTrue(data["noticeSearch"])
+                return {"noticeSearch":ticket}
+        rows=[("114-12",18,4,"b"*30,"安全官複訓","A班\n辦理日期：115年1月17日\n公假時段：7時至18時\n核予工時：9時至12時及13時至16時\n電話12345678"),
+              ("114-12",18,5,"b"*30,"安全官其他","B班")]
+        with patch.object(browser,"notice_rows",side_effect=[OSError(),rows]),patch.object(q,"personal") as login:
+            q.execute_one(send,{},None,None,lambda:False,channel="independent")
+            login.assert_not_called()
+        reply=calls[-1]
+        self.assertEqual(reply["action"],"noticeSearchResult")
+        self.assertEqual(reply["missing"],["115-01"])
+        self.assertEqual(len(reply["hits"]),1)
+        self.assertEqual(reply["hits"][0]["day"],17)
+        self.assertEqual(reply["hits"][0]["hours"],["09-12","13-16"])
+        self.assertNotIn("12345678",str(reply))
+
     def test_local_notice_job_no_duty_login(self):
         from qt_app import overtime_dialog as q
         from unittest.mock import patch
