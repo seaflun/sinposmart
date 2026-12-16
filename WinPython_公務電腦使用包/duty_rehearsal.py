@@ -113,7 +113,7 @@ TRAINING_REASON = {
     "器材車、化學(處理)車": "裝備器材保養",
 }
 
-NON_EXTERNAL_DUTY_COLUMNS = {"值班", "救護", "救護2車", "備勤", "休息", "檢核欄"}
+NON_EXTERNAL_DUTY_COLUMNS = {"值班", "緊急救護", "救護", "救護2車", "備勤", "休息", "檢核欄"}
 
 
 # Data models
@@ -3708,6 +3708,7 @@ def planned_actions(
         end_hour = int(work_time[:2])
         probe_hour = end_hour - 1 if end_hour != 12 else 11
         attendees = (set(people_at(today, probe_hour, "救護"))
+            | set(people_at(today, probe_hour, "緊急救護"))
             | set(people_at(today, probe_hour, "救護2車")) | set(people_at(today, probe_hour, "備勤")))
         attendees -= set(people_at(today, probe_hour, "值班"))
         attendees -= set(people_at(today, probe_hour, "休息"))
@@ -3770,10 +3771,10 @@ def planned_actions(
 
 
 def refresh_ambulance_schedule_actions(data: dict[str, Any]) -> None:
-    """重建含救護2車的快取分類，保留完成識別與其他獨立任務。"""
+    """重建含緊急救護或救護2車的快取分類，保留完成識別與其他獨立任務。"""
     if not any(
         isinstance(sheet, dict) and any(
-            isinstance(row, dict) and "救護2車" in (row.get("columns") or {})
+            isinstance(row, dict) and any(name in (row.get("columns") or {}) for name in ("救護2車", "緊急救護"))
             for row in sheet.get("rows", [])
         )
         for sheet in (data.get("today"), data.get("yesterday"), data.get("tomorrow"))

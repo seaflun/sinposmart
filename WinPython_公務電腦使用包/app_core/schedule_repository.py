@@ -132,7 +132,7 @@ class ScheduleRepository:
         payload["target_date"] = target_roc_date
         if any(
             isinstance(sheet, dict) and any(
-                isinstance(row, dict) and "救護2車" in (row.get("columns") or {})
+                isinstance(row, dict) and any(name in (row.get("columns") or {}) for name in ("救護2車", "緊急救護"))
                 for row in sheet.get("rows", [])
             )
             for sheet in (payload.get("today"), payload.get("yesterday"), payload.get("tomorrow"))

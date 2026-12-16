@@ -814,6 +814,11 @@ def classify_with_work_logs(
     before = timedelta(minutes=args.before_minutes)
     after = timedelta(minutes=args.after_minutes)
     work_before = timedelta(minutes=args.work_before_minutes)
+    overnight_cases = [
+        case for case in cases
+        if selected_date and case.work_start and case.work_start.date() == selected_date
+        and case.return_time and case.return_time.date() > selected_date
+    ]
     results: list[Result] = []
 
     for source in sources:
@@ -827,9 +832,13 @@ def classify_with_work_logs(
         video_end = source_time
         video_start = video_end - video_duration
         if selected_date and not video_overlaps_selected_date(video_start, video_end, selected_date):
-            continue
-
-        case = choose_case(video_start, video_end, cases, before, after, work_before)
+            if video_start.date() < selected_date or not overnight_cases:
+                continue
+            case = choose_case(video_start, video_end, overnight_cases, before, after, work_before)
+            if case is None:
+                continue
+        else:
+            case = choose_case(video_start, video_end, cases, before, after, work_before)
         if case is None:
             results.append(
                 Result(

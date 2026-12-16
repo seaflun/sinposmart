@@ -286,11 +286,11 @@ Item {
         objectName: "alarmReminderWindow"
         readonly property var alarm: alarmWindows.controller.pendingAlarm
         property string acknowledgementError: ""
-        title: "SinpoSmart · 鬧鐘提醒"
+        title: "鬧鐘提醒"
         flags: Qt.Window | Qt.CustomizeWindowHint | Qt.WindowTitleHint | Qt.WindowStaysOnTopHint
         transientParent: null
         color: Design.background
-        width: 420
+        width: 500
         minimumWidth: 360
         height: Math.max(190, reminderBody.implicitHeight + 40)
         visible: alarmWindows.controller.pendingCount > 0
@@ -327,8 +327,8 @@ Item {
                 text: reminder.alarm.text || ""
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
-                font.pixelSize: Design.panelTitleSize
-                font.bold: true
+                font.pixelSize: 28
+                font.weight: Font.ExtraBold
                 color: Design.text
             }
             Label {

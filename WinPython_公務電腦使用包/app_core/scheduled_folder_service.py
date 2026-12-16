@@ -13,9 +13,12 @@ from pathlib import Path
 from typing import Callable
 
 
+DAILY_SCREENSHOT_DIR = "每日勤務表截圖"
+NIGHT_SCREENSHOT_DIR = "夜間勤務截圖"
+
 SCREENSHOT_FOLDER_SCHEDULE = {
-    "1045": "每日勤務表",
-    "2155": "夜間勤務",
+    "1045": DAILY_SCREENSHOT_DIR,
+    "2155": NIGHT_SCREENSHOT_DIR,
 }
 
 

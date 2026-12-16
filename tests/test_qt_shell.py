@@ -3097,6 +3097,129 @@ class DutySheetServiceTests(unittest.TestCase):
         fill_brigade_google_form(driver, values)
         self.assertEqual(items[2].field.value, "")
 
+    def test_training_rotation_and_independent_deduction(self):
+        from app_core.duty_sheet_service import DutySheetService
+        service = DutySheetService(Path("."))
+        rows = [["115年12月份"], ["", "", "6", "26"], ["", "", "甲", "乙"]]
+        rows += [[str(d), "", "公" if d <= 18 else "請" if d == 21 else "休",
+                  "休" if d == 9 else "公"] for d in range(8, 22)]
+        members = {6: {"name": "甲", "kind": "隊員"}, 26: {"name": "乙", "kind": "隊員"}}
+        data = dict(people="26", start="2026/12/08", end="2026/12/10", training="複訓",
+                    deduct=False, mode="自動", detail="")
+        plan = service.training_plan(data, rows, members)
+        self.assertEqual(plan["days"]["26"]["2026/12/09"], "輪休公假")
+        self.assertEqual(plan["days"]["26"]["2026/12/08"], "公假")
+        data.update(people="06", start="2026/12/14", end="2026/12/18", deduct=True,
+                    ds="2026/12/14", de="2026/12/21", training="車禍救援進階班")
+        plan = service.training_plan(data, rows, members)
+        self.assertEqual(plan["reason"], "車禍救援進階班加請假達七日以上")
+        self.assertEqual(len(plan["days"]["06"]), 5)
+        self.assertIn("12/14-12/21 車禍救援進階班加請假達七日以上，符合內勤請假規定，可扣除人力。", plan["preview"])
+
+        with tempfile.TemporaryDirectory() as directory:
+            service = DutySheetService(Path(directory))
+            service.save_training(plan, "")
+            self.assertEqual(service._personnel_snapshot("2026/12/19"),
+                             ((("06",), "車禍救援進階班加請假達七日以上"),))
+            self.assertEqual(len(service._personnel_snapshot("2026/12/14")), 2)
+            self.assertEqual(service._personnel_snapshot("2026/12/22"), ())
+            self.assertEqual(service._personnel_detail_snapshot("2026/12/21")[0][1:3],
+                             ("2026/12/14", "2026/12/21"))
+            rows[-1][2] = "超"
+            self.assertEqual(service.training_plan(data, rows, members)["reason"], plan["reason"])
+
+    def test_personnel_display_unifies_legacy_and_combined_dates(self):
+        from qt_app.controllers.duty_sheet_controller import personnel_display_lines
+        row = dict(people=["22"], start_date="2026/12/21", end_date="2026/12/27", reason="請假達7日以上")
+        self.assertEqual(personnel_display_lines(row), [
+            dict(kind="扣除人力", detail="22（請假達七日以上）", period="12/21–12/27", count="7 天")])
+        self.assertEqual(row["reason"], "請假達7日以上")
+        data = dict(deduct=True, ds="2026/12/14", de="2026/12/21", training="宣導進階班",
+                    start="2026/12/14", end="2026/12/18")
+        days = {f"2026/12/{d}": "公假" for d in range(14, 19)}
+        plan = dict(input=data, reason="宣導進階班加請假達七日以上", days={"17": days})
+        lines = personnel_display_lines(dict(row, people=["17"], plan=plan))
+        self.assertEqual([x["period"] for x in lines], ["12/14–12/21", "12/14–12/18"])
+        self.assertEqual([x["count"] for x in lines], ["8 天", "5 天"])
+        days["2026/12/16"] = "輪休"
+        self.assertEqual(personnel_display_lines(dict(row, people=["17"], plan=plan))[1]["period"],
+                         "12/14–12/15、12/17–12/18")
+
+    def test_personnel_display_only_shows_entry_lines(self):
+        from qt_app.controllers.duty_sheet_controller import personnel_display_lines
+        data = dict(training="TP訓", start="2026/04/13", end="2026/12/20", deduct=True,
+                    ds="2026/04/13", de="2026/12/20")
+        days = {f"2026/12/{d:02d}": "輪休" if d in (5, 6, 12, 13, 19, 20) else "公假"
+                for d in range(1, 21)}
+        row = dict(people=["20", "22"], plan=dict(input=data, reason="TP訓", days={"20": days, "22": days}))
+        self.assertEqual([(line["kind"], line["count"]) for line in personnel_display_lines(row)],
+                         [("扣除人力", "252 天"), ("公假", "14 天")])
+        self.assertEqual(days["2026/12/19"], "輪休")
+        data["deduct"] = False
+        days["2026/12/19"] = "輪休公假"
+        self.assertEqual([line["kind"] for line in personnel_display_lines(row)], ["公假", "輪休公假"])
+
+    def test_long_training_month_rollover_and_expiry(self):
+        from datetime import datetime
+        from unittest.mock import patch
+        from app_core.duty_sheet_service import DutySheetService, DutySheetValidationError
+        members = {20: {"name": "甲", "kind": "隊員"}}
+        rows = [["115年12月份"], ["", "", "20"], ["", "", "甲"]]
+        rows += [[str(d), "", "休" if d == 19 else "公"] for d in range(1, 32)]
+        data = dict(people="20", start="2026/04/13", end="2026/12/20", training="TP訓",
+                    deduct=True, ds="2026/04/13", de="2026/12/20", mode="自動", detail="")
+        with tempfile.TemporaryDirectory() as directory:
+            service = DutySheetService(Path(directory))
+            plan = service.training_plan(data, rows, members)
+            service.save_training(plan, "")
+            self.assertIn("04/13-12/20 TP訓練", plan["preview"])
+            self.assertNotIn("輪休公假", plan["preview"])
+            self.assertEqual(service._personnel_snapshot("2026/12/19"), ((("20",), "TP訓"),))
+            self.assertIn((("20",), "公假：TP訓"), service._personnel_snapshot("2026/12/18"))
+            partial = service.training_plan(dict(data, de="2026/12/18"), rows, members)
+            self.assertIn("輪休公假：20", partial["preview"])
+            old = service.load_personnel_deductions(include_expired=True)
+            old[0]["plan"]["days"]["20"]["2026/12/19"] = "輪休公假"
+            old[0]["plan"]["summary"] += "\n輪休公假：20（TP訓）  12/19  共 1 天"
+            service._write_personnel_deductions(old)
+            self.assertNotIn("輪休公假", service.load_personnel_deductions(include_expired=True)[0]["plan"]["summary"])
+            self.assertEqual(service._personnel_snapshot("2026/12/19"), ((("20",), "TP訓"),))
+            self.assertEqual(service._personnel_snapshot("2026/12/21"), ())
+            data.update(end="2027/01/01", de="2027/01/03")
+            record = service.load_personnel_deductions(include_expired=True)[0]
+            service.save_training(service.training_plan(data, rows, members), record["id"])
+            stored = service.load_personnel_deductions(include_expired=True)
+            with self.assertRaises(DutySheetValidationError):
+                service._personnel_snapshot("2027/01/01", source_records=stored)
+            january = [["116年1月份"], ["", "", "20"], ["", "", "甲"], ["1", "", "休"]]
+            with patch.object(service, "_training_sources", return_value=(january, members)):
+                from app_core.duty_sheet_service import DutySheetRequest
+                book = Path(directory) / "fixture.xlsx"
+                book.write_bytes(b"fixture")
+                req = DutySheetRequest("user", "fixture", str(book), "2027/01/01", "a", "b", "c", "d", False)
+                result = service.validate(req)
+            self.assertEqual(result.personnel_deduction_details[0][1:3], ("2026/04/13", "2027/01/03"))
+            with patch.object(service, "_training_sources", return_value=(rows, members)):
+                with self.assertRaises(DutySheetValidationError):
+                    service.validate(req)
+            self.assertEqual(result.personnel_deductions, ((("20",), "TP訓加請假達七日以上"),))
+            self.assertEqual(len(service._personnel_snapshot("2027/01/03")), 1)
+            self.assertEqual(service.load_personnel_deductions(datetime(2027, 1, 4)), [])
+            self.assertEqual(len(service.load_personnel_deductions(include_expired=True)), 1)
+
+    def test_deduction_without_training_and_manual_reasons(self):
+        from app_core.duty_sheet_service import DutySheetService
+        service = DutySheetService(Path("."))
+        members = {6: {"name": "甲", "kind": "隊員"}}
+        data = dict(people="6", training="", deduct=True, ds="2026/12/19", de="2026/12/20")
+        for mode, detail, expected in (("連續請假", "", "請假"), ("特殊假別", "陪產假", "陪產假"),
+                                       ("內勤專責勤務", "", "內勤上班制度，專責值班"),
+                                       ("其他自訂", "支援勤務", "支援勤務")):
+            plan = service.training_plan(dict(data, mode=mode, detail=detail), [], members)
+            self.assertEqual(plan["reason"], expected)
+            self.assertEqual(plan["days"], {})
+            self.assertIn(expected + "，可扣除人力。", plan["preview"])
+
     def test_brigade_form_draft_uses_workbook_officers_and_excludes_trainees(self):
         from openpyxl import Workbook
         from app_core.duty_sheet_service import build_brigade_form_draft
@@ -3154,8 +3277,18 @@ class DutySheetServiceTests(unittest.TestCase):
             "值班2小時18-20；領取大小氧2小時16-18；車輛駕訓2小時10-12；"
             "救護二車9小時09-10、12-16、20-24")
         self.assertEqual((values["officers_on_duty"], values["officers_total"], values["people_on_duty"]), (2, 5, 3))
-        self.assertIn("隊員 隊員庚TP訓練期間(4/13-12/18)符合內勤請假規定，可扣除人力。", values["notes"])
+        self.assertIn("隊員 隊員庚 04/13-12/18 TP訓練，可扣除人力。", values["notes"])
         self.assertEqual(draft["warnings"], [])
+
+        combined = build_brigade_form_draft(book, "2026/12/11", [
+            dict(deductions[0], people=["08", "22", "02"]), deductions[0]])
+        self.assertEqual(combined["values"]["notes"],
+                         "隊員 隊員己、隊員庚 04/13-12/18 TP訓練，可扣除人力。\n"
+                         "小隊長 小隊長乙 04/13-12/18 TP訓練，可扣除人力。")
+        extra = dict(deductions[0], reason="輪休公假：事故安全官複訓")
+        stop = dict(deductions[0], reason="停休：支援")
+        special = build_brigade_form_draft(book, "2026/12/11", deductions + [extra, stop])
+        self.assertEqual(special["values"]["notes"], values["notes"])
 
         sheet.cell(10, 4, "5,22,29")
         unlisted = build_brigade_form_draft(book, "2026/12/11", [])
@@ -3199,7 +3332,7 @@ class DutySheetServiceTests(unittest.TestCase):
         long_leave = build_brigade_form_draft(book, "2026/12/11", [{"people": ["22"],
             "start_date": "2026/12/05", "end_date": "2026/12/11", "reason": "12/05-12/11請假達7日以上"}])
         self.assertEqual(long_leave["values"]["notes"],
-            "隊員 隊員庚(12/5-12/11)請假達七日以上，符合內勤請假規定，可扣除人力。")
+            "隊員 隊員庚 12/05-12/11 請假達七日以上，符合內勤請假規定，可扣除人力。")
 
         sheet.cell(11, 43, "上班")
         sheet.cell(21, 53, 3)
@@ -3377,7 +3510,7 @@ class DutySheetServiceTests(unittest.TestCase):
             self.assertEqual(frozen.personnel_deduction_details,
                              ((("20", "22"), "2099/11/01", "2099/11/03", "TP訓"),))
             summary = service.confirmation_summary(frozen)
-            self.assertIn("扣除人力情形：\n20、22 TP訓", summary)
+            self.assertIn("人力及假別設定：\n20、22 TP訓", summary)
             self.assertNotIn("fixture-password", summary)
             service.save_personnel_deduction("20", "2099/11/01", "2099/11/04", "公差", row["id"])
             self.assertEqual(service.validate(frozen).personnel_deductions, frozen.personnel_deductions)
@@ -3386,7 +3519,7 @@ class DutySheetServiceTests(unittest.TestCase):
             self.assertEqual(service.validate(request).personnel_deductions, ((("20",), "公差"),))
             outside = service.validate(DutySheetRequest("u", "p", str(book), "2099/11/05", "a", "b", "c", "d", False))
             self.assertEqual(outside.personnel_deductions, ())
-            self.assertIn("扣除人力情形：\n無", service.confirmation_summary(outside))
+            self.assertIn("人力及假別設定：\n無", service.confirmation_summary(outside))
 
     def test_long_leave_annotation_uses_recorded_dates_and_the_target_duty_day(self):
         from app_core.duty_sheet_service import DutySheetService
@@ -11892,12 +12025,12 @@ class ScheduledFolderServiceTests(unittest.TestCase):
 
             self.assertIsNone(service.check_and_open(datetime(2026, 7, 29, 10, 44, 59)))
             daily = service.check_and_open(datetime(2026, 7, 29, 10, 45, 0))
-            self.assertEqual(daily, Path(temp_dir) / "每日勤務表")
+            self.assertEqual(daily, Path(temp_dir) / "每日勤務表截圖")
             self.assertTrue(daily.is_dir())
             self.assertIsNone(service.check_and_open(datetime(2026, 7, 29, 10, 45, 45)))
             self.assertIsNone(service.check_and_open(datetime(2026, 7, 29, 16, 30, 0)))
             night = service.check_and_open(datetime(2026, 7, 29, 21, 55, 0))
-            self.assertEqual(night, Path(temp_dir) / "夜間勤務")
+            self.assertEqual(night, Path(temp_dir) / "夜間勤務截圖")
             self.assertEqual(events, ["desktop", daily, "desktop", night])
 
             next_day = service.check_and_open(datetime(2026, 7, 30, 10, 45, 0))
@@ -15910,6 +16043,32 @@ class QtShellTests(unittest.TestCase):
                 self.assertTrue(dialog.property("visible"))
                 fields = {key: window.findChild(QObject, "dutyPersonnelDeduction" + key + "Field")
                           for key in ("People", "StartDate", "EndDate", "Reason")}
+                category = window.findChild(QObject, "dutyPersonnelDeductionCategory")
+                self.assertEqual(category.property("currentIndex"), 5)
+                fields["People"].setProperty("text", "26")
+                fields["Reason"].setProperty("text", "複訓")
+                fields["StartDate"].setProperty("text", "2099/11/01")
+                fields["EndDate"].setProperty("text", "2099/11/02")
+                import rest_time_automation  # Load the CSV parser before the timed GUI interaction.
+                def fixture_preview(data, path):
+                    return service.training_plan(data, [["188年11月份"], ["", "", "26"], ["", "", "甲"],
+                                                       ["1", "", "公"], ["2", "", "休"]],
+                                                 {26: {"name": "甲", "kind": "隊員"}})
+                service.preview_training = fixture_preview
+                save = window.findChild(QObject, "dutyPersonnelDeductionSaveButton")
+                self.assertTrue(QMetaObject.invokeMethod(save, "clicked", Qt.DirectConnection))
+                for _ in range(240):
+                    QTest.qWait(25)
+                    if dialog.property("preview") or dialog.property("errorText"):
+                        break
+                self.assertIn("輪休公假：26（複訓）", dialog.property("preview"), dialog.property("errorText"))
+                self.assertTrue(QMetaObject.invokeMethod(save, "clicked", Qt.DirectConnection))
+                QTest.qWait(50)
+                self.assertEqual(service._personnel_snapshot("2099/11/02"), ((("26",), "輪休公假：複訓"),))
+                self.assertTrue(duty.removePersonnelDeduction(service.load_personnel_deductions()[0]["id"]))
+                self.assertTrue(QMetaObject.invokeMethod(add, "clicked", Qt.DirectConnection))
+                QTest.qWait(25)
+                category.setProperty("currentIndex", 0)
                 for key, value in (("People", "20、22"), ("StartDate", "2099/11/01"),
                                    ("EndDate", "2099/11/03"), ("Reason", "TP訓")):
                     fields[key].setProperty("text", value)
@@ -15920,16 +16079,34 @@ class QtShellTests(unittest.TestCase):
                 rows = DutySheetService(root_dir).load_personnel_deductions()
                 self.assertEqual([(row["people"], row["reason"]) for row in rows], [(["20", "22"], "TP訓")])
                 record_id = rows[0]["id"]
+                line = find_visual("personnelDisplayLine_0_0")
+                labels = [child.property("text") for child in line.childItems()]
+                self.assertEqual(labels, ["扣除人力", "20、22（TP訓）", "11/01–11/03", "3 天"])
                 edit = find_visual("dutyPersonnelDeductionEditButton_0")
                 self.assertTrue(QMetaObject.invokeMethod(edit, "clicked", Qt.DirectConnection))
                 self.assertTrue(dialog.property("visible"))
-                fields["Reason"].setProperty("text", "公差")
+                category = window.findChild(QObject, "dutyPersonnelDeductionCategory")
+                self.assertEqual(category.property("currentText"), "扣除人力")
+                category.setProperty("currentIndex", 4)
+                self.assertEqual(category.property("currentText"), "停休")
+                category.setProperty("currentIndex", 2)
+                self.assertEqual(category.property("currentText"), "輪休公假")
+                fields["Reason"].setProperty("text", "事故安全官複訓")
                 self.assertTrue(QMetaObject.invokeMethod(save, "clicked", Qt.DirectConnection))
                 QTest.qWait(50)
                 self.assertFalse(dialog.property("visible"))
                 updated = DutySheetService(root_dir).load_personnel_deductions()
-                self.assertEqual((updated[0]["id"], updated[0]["reason"]), (record_id, "公差"))
+                self.assertEqual((updated[0]["id"], updated[0]["reason"]), (record_id, "輪休公假：事故安全官複訓"))
+                edit = find_visual("dutyPersonnelDeductionEditButton_0")
+                self.assertTrue(QMetaObject.invokeMethod(edit, "clicked", Qt.DirectConnection))
+                self.assertEqual(category.property("currentText"), "輪休公假")
+                self.assertEqual(fields["Reason"].property("text"), "事故安全官複訓")
+                self.assertTrue(QMetaObject.invokeMethod(window.findChild(QObject, "dutyPersonnelDeductionCancelButton"),
+                                                         "clicked", Qt.DirectConnection))
+                QTest.qWait(50)
                 self.assertTrue(QMetaObject.invokeMethod(add, "clicked", Qt.DirectConnection))
+                self.assertEqual(category.property("currentIndex"), 5)
+                category.setProperty("currentIndex", 0)
                 fields["People"].setProperty("text", "23")
                 fields["StartDate"].setProperty("text", "2099/11/04")
                 fields["EndDate"].setProperty("text", "2099/11/03")
@@ -16158,6 +16335,7 @@ ApplicationWindow {
                 self.assertLessEqual(notification.x() + notification.width(), notification.parentItem().width())
                 self.assertGreaterEqual(notification.width(), notification.implicitWidth())
                 click("dutyPersonnelDeductionAddButton")
+                find("dutyPersonnelDeductionCategory").setProperty("currentIndex", 0)
                 for field in ("StartDate", "EndDate"):
                     self.assertEqual(find("dutyPersonnelDeduction" + field + "Field").property("text"),
                                      "2026/10/30")
@@ -16182,7 +16360,7 @@ ApplicationWindow {
                 self.assertEqual(controller._pending_request.personnel_deductions, expected)
                 self.assertEqual(controller._pending_request.target_date, "2026/10/30")
                 confirmation = find("dutySheetConfirmation")
-                self.assertIn("扣除人力情形：\n20、22 TP訓", find("dutySheetConfirmationText").property("text"))
+                self.assertIn("人力及假別設定：\n20、22 TP訓", find("dutySheetConfirmationText").property("text"))
                 accept = confirmation.findChild(QObject, "appleDialogYesButton")
                 self.assertIsNotNone(accept)
                 entrypoint = project_dir / LEGACY_SCRIPT_NAME
@@ -19230,7 +19408,7 @@ ApplicationWindow {
         self.assertIn('objectName: "brigadeFormHistoryButton"', panel)
         self.assertLess(completion.index('text: "群組回報"'), completion.index('objectName: "dutySheetRunButton"'))
         self.assertLess(panel.index('text: "來源檔案及日期設定"'), panel.index('text: "主力車設定"'))
-        self.assertLess(panel.index('text: "主力車設定"'), panel.index('text: "扣除人力情形"'))
+        self.assertLess(panel.index('text: "主力車設定"'), panel.index('text: "人力及假別設定"'))
         self.assertNotIn('objectName: "dutySheetCloseButton"', panel)
         self.assertLess(panel.index('objectName: "dutySheetStatusBar"'), panel.index('objectName: "dutySheetRunButton"'))
 
@@ -19745,6 +19923,8 @@ ApplicationWindow {
                 raise AssertionError("明日快照不得啟動比較查詢")
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def __init__(self) -> None:
                 self.events = []
 
@@ -22609,6 +22789,8 @@ if return_code != 0 or loaded:
                             return f"車輛保養清點已完成：{request.target_date}"
 
                     class Sync:
+                        heartbeat_enabled = False
+
                         def __init__(self):
                             self.events = []
 
@@ -25393,6 +25575,8 @@ if return_code != 0 or loaded:
                 return FakeScheduleRepository().load_current()
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def __init__(self):
                 self.events = []
                 self.boards = []
@@ -25667,6 +25851,8 @@ if return_code != 0 or loaded:
         from qt_app.controllers.app_controller import AppController
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def __init__(self) -> None:
                 self.events = []
 
@@ -25977,6 +26163,8 @@ if return_code != 0 or loaded:
         from qt_app.controllers.app_controller import AppController
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def __init__(self) -> None:
                 self.events = []
 
@@ -26862,6 +27050,8 @@ if return_code != 0 or loaded:
         from qt_app.controllers.app_controller import AppController
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def __init__(self) -> None:
                 self.events = []
 
@@ -26900,6 +27090,8 @@ if return_code != 0 or loaded:
         from qt_app.controllers.app_controller import AppController
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def __init__(self) -> None:
                 self.events = []
                 self.boards = []
@@ -26943,6 +27135,8 @@ if return_code != 0 or loaded:
         from qt_app.controllers.app_controller import AppController
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             board_enabled = True
 
             def __init__(self) -> None:
@@ -26995,6 +27189,8 @@ if return_code != 0 or loaded:
         finished = threading.Event()
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def enqueue_event(self, _record_type, **_fields):
                 started.set()
                 release.wait(2)
@@ -27053,6 +27249,8 @@ if return_code != 0 or loaded:
                 return "車輛保養清點已完成。"
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def __init__(self) -> None:
                 self.events = []
 
@@ -27121,6 +27319,8 @@ if return_code != 0 or loaded:
         from qt_app.controllers.app_controller import AppController
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def __init__(self) -> None:
                 self.events = []
 
@@ -27177,6 +27377,8 @@ if return_code != 0 or loaded:
         from qt_app.controllers.app_controller import AppController
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def __init__(self) -> None:
                 self.events = []
 
@@ -27247,6 +27449,8 @@ if return_code != 0 or loaded:
         from qt_app.controllers.app_controller import AppController
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def __init__(self):
                 self.events = []
 
@@ -27307,6 +27511,8 @@ if return_code != 0 or loaded:
         from qt_app.controllers.app_controller import AppController
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def __init__(self) -> None:
                 self.events = []
 
@@ -27349,6 +27555,8 @@ if return_code != 0 or loaded:
         from qt_app.controllers.app_controller import AppController
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def __init__(self) -> None:
                 self.events = []
 
@@ -27589,6 +27797,8 @@ if return_code != 0 or loaded:
         from qt_app.controllers.tool_controller import ToolController
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def __init__(self) -> None:
                 self.events = []
 
@@ -27637,6 +27847,8 @@ if return_code != 0 or loaded:
         from qt_app.controllers.tool_controller import ToolController
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def __init__(self) -> None:
                 self.events = []
 
@@ -27722,6 +27934,8 @@ if return_code != 0 or loaded:
         from qt_app.controllers.tool_controller import ToolController
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def __init__(self):
                 self.events = []
 
@@ -27823,6 +28037,8 @@ if return_code != 0 or loaded:
         from qt_app.controllers.tool_controller import ToolController
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def __init__(self) -> None:
                 self.events = []
 
@@ -27870,6 +28086,8 @@ if return_code != 0 or loaded:
         from qt_app.controllers.tool_controller import ToolController
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def __init__(self) -> None:
                 self.events = []
 
@@ -27916,6 +28134,8 @@ if return_code != 0 or loaded:
         from qt_app.controllers.tool_controller import ToolController
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def __init__(self) -> None:
                 self.events = []
 
@@ -27996,6 +28216,8 @@ if return_code != 0 or loaded:
         from qt_app.controllers.tool_controller import ToolController
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def __init__(self) -> None:
                 self.events = []
 
@@ -32911,6 +33133,8 @@ if return_code != 0 or loaded:
                 )
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def enqueue_event(self, record_type, **_fields):
                 return {"record_type": record_type}
 
@@ -33272,6 +33496,8 @@ if return_code != 0 or loaded:
         from qt_app.main import create_engine
 
         class FakeOperationalSyncService:
+            heartbeat_enabled = False
+
             def __init__(self):
                 self.events = []
 
@@ -36113,7 +36339,11 @@ class SharedAlarmTests(unittest.TestCase):
             self.assertTrue(reminder.flags() & Qt.WindowType.WindowStaysOnTopHint)
             self.assertFalse(reminder.close())
             self.assertTrue(reminder.isVisible())
-            self.assertEqual(reminder.findChild(QObject, "firingAlarmText").property("text"), "測試鬧鐘 <第一則>")
+            self.assertEqual(reminder.property("title"), "鬧鐘提醒")
+            label = reminder.findChild(QObject, "firingAlarmText")
+            self.assertEqual(label.property("text"), "測試鬧鐘 <第一則>")
+            self.assertGreaterEqual(label.property("font").pixelSize(), 28)
+            self.assertTrue(label.property("font").bold())
             self.assertTrue(QMetaObject.invokeMethod(reminder.findChild(QObject, "acknowledgeAlarmButton"), "click"))
             self.assertFalse(reminder.isVisible())
             self.assertEqual(alarm.alarms[0]["nextDue"], "2026/12/05 15:01")

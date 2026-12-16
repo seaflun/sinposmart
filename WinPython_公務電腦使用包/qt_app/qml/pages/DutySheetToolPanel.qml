@@ -26,6 +26,13 @@ ToolSidePanel {
         dutyPersonnelDeductionPeopleField.text = "";
         dutyPersonnelDeductionStartDateField.text = dutyDateField.text;
         dutyPersonnelDeductionEndDateField.text = dutyDateField.text;
+        dutyPersonnelDeductionCategory.currentIndex = 5;
+        trainingEnabled.checked = true;
+        deductionEnabled.checked = false;
+        deductionMode.currentIndex = 0;
+        deductionDetail.text = "";
+        deductionStart.text = "";
+        deductionEnd.text = "";
         dutyPersonnelDeductionReasonField.text = "";
     }
 
@@ -36,7 +43,22 @@ ToolSidePanel {
         dutyPersonnelDeductionPeopleField.text = record.people.join("、");
         dutyPersonnelDeductionStartDateField.text = record.start_date;
         dutyPersonnelDeductionEndDateField.text = record.end_date;
-        dutyPersonnelDeductionReasonField.text = record.reason;
+        const parts = /^(公假|輪休公假|搶演停休|停休)(?:[\s：:]+(.*))?$/.exec(record.reason);
+        dutyPersonnelDeductionCategory.currentIndex = parts ? dutyPersonnelDeductionCategory.find(parts[1]) : 0;
+        dutyPersonnelDeductionReasonField.text = parts ? (parts[2] || "") : record.reason;
+        if (record.plan) {
+            const data = record.plan.input;
+            dutyPersonnelDeductionCategory.currentIndex = 5;
+            trainingEnabled.checked = !!data.training;
+            dutyPersonnelDeductionReasonField.text = data.training;
+            dutyPersonnelDeductionStartDateField.text = data.start;
+            dutyPersonnelDeductionEndDateField.text = data.end;
+            deductionEnabled.checked = data.deduct;
+            deductionStart.text = data.ds;
+            deductionEnd.text = data.de;
+            deductionMode.currentIndex = deductionMode.find(data.mode);
+            deductionDetail.text = data.detail;
+        }
         dutyPersonnelDeductionDialog.errorText = "";
         dutyPersonnelDeductionDialog.open();
     }
@@ -278,11 +300,33 @@ ToolSidePanel {
         objectName: "dutyPersonnelDeductionDialog"
         parent: dutySheetDialog.hostWindow.contentItem
         anchors.centerIn: parent
-        width: Math.min(window.width - 72, 440)
+        width: Math.min(window.width - 40, 620)
         modal: true
         closePolicy: Popup.CloseOnEscape
-        title: dutySheetDialog.personnelDeductionEditingId ? "編輯扣除人力" : "新增扣除人力"
+        title: dutySheetDialog.personnelDeductionEditingId ? "編輯人力及假別" : "新增人力及假別"
         property string errorText: ""
+        readonly property bool combined: dutyPersonnelDeductionCategory.currentIndex === 5
+        property string preview: ""
+        property bool loading: false
+        readonly property string inputKey: JSON.stringify({
+            path: dutyWorkbookField.text, people: dutyPersonnelDeductionPeopleField.text,
+            start: dutyPersonnelDeductionStartDateField.text, end: dutyPersonnelDeductionEndDateField.text,
+            training: trainingEnabled.checked ? dutyPersonnelDeductionReasonField.text.trim() : "",
+            deduct: deductionEnabled.checked, ds: deductionStart.text, de: deductionEnd.text,
+            mode: deductionMode.currentText, detail: deductionDetail.text
+        })
+        onInputKeyChanged: { preview = ""; errorText = ""; }
+        Connections {
+            target: dutySheetDialog.controller
+            function onTrainingReady(key, error) {
+                const dialog = dutyPersonnelDeductionDialog;
+                dialog.loading = false;
+                if (dialog.visible && dialog.inputKey === key) {
+                    dialog.errorText = error;
+                    dialog.preview = dutySheetDialog.controller.trainingPreviewText(key);
+                }
+            }
+        }
         onOpened: {
             if (!dutySheetDialog.controller.canEditPersonnelDeductions) {
                 close();
@@ -293,6 +337,8 @@ ToolSidePanel {
         onClosed: {
             personnelDeductionStartCalendar.closeCalendar();
             personnelDeductionEndCalendar.closeCalendar();
+            deductionCalendar.closeCalendar();
+            preview = "";
             dutySheetDialog.resetPersonnelDeductionForm();
             errorText = "";
         }
@@ -318,11 +364,58 @@ ToolSidePanel {
                     enabled: dutySheetDialog.controller.canEditPersonnelDeductions
                 }
                 ToolFieldLabel {
-                    text: "開始日期"
+                    text: "設定方式"
+                }
+                AppleComboBox {
+                    id: dutyPersonnelDeductionCategory
+                    objectName: "dutyPersonnelDeductionCategory"
+                    compact: true
+                    Layout.fillWidth: true
+                    model: ["扣除人力", "公假", "輪休公假", "搶演停休", "停休", "訓練及人力設定"]
+                    enabled: dutySheetDialog.controller.canEditPersonnelDeductions
+                }
+                RowLayout {
+                    visible: dutyPersonnelDeductionDialog.combined
+                    Layout.columnSpan: 2
+                    AppleCheckBox {
+                        id: trainingEnabled
+                        text: "訓練公假（依 Google 輪休基準表）"
+                        checked: true
+                    }
+                    AppleCheckBox {
+                        id: deductionEnabled
+                        objectName: "trainingDeductionCheck"
+                        text: "扣除人力"
+                        onToggled: {
+                            if (checked && !deductionStart.text) {
+                                deductionStart.text = dutyPersonnelDeductionStartDateField.text;
+                                deductionEnd.text = dutyPersonnelDeductionEndDateField.text;
+                            }
+                        }
+                    }
+                }
+                ToolFieldLabel {
+                    visible: dutyPersonnelDeductionReasonField.visible
+                    text: dutyPersonnelDeductionDialog.combined ? "訓練名稱" : "事由"
+                }
+                AppleTextField {
+                    id: dutyPersonnelDeductionReasonField
+                    objectName: "dutyPersonnelDeductionReasonField"
+                    visible: !dutyPersonnelDeductionDialog.combined || trainingEnabled.checked
+                    compact: true
+                    Layout.fillWidth: true
+                    placeholderText: dutyPersonnelDeductionCategory.currentIndex === 0
+                                     ? "例如：TP訓" : "例如：事故安全官複訓"
+                    enabled: dutySheetDialog.controller.canEditPersonnelDeductions
+                }
+                ToolFieldLabel {
+                    visible: dutyPersonnelDeductionStartDateField.visible
+                    text: dutyPersonnelDeductionDialog.combined ? "訓練開始" : "開始日期"
                 }
                 AppleTextField {
                     id: dutyPersonnelDeductionStartDateField
                     objectName: "dutyPersonnelDeductionStartDateField"
+                    visible: !dutyPersonnelDeductionDialog.combined || trainingEnabled.checked
                     compact: true
                     Layout.fillWidth: true
                     text: dutyDateField.text
@@ -332,11 +425,13 @@ ToolSidePanel {
                     }
                 }
                 ToolFieldLabel {
-                    text: "結束日期"
+                    visible: dutyPersonnelDeductionEndDateField.visible
+                    text: dutyPersonnelDeductionDialog.combined ? "訓練結束" : "結束日期"
                 }
                 AppleTextField {
                     id: dutyPersonnelDeductionEndDateField
                     objectName: "dutyPersonnelDeductionEndDateField"
+                    visible: !dutyPersonnelDeductionDialog.combined || trainingEnabled.checked
                     compact: true
                     Layout.fillWidth: true
                     text: dutyDateField.text
@@ -345,16 +440,56 @@ ToolSidePanel {
                         personnelDeductionEndCalendar.openForCurrentDate();
                     }
                 }
-                ToolFieldLabel {
-                    text: "原因"
+                ToolFieldLabel { visible: deductionDates.visible; text: "扣除期間" }
+                RowLayout {
+                    id: deductionDates
+                    visible: dutyPersonnelDeductionDialog.combined && deductionEnabled.checked
+                    Layout.fillWidth: true
+                    AppleTextField {
+                        id: deductionStart
+                        objectName: "trainingDeductionStart"
+                        compact: true
+                        Layout.fillWidth: true
+                        clickAction: function () { deductionCalendar.field = deductionStart; deductionCalendar.openForCurrentDate(); }
+                    }
+                    Label { text: "～" }
+                    AppleTextField {
+                        id: deductionEnd
+                        objectName: "trainingDeductionEnd"
+                        compact: true
+                        Layout.fillWidth: true
+                        clickAction: function () { deductionCalendar.field = deductionEnd; deductionCalendar.openForCurrentDate(); }
+                    }
                 }
-                AppleTextField {
-                    id: dutyPersonnelDeductionReasonField
-                    objectName: "dutyPersonnelDeductionReasonField"
+                ToolFieldLabel { visible: deductionDates.visible; text: "扣除類型" }
+                AppleComboBox {
+                    id: deductionMode
+                    visible: deductionDates.visible
                     compact: true
                     Layout.fillWidth: true
-                    placeholderText: "例如：TP訓"
-                    enabled: dutySheetDialog.controller.canEditPersonnelDeductions
+                    model: ["自動", "單純訓練", "訓練加請假", "連續請假", "特殊假別", "內勤專責勤務", "其他自訂"]
+                }
+                ToolFieldLabel { visible: deductionDates.visible; text: "扣除事由" }
+                AppleTextField {
+                    id: deductionDetail
+                    visible: deductionDates.visible
+                    compact: true
+                    Layout.fillWidth: true
+                    placeholderText: "留白自動組合，特殊假別或其他請填寫"
+                }
+            }
+            ScrollView {
+                visible: dutyPersonnelDeductionDialog.preview.length > 0
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(112, previewLabel.implicitHeight + 8)
+                clip: true
+                Label {
+                    id: previewLabel
+                    width: parent.width
+                    text: dutyPersonnelDeductionDialog.preview
+                    textFormat: Text.PlainText
+                    wrapMode: Text.WrapAnywhere
+                    color: window.ink
                 }
             }
             Label {
@@ -392,16 +527,37 @@ ToolSidePanel {
                 }
                 ToolAddButton {
                     objectName: "dutyPersonnelDeductionSaveButton"
-                    text: dutySheetDialog.personnelDeductionEditingId ? "儲存" : "新增"
+                    text: dutyPersonnelDeductionDialog.loading ? "讀取中…" :
+                          dutyPersonnelDeductionDialog.combined && !dutyPersonnelDeductionDialog.preview ? "登打預覽" :
+                          dutySheetDialog.personnelDeductionEditingId ? "儲存" : "新增"
                     enabled: dutySheetDialog.controller.canEditPersonnelDeductions
                     onClicked: {
                         if (!dutySheetDialog.controller.canEditPersonnelDeductions)
                             return;
+                        const detail = dutyPersonnelDeductionReasonField.text.trim();
+                        const dialog = dutyPersonnelDeductionDialog;
+                        if (dialog.combined) {
+                            if (dialog.loading) return;
+                            if (trainingEnabled.checked && !detail) {
+                                dialog.errorText = "請輸入訓練名稱。";
+                            } else if (!dialog.preview) {
+                                dialog.loading = true;
+                                dialog.errorText = "";
+                                dutySheetDialog.controller.previewTraining(dialog.inputKey);
+                            } else if (dutySheetDialog.controller.saveTraining(dialog.inputKey, dutySheetDialog.personnelDeductionEditingId)) {
+                                dialog.close();
+                            } else {
+                                dialog.errorText = dutySheetDialog.controller.statusText;
+                            }
+                            return;
+                        }
+                        const reason = dutyPersonnelDeductionCategory.currentIndex === 0
+                                ? detail : dutyPersonnelDeductionCategory.currentText + (detail ? "：" + detail : "");
                         if (dutySheetDialog.controller.savePersonnelDeduction(
                                 dutyPersonnelDeductionPeopleField.text,
                                 dutyPersonnelDeductionStartDateField.text,
                                 dutyPersonnelDeductionEndDateField.text,
-                                dutyPersonnelDeductionReasonField.text,
+                                reason,
                                 dutySheetDialog.personnelDeductionEditingId)) {
                             dutyPersonnelDeductionDialog.close();
                         } else {
@@ -411,6 +567,17 @@ ToolSidePanel {
                 }
             }
         }
+    }
+
+    AppleCalendarButton {
+        id: deductionCalendar
+        property var field: deductionStart
+        triggerOnly: true
+        anchorItem: field
+        popupParent: dutyPersonnelDeductionDialog.contentItem
+        dateText: field.text
+        dateFormat: "slash"
+        onDateSelected: function (value) { field.text = value; }
     }
 
     AppleCalendarButton {
@@ -668,7 +835,7 @@ ToolSidePanel {
                             spacing: 8
 
                             ToolSectionTitle {
-                                text: "扣除人力情形"
+                                text: "人力及假別設定"
                             }
                             ToolAddButton {
                                 objectName: "dutyPersonnelDeductionAddButton"
@@ -704,31 +871,57 @@ ToolSidePanel {
                                     Layout.fillWidth: true
                                     spacing: 8
 
-                                    GridLayout {
+                                    ColumnLayout {
                                         Layout.fillWidth: true
                                         Layout.minimumWidth: 0
-                                        columns: dutySheetDialog.wideLayout ? 2 : 1
-                                        columnSpacing: 12
-                                        rowSpacing: 4
+                                        spacing: 5
 
-                                        Label {
-                                            Layout.fillWidth: true
-                                            Layout.minimumWidth: 0
-                                            text: personnelDeductionRow.modelData.people.join("、")
-                                                  + " · " + personnelDeductionRow.modelData.reason
-                                            textFormat: Text.PlainText
-                                            font.pixelSize: Design.bodySize
-                                            color: window.ink
-                                            wrapMode: Text.WrapAnywhere
-                                        }
-                                        Label {
-                                            Layout.fillWidth: !dutySheetDialog.wideLayout
-                                            text: personnelDeductionRow.modelData.start_date
-                                                  + " – " + personnelDeductionRow.modelData.end_date
-                                            textFormat: Text.PlainText
-                                            font.pixelSize: Design.captionSize
-                                            color: window.muted
-                                            wrapMode: Text.WrapAnywhere
+                                        Repeater {
+                                            model: dutySheetDialog.controller.personnelDisplayLines(personnelDeductionRow.modelData)
+                                            delegate: GridLayout {
+                                                id: leaveLine
+                                                required property int index
+                                                objectName: "personnelDisplayLine_" + personnelDeductionRow.index + "_" + index
+                                                required property var modelData
+                                                Layout.fillWidth: true
+                                                Layout.minimumWidth: 0
+                                                columns: width >= 470 ? 4 : 2
+                                                columnSpacing: 8
+                                                rowSpacing: 2
+
+                                                Label {
+                                                    Layout.preferredWidth: 72
+                                                    text: leaveLine.modelData.kind
+                                                    color: window.ink
+                                                    font.pixelSize: Design.bodySize
+                                                    font.weight: Font.DemiBold
+                                                }
+                                                Label {
+                                                    Layout.fillWidth: true
+                                                    Layout.minimumWidth: 0
+                                                    text: leaveLine.modelData.detail
+                                                    textFormat: Text.PlainText
+                                                    font.pixelSize: Design.bodySize
+                                                    color: window.ink
+                                                    wrapMode: Text.WrapAnywhere
+                                                }
+                                                Label {
+                                                    Layout.preferredWidth: leaveLine.columns === 4 ? 128 : 90
+                                                    Layout.fillWidth: leaveLine.columns === 2
+                                                    text: leaveLine.modelData.period
+                                                    textFormat: Text.PlainText
+                                                    color: window.muted
+                                                    font.pixelSize: Design.captionSize
+                                                    wrapMode: Text.WrapAnywhere
+                                                }
+                                                Label {
+                                                    Layout.preferredWidth: 56
+                                                    horizontalAlignment: Text.AlignRight
+                                                    text: leaveLine.modelData.count
+                                                    color: window.ink
+                                                    font.pixelSize: Design.captionSize
+                                                }
+                                            }
                                         }
                                     }
                                     AppleButton {

@@ -259,13 +259,23 @@ def collect_brigade_form_duties(sheet, staff_number: str) -> tuple[list[tuple[st
     return assignments, average
 
 
-def build_brigade_form_draft(workbook, target_date: str, deductions: list[dict]) -> dict:
-    """Prepare the form from the selected workbook without submitting it."""
-    target = datetime.strptime(target_date, "%Y/%m/%d")
-    title = f"{target.day}號"
-    if title not in workbook.sheetnames:
-        raise ValueError("勤務表缺少目標日期分頁。")
-    sheet = workbook[title]
+def _deduction_line(person, start, end, reason):
+    reason = reason.rstrip("。")
+    if re.fullmatch(r"TP\s*訓(?:練)?", reason, re.I):
+        reason = "TP訓練"
+    if (end - start).days >= 6:
+        reason = re.sub(r"請假(?:達)?(?:七|7)[日天]以上", "請假達七日以上", reason)
+        if reason == "請假":
+            reason = "請假達七日以上"
+        if reason.endswith("請假達七日以上"):
+            reason += "，符合內勤請假規定"
+    if not reason.endswith("可扣除人力"):
+        reason += "，可扣除人力"
+    fmt = "%Y/%m/%d" if start.year != end.year else "%m/%d"
+    return f"{person} {start:{fmt}}-{end:{fmt}} {reason}。"
+
+
+def _roster_members(workbook):
     roster_sheets = [item for item in workbook.worksheets if "輪休" in item.title]
     if len(roster_sheets) != 1:
         raise ValueError("輪休基準表無法確認。")
@@ -295,6 +305,20 @@ def build_brigade_form_draft(workbook, target_date: str, deductions: list[dict])
         if not name or not kind or number in members:
             raise ValueError("輪休基準表人員資料不完整或番號重複。")
         members[number] = {"name": name, "kind": kind}
+    return members
+
+
+def build_brigade_form_draft(workbook, target_date: str, deductions: list[dict]) -> dict:
+    """Prepare the form from the selected workbook without submitting it."""
+    target = datetime.strptime(target_date, "%Y/%m/%d")
+    title = f"{target.day}號"
+    if title not in workbook.sheetnames:
+        raise ValueError("勤務表缺少目標日期分頁。")
+    sheet = workbook[title]
+    def compact(value) -> str:
+        return re.sub(r"\s+", "", str(value or ""))
+
+    members = _roster_members(workbook)
     officers = {number for number, person in members.items() if person["kind"] == "幹部"}
     if 1 not in officers or not 1 <= len(officers) <= 10:
         raise ValueError("分隊長或幹部人數無法確認。")
@@ -384,14 +408,16 @@ def build_brigade_form_draft(workbook, target_date: str, deductions: list[dict])
         comparisons.append({"person": person_label(number), "hours": total, "average": rounded})
         duty_texts.append(format_brigade_form_duties(assignments))
 
-    note_lines = []
+    grouped_notes = {}
     for record in deductions:
         start = datetime.strptime(str(record["start_date"]), "%Y/%m/%d")
         end = datetime.strptime(str(record["end_date"]), "%Y/%m/%d")
         if not start <= target <= end:
             continue
         reason = str(record["reason"]).strip()
-        date_range = f"{start.month}/{start.day}-{end.month}/{end.day}"
+        # 勤務表的專項假別不屬於線上表單的特殊連休扣除人力。
+        if re.match(r"^(公假|輪休公假|搶演停休|停休)(?:[\s：:]|$)", reason):
+            continue
         prefix = re.match(r"^(\d{1,2})/(\d{1,2})\s*[-–~]\s*(\d{1,2})/(\d{1,2})\s*", reason)
         inconsistent_dates = False
         if prefix:
@@ -410,16 +436,11 @@ def build_brigade_form_draft(workbook, target_date: str, deductions: list[dict])
             person = person_label(number)
             if inconsistent_dates:
                 warnings.append(f"{person}的扣除原因日期與設定日期不一致，請確認。")
-            if re.fullmatch(r"TP\s*訓(?:練)?", reason, re.I):
-                note_lines.append(f"{person}TP訓練期間({date_range})符合內勤請假規定，可扣除人力。")
-            elif re.fullmatch(r"請假(?:(?:達)?(?:七|7)[日天]以上)?", reason) and (end - start).days >= 6:
-                note_lines.append(f"{person}({date_range})請假達七日以上，符合內勤請假規定，可扣除人力。")
-            elif (end - start).days >= 6 and re.search(r"請假(?:達)?(?:七|7)[日天]以上", reason):
-                normalized = re.sub(r"請假(?:達)?(?:七|7)[日天]以上", "請假達七日以上", reason)
-                suffix = "" if "可扣除人力" in normalized else "，符合內勤請假規定，可扣除人力"
-                note_lines.append(f"{person}({date_range}){normalized}{suffix}。")
-            else:
-                note_lines.append(f"{person}({date_range}){reason}。")
+            role, name = person.split(" ", 1)
+            names = grouped_notes.setdefault((role, start, end, reason), {})
+            names[number] = name
+    note_lines = [_deduction_line(role + " " + "、".join(names.values()), start, end, reason)
+                  for (role, start, end, reason), names in grouped_notes.items()]
 
     shortage = ""
     if len(on_duty_officers) < 2:
@@ -653,6 +674,206 @@ class DutySheetService:
             raise DutySheetValidationError("請輸入單行的人力扣除原因。")
         return value.strip()
 
+    @staticmethod
+    def _training_sources(path, training=True):
+        import csv
+        import io
+        from openpyxl import load_workbook
+        from rest_time_automation import download_monthly_base_csv
+
+        from zipfile import BadZipFile
+        try:
+            book = load_workbook(path, data_only=True, keep_links=False)
+        except BadZipFile as exc:
+            raise ValueError("無法開啟勤務表，請確認 Excel 檔案。") from exc
+        try:
+            members = _roster_members(book)
+        finally:
+            book.close()
+        try:
+            rows = list(csv.reader(io.StringIO(download_monthly_base_csv()))) if training else []
+        except RuntimeError as exc:
+            raise ValueError("Google 輪休基準表讀取失敗，請確認網路後重新預覽。") from exc
+        return rows, members
+
+    def preview_training(self, data, path):
+        return self.training_plan(data, *self._training_sources(path, bool(data["training"])))
+
+    @staticmethod
+    def _rotation_kind(data, day):
+        if data["deduct"] and data["ds"] <= day <= data["de"]:
+            return "輪休"
+        return "輪休公假"
+
+    @staticmethod
+    def _rotation_line(no, training, daily):
+        dates = [key[5:] for key, kind in daily.items() if kind == "輪休公假"]
+        if dates:
+            return f"輪休公假：{no}（{training}）  " + "、".join(dates) + f"  共 {len(dates)} 天"
+        return ""
+
+    def _resolve_training_day(self, records, target, workbook):
+        sources = None
+        for record in records:
+            plan = record.get("plan")
+            if not plan:
+                continue
+            data = plan["input"]
+            if not data["training"] or not data["start"] <= target <= data["end"]:
+                continue
+            if all(target in plan["days"][no] for no in record["people"]):
+                continue
+            try:
+                if sources is None:
+                    sources = self._training_sources(workbook)
+                daily = self.training_plan(dict(data, start=target, end=target, deduct=False), *sources)
+                for no in record["people"]:
+                    kind = daily["days"][no][target]
+                    plan["days"][no][target] = self._rotation_kind(data, target) if kind == "輪休公假" else kind
+            except (ValueError, RuntimeError, KeyError, OSError) as exc:
+                raise DutySheetValidationError(
+                    f"{target} 無法核對訓練假別，請確認當月 Google 輪休基準表及勤務表名冊。") from exc
+
+    def training_plan(self, data, rows, members):
+        from rest_time_automation import monthly_base_source_month
+
+        data = dict(data)
+        people = self._personnel_people(data["people"])
+        training = self._personnel_reason(data["training"]) if data["training"] else ""
+        deduct = data["deduct"]
+        if not training and not deduct:
+            raise ValueError("請輸入訓練名稱或勾選扣除人力。")
+
+        def period(first, last):
+            start, end = (datetime.strptime(self._personnel_date(data[k]), "%Y/%m/%d") for k in (first, last))
+            if start > end:
+                raise ValueError("結束日不能早於開始日。")
+            data[first], data[last] = start.strftime("%Y/%m/%d"), end.strftime("%Y/%m/%d")
+            return start, end
+
+        days, lines, roles = {}, [], {}
+        if training:
+            start, end = period("start", "end")
+            year, month = monthly_base_source_month(rows)
+            from calendar import monthrange
+            last_day = monthrange(year + 1911, month)[1]
+            month_start = datetime(year + 1911, month, 1)
+            first = max(start, month_start)
+            last = min(end, month_start.replace(day=last_day))
+            if first != start or last != end:
+                lines.append(f"{'、'.join(people)}（{training}） {start:%Y/%m/%d}–{end:%Y/%m/%d}  "
+                             f"共 {(end - start).days + 1} 天")
+                lines.append("僅預覽基準表涵蓋的日期，其餘日期於登打前核對。")
+            by_day = {}
+            for row in rows[3:]:
+                if not row or not row[0].strip().isdigit():
+                    break
+                day = int(row[0])
+                if day in by_day:
+                    raise ValueError("輪休基準表日期重複。")
+                by_day[day] = row
+        if deduct:
+            ds, de = period("ds", "de")
+        for no in people:
+            member = members.get(int(no))
+            if not member or any(x in member["kind"] for x in ("實習", "替代", "役男")):
+                raise ValueError(f"{no} 番無法對應正式勤務人員。")
+            role = "分隊長" if no == "01" else "小隊長" if member["kind"] == "幹部" else "隊員"
+            roles.setdefault(role, []).append(member["name"])
+            if not training:
+                continue
+            days[no] = {}
+            if first > last:
+                continue
+            cols = [i for i, value in enumerate(rows[1]) if i >= 2 and value.strip().isdigit()
+                    and int(value) == int(no)]
+            if len(cols) != 1 or cols[0] >= len(rows[2]) or (
+                    "".join(rows[2][cols[0]].split()) != "".join(member["name"].split())):
+                raise ValueError(f"{no} 番的 Google 姓名或番號與勤務表不符。")
+            col = cols[0]
+            for d in range(first.day, last.day + 1):
+                row = by_day.get(d, [])
+                code = row[col].strip() if col < len(row) else None
+                if code not in ("休", "公"):
+                    lines.append(f"{no} 番 {month}/{d} 假別待核對，登打前需確認公或休。")
+                    continue
+                day = month_start.replace(day=d).strftime("%Y/%m/%d")
+                days[no][day] = self._rotation_kind(data, day) if code == "休" else "公假"
+            dates = [key[5:] for key, kind in days[no].items() if kind == "公假"]
+            if dates:
+                lines.append(f"公假：{no}（{training}）  " + "、".join(dates) + f"  共 {len(dates)} 天")
+            rotation = self._rotation_line(no, training, days[no])
+            if rotation:
+                lines.append(rotation)
+
+        reason = ""
+        if deduct:
+            reason = data["detail"].strip()
+            mode = data["mode"]
+            if not reason:
+                if mode == "自動":
+                    if not training:
+                        mode = "連續請假"
+                    elif ds <= start and end <= de and (ds, de) != (start, end):
+                        mode = "訓練加請假"
+                    else:
+                        mode = "單純訓練"
+                if mode in ("單純訓練", "訓練加請假") and training:
+                    reason = training + ("加請假" if mode == "訓練加請假" else "")
+                elif mode == "連續請假":
+                    reason = "請假"
+                elif mode == "內勤專責勤務":
+                    reason = "內勤上班制度，專責值班"
+                else:
+                    raise ValueError("請填寫扣除事由。")
+                if reason.endswith("請假") and (de - ds).days >= 6:
+                    reason += "達七日以上"
+            reason = self._personnel_reason(reason)
+            if re.match(r"^(公假|輪休公假|搶演停休|停休)(?:[\s：:]|$)", reason):
+                raise ValueError("扣除事由不可使用假別標籤。")
+            fmt = "%Y/%m/%d" if ds.year != de.year else "%m/%d"
+            lines.insert(0, "扣除人力情形：" + "、".join(f"{no}（{reason}）" for no in people)
+                         + f"  {ds:{fmt}}–{de:{fmt}}  共 {(de - ds).days + 1} 天")
+        summary = "\n".join(lines)
+        if deduct:
+            lines.append("線上表單")
+            lines.extend(_deduction_line(role + " " + "、".join(names), ds, de, reason)
+                         for role, names in roles.items())
+        return {"days": days, "reason": reason, "input": data, "summary": summary,
+                "preview": "\n".join(lines)}
+
+    def save_training(self, plan, record_id):
+        data = plan["input"]
+        ranges = []
+        if data["training"]:
+            ranges.append((data["start"], data["end"]))
+        if data["deduct"]:
+            ranges.append((data["ds"], data["de"]))
+        saved = {k: plan[k] for k in ("days", "reason", "input", "summary")}
+        return self.save_personnel_deduction(data["people"], min(a for a, b in ranges),
+                                              max(b for a, b in ranges), data["training"] or plan["reason"],
+                                              record_id, plan=saved)
+
+    @staticmethod
+    def _active_rows(rows, target):
+        for row in rows:
+            if not row["start_date"] <= target <= row["end_date"]:
+                continue
+            if "plan" not in row:
+                yield row
+                continue
+            plan = row["plan"]
+            data = plan["input"]
+            if data["deduct"] and data["ds"] <= target <= data["de"]:
+                yield dict(row, start_date=data["ds"], end_date=data["de"], reason=plan["reason"])
+            for no in row["people"]:
+                kind = plan["days"].get(no, {}).get(target)
+                if data["training"] and data["start"] <= target <= data["end"] and not kind:
+                    raise DutySheetValidationError(f"{no} 番 {target} 訓練假別尚未核對。")
+                if kind and kind != "輪休":
+                    yield dict(row, people=[no], start_date=target, end_date=target,
+                               reason=kind + "：" + data["training"])
+
     def _read_personnel_deductions(self) -> list[dict]:
         path = self.personnel_deductions_path
         if not path.exists():
@@ -675,6 +896,40 @@ class DutySheetService:
                     raise ValueError("date order")
                 records.append({"id": record_id, "people": self._personnel_people(row["people"]),
                                 "start_date": start, "end_date": end, "reason": self._personnel_reason(row["reason"])})
+                if "plan" in row:
+                    plan = row["plan"]
+                    if not isinstance(plan, dict) or not isinstance(plan["days"], dict) or not isinstance(plan["input"], dict):
+                        raise ValueError("plan")
+                    data = plan["input"]
+                    if (not isinstance(plan["summary"], str) or type(data["deduct"]) is not bool
+                            or self._personnel_people(data["people"]) != records[-1]["people"]):
+                        raise ValueError("plan fields")
+                    if data["deduct"]:
+                        self._personnel_reason(plan["reason"])
+                        if self._personnel_date(data["ds"]) > self._personnel_date(data["de"]):
+                            raise ValueError("deduction period")
+                    if data["training"]:
+                        self._personnel_reason(data["training"])
+                        first = datetime.strptime(data["start"], "%Y/%m/%d")
+                        last = datetime.strptime(data["end"], "%Y/%m/%d")
+                        if first > last:
+                            raise ValueError("training period")
+                        for no in records[-1]["people"]:
+                            daily = plan["days"][no]
+                            if (not isinstance(daily, dict)
+                                    or any(not first <= datetime.strptime(key, "%Y/%m/%d") <= last for key in daily)
+                                    or any(kind not in ("公假", "輪休公假", "輪休") for kind in daily.values())):
+                                raise ValueError("training days")
+                            # 舊版把扣除期間的休也存成輪休公假，讀取時依原設定還原。
+                            for day, kind in daily.items():
+                                if kind in ("輪休", "輪休公假"):
+                                    daily[day] = self._rotation_kind(data, day)
+                            rotation = self._rotation_line(no, data["training"], daily)
+                            plan["summary"] = "\n".join(
+                                rotation if line.startswith(f"輪休公假：{no}（") else line
+                                for line in plan["summary"].splitlines()
+                                if rotation or not line.startswith(f"輪休公假：{no}（"))
+                    records[-1]["plan"] = plan
                 ids.add(record_id)
             return records
         except (OSError, UnicodeError, ValueError, KeyError, TypeError) as exc:
@@ -699,12 +954,14 @@ class DutySheetService:
             return [row for row in self._read_personnel_deductions() if include_expired or row["end_date"] >= today]
 
     def save_personnel_deduction(self, people: str, start_date: str, end_date: str,
-                                reason: str, record_id: str = "") -> list[dict]:
+                                reason: str, record_id: str = "", *, plan=None) -> list[dict]:
         start, end = self._personnel_date(start_date), self._personnel_date(end_date)
         if start > end:
             raise DutySheetValidationError("結束日不能早於起始日。")
         normalized = {"id": record_id or str(uuid4()), "people": self._personnel_people(people),
                       "start_date": start, "end_date": end, "reason": self._personnel_reason(reason)}
+        if plan is not None:
+            normalized["plan"] = plan
         with DUTY_PERSONNEL_LOCK:
             records = self._read_personnel_deductions()
             if record_id and not any(row["id"] == record_id for row in records):
@@ -726,11 +983,11 @@ class DutySheetService:
     def _personnel_snapshot(self, target_date: str, *, source_records: list[dict] | None = None) -> tuple[tuple[tuple[str, ...], str], ...]:
         target = self._personnel_date(target_date)
         records = []
-        for row in self.load_personnel_deductions(include_expired=True) if source_records is None else source_records:
-            if not row["start_date"] <= target <= row["end_date"]:
-                continue
+        if source_records is None:
+            source_records = self.load_personnel_deductions(include_expired=True)
+        for row in self._active_rows(source_records, target):
             reason = row["reason"]
-            if re.fullmatch(r"請假(?:(?:達)?(?:七|7)[日天]以上)?", reason):
+            if "plan" not in row and re.fullmatch(r"請假(?:(?:達)?(?:七|7)[日天]以上)?", reason):
                 start = datetime.strptime(row["start_date"], "%Y/%m/%d")
                 end = datetime.strptime(row["end_date"], "%Y/%m/%d")
                 if (end - start).days >= 6:
@@ -740,9 +997,10 @@ class DutySheetService:
 
     def _personnel_detail_snapshot(self, target_date: str, *, source_records: list[dict] | None = None) -> tuple[tuple[tuple[str, ...], str, str, str], ...]:
         target = self._personnel_date(target_date)
+        if source_records is None:
+            source_records = self.load_personnel_deductions(include_expired=True)
         return tuple((tuple(row["people"]), row["start_date"], row["end_date"], row["reason"])
-                     for row in (self.load_personnel_deductions(include_expired=True) if source_records is None else source_records)
-                     if row["start_date"] <= target <= row["end_date"])
+                     for row in self._active_rows(source_records, target))
 
     def _record_annotation_request(self, request: DutySheetRequest) -> None:
         path = self.package_root / "runtime_outputs" / "duty_annotation_request.json"
@@ -895,14 +1153,15 @@ class DutySheetService:
         ]
         if missing:
             raise DutySheetValidationError(f"請選擇：{'、'.join(missing)}。")
-        with DUTY_PERSONNEL_LOCK:
-            records = (self.load_personnel_deductions(include_expired=True)
-                       if request.personnel_deductions is None or request.personnel_deduction_details is None else None)
-            deductions = (self._personnel_snapshot(request.target_date, source_records=records)
-                          if request.personnel_deductions is None else request.personnel_deductions)
-            deduction_details = (self._personnel_detail_snapshot(request.target_date, source_records=records)
-                                 if request.personnel_deduction_details is None
-                                 else request.personnel_deduction_details)
+        records = (self.load_personnel_deductions(include_expired=True)
+                   if request.personnel_deductions is None or request.personnel_deduction_details is None else None)
+        if records:
+            self._resolve_training_day(records, self._personnel_date(request.target_date), workbook)
+        deductions = (self._personnel_snapshot(request.target_date, source_records=records)
+                      if request.personnel_deductions is None else request.personnel_deductions)
+        deduction_details = (self._personnel_detail_snapshot(request.target_date, source_records=records)
+                             if request.personnel_deduction_details is None
+                             else request.personnel_deduction_details)
         return DutySheetRequest(
             user_id=request.user_id.strip(),
             password=request.password,
@@ -1123,7 +1382,7 @@ class DutySheetService:
             f"日期：{request.target_date}\n"
             f"Excel：{Path(request.workbook_path).name}\n"
             f"車輛：{request.attack}、{request.stop}、{request.amb1}、{request.amb2}\n"
-            f"扣除人力情形：\n{deductions}\n\n"
+            f"人力及假別設定：\n{deductions}\n\n"
             "確認後將登入正式勤務系統並執行勤務表登打。"
         )
 

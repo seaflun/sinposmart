@@ -30,6 +30,7 @@ if str(PACKAGE_DIR) not in sys.path:
 
 from app_core.diagnostics_service import sanitize_diagnostic_value
 from app_core.duty_sheet_service import daily_commander_from_role_summary
+from app_core.scheduled_folder_service import DAILY_SCREENSHOT_DIR, NIGHT_SCREENSHOT_DIR
 from duty_rehearsal import (
     build_driver,
     login as shared_duty_login,
@@ -88,8 +89,6 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = SCRIPT_DIR / "config.json"
 DEFAULT_CAPTURE_TOP_ROW = 3
 DEFAULT_CAPTURE_BOTTOM_ROW = 36
-DAILY_SCREENSHOT_DIR = "每日勤務表"
-NIGHT_SCREENSHOT_DIR = "夜間勤務"
 
 # 2-1. 設定檔讀寫
 def get_default_config():
@@ -1024,12 +1023,115 @@ def read_duty_row_crews(sheet, row, ex_map, excluded_numbers, *, ambulance1_excl
     return unique_member_ids(ambulance1), unique_member_ids(standby), unique_member_ids(commander)
 
 
-def select_duty_ambulance2_members(standby_ids, commander_ids, ambulance1_ids):
-    """勤務表只用備勤與指揮官湊足兩人，不足時整組退回備勤。"""
-    ambulance1 = set(unique_member_ids(ambulance1_ids))
-    candidates = unique_member_ids(list(standby_ids) + list(commander_ids))
-    selected = [member for member in candidates if member not in ambulance1][:2]
-    return selected if len(selected) == 2 else []
+def daily_emergency_crew(ambulance1, standby, commanders, external):
+    """保留一車全員與原有二車名額，僅在不足四人時借用外勤。"""
+    crew = {}
+
+    def take(members, limit=None):
+        for member in members:
+            if limit is not None and len(crew) >= limit:
+                break
+            number = normalize_staff_number(member)
+            if number and number != "0":
+                crew.setdefault(number, member)
+
+    take(ambulance1)
+    take(standby + commanders, max(4, len(crew) + 2))
+    officers = {"1", "2", "3", "4", "5"}
+    take(sorted(external, key=lambda member: normalize_staff_number(member) in officers), 4)
+    return list(crew.values())
+
+
+def daily_public_leave(sheet):
+    """每日表右側的公假統計，空欄代表無人，沒有此欄才回退輪休表。"""
+    summary = find_header_column(sheet, 22, "備勤") or find_header_column(sheet, 6, "指揮官") + 1
+    for row in range(22, 34):
+        for col in range(summary, sheet.max_column + 1):
+            if normalize_header_text(sheet.cell(row, col).value) != "公假":
+                continue
+            if row > 8 and normalize_header_text(sheet.cell(8, col).value) == "班別":
+                continue
+            # 合併欄只在左上格存值，不能跨過公假欄讀到右側名冊番號。
+            label = sheet.cell(row, col)
+            end_col = next((area.max_col for area in sheet.merged_cells.ranges
+                            if label.coordinate in area), col)
+            cell = sheet.cell(row, end_col + 1)
+            value = str(cell.value or "").strip()
+            if cell.data_type == "e":
+                raise ValueError("每日勤務表公假欄公式錯誤，請重算 Excel。")
+            if value and not re.fullmatch(r"[0-9、，,．.。\s]+", value):
+                return []
+            return clean_to_list(value)
+    return None
+
+
+def read_rotation_cells(driver, target_date):
+    """在原登入的獨立分頁唯讀查詢基準表，僅採目標日上列。"""
+    from calendar import monthrange
+    import rest_time_automation as rt
+
+    year, month, day = int(target_date[:3]), int(target_date[3:5]), int(target_date[5:])
+    days = monthrange(year + 1911, month)[1]
+    original = driver.current_window_handle
+    driver.switch_to.new_window("tab")
+    try:
+        rt.open_duty_base_table(driver)
+        if rt.extract_base_month_from_text(rt.current_page_text(driver)) != (year, month):
+            rt.select_base_month(driver, year, month, acknowledge_alerts=True)
+        if rt.extract_base_month_from_text(rt.current_page_text(driver)) != (year, month):
+            raise RuntimeError("勤務基準表月份無法確認，已停止登打。")
+        rows = driver.execute_script("""
+            return Array.from(document.querySelectorAll('tr'))
+              .filter(r => r.offsetWidth && !r.querySelector('table') && r.querySelector('textarea'))
+              .map(r => [Array.from(r.cells).slice(0,5).map(c => c.innerText.trim()),
+                         Array.from(r.querySelectorAll('textarea'), e => e.value.trim())]);
+        """)
+        # 隊員僅本人有下列，幹部可能人人有下列。依單位及姓名定位上列。
+        cells = {}
+        allow_lower = False
+        for meta, values in rows:
+            if len(values) != days:
+                raise ValueError("勤務基準表日期欄不完整，已停止登打。")
+            if not meta or normalize_header_text(meta[0]) != "新坡分隊":
+                if not allow_lower or (meta and normalize_header_text(meta[0]).endswith("分隊")):
+                    raise ValueError("勤務基準表單位或人員列異常，已停止登打。")
+                allow_lower = False
+                continue
+            name = normalize_header_text(meta[2]) if len(meta) >= 3 else ""
+            if not name or name in cells:
+                raise ValueError("勤務基準表姓名空白或重複，已停止登打。")
+            cells[name] = values[day - 1]
+            allow_lower = True
+        if not cells:
+            raise ValueError("勤務基準表沒有可辨識的人員，已停止登打。")
+        return cells
+    finally:
+        try:
+            driver.close()
+        finally:
+            driver.switch_to.window(original)
+
+
+def monthly_leave_members(workbook, cells):
+    rotation = {name for name, value in cells.items() if "○" in value and "□" in value}
+    stopped = {name for name, value in cells.items() if re.search(r"停(?=\s*[0-9０-９]|(?:\s|$))", value)}
+    matched = rotation | stopped
+    if not matched:
+        return [], {}
+    roster = next((sheet for sheet in workbook.worksheets if "輪休" in sheet.title), None)
+    headers = roster_header_columns(roster) if roster is not None else {}
+    by_name = {name: [] for name in matched}
+    if headers:
+        for row in range(headers["row"] + 1, roster.max_row + 1):
+            name = normalize_header_text(roster.cell(row, headers["name"]).value)
+            if name in matched:
+                by_name[name].append(normalize_staff_number(roster.cell(row, headers["no"]).value))
+    numbers = [number for matches in by_name.values() for number in matches]
+    if (any(len(matches) != 1 for matches in by_name.values())
+            or any(number in ("", "0") for number in numbers) or len(set(numbers)) != len(numbers)):
+        raise ValueError("勤務基準表輪休公假或停休人員無法唯一對應 Excel 番號，已停止登打。")
+    return (sorted((by_name[name][0] for name in rotation), key=int),
+            {by_name[name][0]: name for name in stopped})
 
 
 def duty_annotation_notes(remarks):
@@ -1047,29 +1149,32 @@ def format_annotation_numbers(people):
     return [f"{number:02d}" for number in sorted(numbers)]
 
 
-def build_duty_annotation(commander, personnel_deductions=(), *, roster_attendance=(), remarks="", trainee_numbers=()):
+def build_duty_annotation(commander, personnel_deductions=(), *, roster_attendance=(), remarks="", trainee_numbers=(),
+                          verified_rotation=None, verified_stops=None):
     """依大隊格式列出帶隊官、人力扣除和有資料的專項假別。"""
     deductions = {}
-    leave = {kind: {} for kind in ANNOTATION_LEAVE_TYPES}
+    leave = {kind: {} for kind in (*ANNOTATION_LEAVE_TYPES, "停休")}
     trainees = set(format_annotation_numbers(trainee_numbers))
 
     def included_numbers(people):
         return [number for number in format_annotation_numbers(people) if number not in trainees]
 
     def add_leave(kind, people, detail):
+        if kind in ("公假", "輪休公假"):
+            detail = re.sub(r"^[（(](.*)[）)]$", r"\1", detail).strip()
         for number in included_numbers(people):
             details = leave[kind].setdefault(number, [])
             if detail and detail not in details:
                 details.append(detail)
 
     for number, kind in roster_attendance:
-        if kind in leave:
+        if kind in ANNOTATION_LEAVE_TYPES:
             add_leave(kind, (number,), "")
 
     for kind, text in duty_annotation_notes(remarks):
         if kind not in leave:
             continue
-        for item in re.split(r"[、；;]\s*(?=[0-9]{1,3}(?:[\s：:]|$))", text):
+        for item in re.split(r"[、；;]\s*(?=[0-9]{1,3}(?:[\s：:（(]|$))", text):
             entry = re.fullmatch(r"\s*([0-9]{1,3})(?![0-9])\s*[：:]?\s*(.*)", item)
             if entry:
                 add_leave(kind, (entry[1],), entry[2].strip())
@@ -1078,25 +1183,64 @@ def build_duty_annotation(commander, personnel_deductions=(), *, roster_attendan
         reason = str(reason).strip()
         if not reason:
             continue
-        typed_leave = re.fullmatch(r"(公假|輪休公假|搶演停休)(?:[\s：:]+(.*))?", reason)
+        typed_leave = re.fullmatch(r"(公假|輪休公假|搶演停休|停休)(?:[\s：:]+(.*))?", reason)
         if typed_leave:
             add_leave(typed_leave[1], people, (typed_leave[2] or "").strip())
         else:
             deductions.setdefault(reason, []).extend(people)
 
+    # 依內勤請法扣除人力的輪休日不列輪休公假，含備註及基準表帶入的人員。
+    deducted = {number for people in deductions.values() for number in included_numbers(people)}
+    for number in deducted:
+        leave["輪休公假"].pop(number, None)
+    if verified_rotation is not None:
+        verified = set(included_numbers(verified_rotation)) - deducted
+        conflicts = set(leave["輪休公假"]) - verified
+        if conflicts:
+            raise ValueError(f"輪休公假設定與勤務基準表不符：{'、'.join(sorted(conflicts))}，請核對。")
+        add_leave("輪休公假", verified, "")
+
+    # 基準表決定名單，設定與目標日備註只補事由。管休或演練排班不作為停休依據。
+    stop_entries = {}
+    if verified_stops is not None:
+        drills, general = leave["搶演停休"], leave["停休"]
+        leave["搶演停休"], leave["停休"] = {}, {}
+        for raw_number, name in verified_stops.items():
+            for number in included_numbers((raw_number,)):
+                reasons = set(drills.get(number, []) + general.get(number, []))
+                reasons = {item.removeprefix(name).strip() for item in reasons}
+                reasons = {re.sub(r"^[（(](.*)[）)]$", r"\1", item).strip() for item in reasons}
+                reasons.discard("")
+                detail = next(iter(reasons)) if len(reasons) == 1 else ""
+                kind = "搶演停休" if number in drills and len(reasons) <= 1 else "停休"
+                add_leave(kind, [number], detail)
+                stop_entries[number] = f"{number} {name}（{detail}）"
+
+    # 同番同日已明列輪休公假時，沿用公假事由，避免重複列名。
+    for number, details in leave["輪休公假"].items():
+        for detail in leave["公假"].pop(number, []):
+            if detail not in details:
+                details.append(detail)
+
     reductions = [
-        f"{number}({reason})"
+        f"{number}（{reason}）"
         for reason, people in deductions.items()
         for number in included_numbers(people)
     ]
     commander_no = next(iter(included_numbers((commander,))), "待確認")
-    lines = [f"當日帶隊官：{commander_no}", f"當日扣除人力狀況：{'、'.join(reductions) or '無'}"]
+    lines = [f"當日帶隊官：{commander_no}", f"扣除人力情形：{'、'.join(reductions) or '無'}"]
     for kind, people in leave.items():
         if people:
             entries = []
             for number in sorted(people, key=int):
+                if kind in ("停休", "搶演停休") and number in stop_entries:
+                    entries.append(stop_entries[number])
+                    continue
                 details = "、".join(people[number])
-                entries.append(f"{number} {details}" if details else f"{number}( )" if kind == "公假" else number)
+                if details and kind in ("公假", "輪休公假"):
+                    entries.append(f"{number}（{details}）")
+                else:
+                    entries.append(f"{number} {details}" if details else f"{number}( )" if kind == "公假" else number)
             lines.append(f"{kind}：{'、'.join(entries)}")
     return "\n".join(lines)
 
@@ -1426,6 +1570,7 @@ def click_duty_query_button_when_ready(driver, wait, target_date, *, prewrite=Fa
                         isVisibleAndEnabled(queryButton)
                     ) {
                         try {
+                            document.__sinposmartQueryPending = true;
                             queryButton.click();
                             return true;
                         } catch (error) {}
@@ -1459,52 +1604,27 @@ class DutyExistingDeletePrewriteUnavailable(RuntimeError):
     """No existing-duty delete click was sent, so a fresh-browser retry is safe."""
 
 
-def wait_for_duty_query_completion(driver, wait, *, prewrite=False, expected_mode=""):
+def wait_for_duty_query_completion(driver, wait, *, prewrite=False, expected_mode="", target_date=""):
     log_status("⏳ 等待勤務表查詢完成...")
 
     def query_completed(candidate):
-        mode = candidate.execute_script(r"""
-            function findById(win, targetId) {
-                let element = null;
-                try { element = win.document.getElementById(targetId); } catch (error) {}
-                if (element) return element;
-                for (let index = 0; index < win.frames.length; index += 1) {
-                    try {
-                        element = findById(win.frames[index], targetId);
-                        if (element) return element;
-                    } catch (error) {}
-                }
-                return null;
+        mode = candidate.execute_script(_DUTY_POSTBACK_FORM_JS + r"""
+            const expected = String(arguments[0] || '').trim();
+            if (!current || current.doc.readyState !== 'complete' || current.doc.__sinposmartQueryPending ||
+                !expected || String(current.date.value).trim() !== expected || !buttonReady(current.query)) return false;
+            const {doc, form} = current;
+            function ready(id, label) {
+                const button = doc.getElementById(id);
+                return button && button.form === form && buttonReady(button) &&
+                    String(button.value || button.textContent).trim() === label;
             }
-            function isVisible(element) {
-                if (!element) return false;
-                const style = element.ownerDocument.defaultView.getComputedStyle(element);
-                return element.getClientRects().length > 0 &&
-                    style.display !== "none" && style.visibility !== "hidden";
-            }
-            function isEnabled(element) {
-                return !!element && !element.disabled &&
-                    element.getAttribute("aria-disabled") !== "true";
-            }
-            function expectedButtonReady(targetId, expectedValue) {
-                const element = findById(window.top, targetId);
-                if (!element) return false;
-                const value = String(
-                    element.value || element.innerText || element.textContent || ""
-                ).trim();
-                return isVisible(element) && isEnabled(element) && value === expectedValue;
-            }
-            const setupReady = expectedButtonReady("_btnOpenWinTaskCode", "設定勤務項目") &&
-                expectedButtonReady("_btnOpenWinUserNo", "設定勤務番號");
-            if (setupReady) return "setup";
-
-            const grid = findById(window.top, "_pln_8_1");
-            const deleteButton = findById(window.top, "_btnDelete");
-            if (isVisible(grid) && isVisible(deleteButton) && isEnabled(deleteButton)) {
-                return "existing";
-            }
-            return false;
-        """)
+            const setup = ready('_btnOpenWinTaskCode', '設定勤務項目') && ready('_btnOpenWinUserNo', '設定勤務番號');
+            const grid = doc.getElementById('_pln_8_1');
+            const existing = grid && grid.form === form && buttonReady(grid) && ready('_btnDelete', '刪除今日勤務表');
+            if (setup === Boolean(existing)) return false;
+            doc.__sinposmartDeleteDate = existing ? expected : null;
+            return setup ? 'setup' : 'existing';
+        """, target_date)
         return mode if not expected_mode or mode == expected_mode else False
 
     try:
@@ -1525,31 +1645,20 @@ def click_duty_existing_delete_and_accept_alert(driver):
     log_status("⏳ 刪除既有勤務表，等待網站提醒...")
 
     try:
-        clicked = driver.execute_script(r"""
-            function isVisibleAndEnabled(element) {
-                const style = element.ownerDocument.defaultView.getComputedStyle(element);
-                return element.getClientRects().length > 0 &&
-                    style.display !== "none" && style.visibility !== "hidden" &&
-                    !element.disabled && element.getAttribute("aria-disabled") !== "true";
-            }
-            function findAndClickDeleteButton(win) {
-                let document = null;
-                try { document = win.document; } catch (error) {}
-                if (document) {
-                    const deleteButton = document.getElementById("_btnDelete");
-                    if (deleteButton && isVisibleAndEnabled(deleteButton)) {
-                        deleteButton.click();
-                        return true;
-                    }
-                }
-                for (let index = 0; index < win.frames.length; index += 1) {
-                    try {
-                        if (findAndClickDeleteButton(win.frames[index])) return true;
-                    } catch (error) {}
-                }
-                return false;
-            }
-            return findAndClickDeleteButton(window.top);
+        clicked = driver.execute_script(_DUTY_POSTBACK_FORM_JS + r"""
+            if (!current || current.doc.readyState !== 'complete') return false;
+            const {doc, form, date} = current;
+            const deleteButton = doc.getElementById("_btnDelete");
+            const grid = doc.getElementById("_pln_8_1");
+            const memo = doc.getElementById('_areMEMO');
+            if (!buttonReady(memo) || memo.readOnly || !doc.__sinposmartDeleteDate || doc.__sinposmartDeleteDate !== String(date.value).trim() ||
+                doc.__sinposmartQueryPending || !buttonReady(current.query) ||
+                !grid || grid.form !== form || !buttonReady(grid) ||
+                doc.querySelectorAll('[id="_btnDelete"]').length !== 1 || !buttonReady(deleteButton) ||
+                deleteButton.form !== form || String(deleteButton.value).trim() !== '刪除今日勤務表') return false;
+            doc.__sinposmartDeleteDate = null;
+            deleteButton.click();
+            return true;
         """)
     except UnexpectedAlertPresentException:
         # 原生提醒在按鈕點擊後立即出現時，Selenium 會先回報例外。
@@ -1699,7 +1808,7 @@ def _click_duty_number_popup_button(driver):
         const style = element.ownerDocument.defaultView.getComputedStyle(element);
         const visible = element.getClientRects().length > 0 && style.display !== 'none' && style.visibility !== 'hidden';
         const enabled = !element.disabled && element.getAttribute('aria-disabled') !== 'true';
-        if (!visible || !enabled) {
+        if (!visible || !enabled || String(element.value || element.textContent).trim() !== "設定勤務番號") {
             return {button_found: true, button_visible: visible, button_enabled: enabled, click_dispatched: false};
         }
         element.click();
@@ -1919,7 +2028,7 @@ def step_config_popups(driver, wait, out_duty_names, daily_commander, main_windo
 
                 item_inputs[7].clear()
                 item_inputs[8].clear()
-                item_inputs[8].send_keys("救護")
+                item_inputs[8].send_keys("緊急救護")
 
                 time.sleep(0.5)
                 driver.find_element(By.ID, "_btnSave").click()
@@ -2083,15 +2192,22 @@ def step_select_vehicles_popup(driver, wait, main_window, cars_dict, *, target_d
             pass
 
 
-def resolve_duty_annotation_field(driver):
+def resolve_duty_annotation_field(driver, *, target_date="", prewrite=False, setup=False, timeout=12):
     """唯讀確認正式附記欄位，僅回傳 ID 與 frame 路徑。"""
-    metadata = driver.execute_script("""
+    script = """
     const fields = [];
     let unsafe = false;
+    let loading = false;
+    let inaccessible = false;
+    let wrongDate = false;
+    let notEditable = false;
+    const requireEditable = arguments[1];
+    const expected = String(arguments[0] || '').trim();
     let idCount = 0;
     const normalize = value => String(value || '').replace(/\\s/g, '').replace(/[：:]$/, '');
     function visit(win, path) {
         try {
+            if (win.document.readyState === 'loading') loading = true;
             idCount += win.document.querySelectorAll('[id="_areMEMO"]').length;
             for (const row of win.document.querySelectorAll('tr')) {
                 if (!row.cells.length || normalize(row.cells[0].textContent) !== '附記') continue;
@@ -2101,17 +2217,57 @@ def resolve_duty_annotation_field(driver):
                     unsafe = true;
                     continue;
                 }
+                if (expected) {
+                    const date = win.document.getElementById('_txtTaskDate');
+                    if (!date || !date.form || date.form.id !== 'frm' || date.form !== inputs[0].form ||
+                        String(date.value).trim() !== expected) wrongDate = true;
+                }
+                if (requireEditable && (inputs[0].disabled || inputs[0].readOnly ||
+                    !inputs[0].getClientRects().length || win.getComputedStyle(inputs[0]).visibility === 'hidden')) {
+                    notEditable = true;
+                }
                 fields.push({field_id: inputs[0].id, frame_path: path});
             }
             for (let index = 0; index < win.frames.length; index++) visit(win.frames[index], path.concat(index));
-        } catch (error) { unsafe = true; }
+        } catch (error) { inaccessible = true; }
     }
     visit(window.top, []);
-    return !unsafe && fields.length === 1 && idCount === 1 ? fields[0] : null;
-    """)
-    if not isinstance(metadata, dict) or metadata.get("field_id") != "_areMEMO" or not isinstance(metadata.get("frame_path"), list):
-        raise RuntimeError("勤務表附記欄位無法唯一確認，未執行登打。")
-    return metadata
+    if (idCount > 1 || fields.length > 1) return {reason: 'duplicate'};
+    if (inaccessible) return {reason: 'frame'};
+    if (loading) return {reason: 'loading'};
+    if (!idCount) return {reason: 'missing'};
+    if (unsafe || fields.length !== 1) return {reason: 'label'};
+    if (wrongDate) return {reason: 'date'};
+    if (notEditable) return {reason: 'not_editable'};
+    return fields[0];
+    """
+    stage = "查詢後" if prewrite else "填寫前"
+    reasons = {
+        "duplicate": "欄位重複", "frame": "部分網頁框架無法讀取",
+        "loading": "頁面仍在載入", "missing": "找不到欄位",
+        "not_editable": "欄位隱藏或無法編輯",
+        "label": "標籤或欄位結構不符", "date": "欄位所屬表單或日期不符",
+    }
+    reason = ""
+
+    def check(candidate):
+        nonlocal reason
+        metadata = candidate.execute_script(script, target_date, not (prewrite and setup))
+        if isinstance(metadata, dict):
+            if metadata.get("field_id") == "_areMEMO" and isinstance(metadata.get("frame_path"), list):
+                return metadata
+            reason = metadata.get("reason")
+            if reason in ("loading", "frame", "missing", "date", "not_editable"):
+                return False
+        detail = reasons.get(reason, "無法確認欄位")
+        raise RuntimeError(f"勤務表附記（{stage}）{detail}，未執行登打。")
+
+    try:
+        return WebDriverWait(driver, timeout, poll_frequency=0.4).until(check)
+    except TimeoutException as error:
+        failure = DutyQueryPrewriteTimeout if prewrite else RuntimeError
+        detail = reasons.get(reason, "查詢逾時")
+        raise failure(f"勤務表附記（{stage}）{detail}，未執行登打。") from error
 
 
 def step_batch_fill_duty(driver, duty_map):
@@ -2805,7 +2961,7 @@ def start_automation(
     num_out = len(out_names)
     web_idx = {
         "值班": 1, "外勤開始": 2,
-        "救護": 2 + num_out, "備勤": 3 + num_out, "休息": 4 + num_out,
+        "緊急救護": 2 + num_out, "備勤": 3 + num_out, "休息": 4 + num_out,
     }
 
     log_status(f"✅ Excel 讀取完成：外勤 {num_out} 項，指揮官為番號 {daily_commander if daily_commander else '無'}")
@@ -2819,6 +2975,7 @@ def start_automation(
         preflight_issues.append(f"{sheet.title}：外勤項目超過 5 項，無法對應勤務設定第 2–6 欄，已停止登打。")
     if not daily_standby_numbers:
         preflight_issues.append(f"{sheet.title}：找不到輪休基準表或每日備勤名單的正常上班人員，無法比對勤務番號維護休假別。")
+    daily_crews = {}
     for row in range(10, 34):
         time_cell = str(sheet.cell(row=row, column=ex_map["時間"]).value or "").strip()
         if "-" not in time_cell:
@@ -2826,14 +2983,27 @@ def start_automation(
         ambulance1, standby, commanders = read_duty_row_crews(
             sheet, row, ex_map, excluded_numbers, ambulance1_excluded_numbers=ambulance1_excluded_numbers
         )
-        external = []
-        for col in out_excel_cols:
-            external.extend(clean_to_list_excluding(get_merged_val(sheet, row, col), excluded_numbers))
+        external_columns = [
+            clean_to_list_excluding(get_merged_val(sheet, row, col), excluded_numbers)
+            for col in out_excel_cols
+        ]
+        external = [member for column in external_columns for member in column]
         mission_ambulance2 = select_ambulance2_members(standby + commanders, external, ambulance1)
         if len(mission_ambulance2) < 2:
             preflight_issues.append(
                 f"{sheet.title} {time_cell}：救災任務編組表救護2車的合格備勤與同時段外勤不足2人，已停止登打。"
             )
+        emergency = daily_emergency_crew(ambulance1, standby, commanders, external)
+        if len(emergency) < 4:
+            preflight_issues.append(
+                f"{sheet.title} {time_cell}：緊急救護不足4人（含同時段外勤共{len(emergency)}人），已停止登打。"
+            )
+        assigned = {normalize_staff_number(member) for member in emergency}
+        remaining = [
+            [member for member in column if normalize_staff_number(member) not in assigned]
+            for column in [unique_member_ids(standby + commanders), *external_columns]
+        ]
+        daily_crews[row] = emergency, remaining[0], remaining[1:]
     if preflight_issues:
         return reject_preflight(preflight_issues)
     if blank_commander_slots:
@@ -2841,10 +3011,24 @@ def start_automation(
         log_status(f"⚠️ 指揮官欄空白或番號已排除的時段為 {slots}，依原班表登打。")
     log_status("✅ 勤務表檢查通過，未發現重複或漏排")
     remark_val = clean_duty_text(sheet["C34"].value, "一")
-    duty_annotation = build_duty_annotation(
-        daily_commander, personnel_deductions, roster_attendance=roster_attendance_for_date(wb, day_int),
-        remarks=remark_val, trainee_numbers=trainee_numbers,
-    )
+    attendance = roster_attendance_for_date(wb, day_int)
+    try:
+        public_leave = daily_public_leave(sheet)
+    except ValueError as exc:
+        return reject_preflight([str(exc)])
+    attendance = [(number, kind) for number, kind in attendance
+                  if kind != "輪休公假" and (kind != "公假" or public_leave is None)]
+    attendance.extend((number, "公假") for number in public_leave or [])
+
+    def make_annotation(verified_rotation=None, verified_stops=None):
+        return build_duty_annotation(
+            daily_commander, personnel_deductions, roster_attendance=attendance,
+            remarks=remark_val, trainee_numbers=trainee_numbers, verified_rotation=verified_rotation,
+            verified_stops=verified_stops,
+        )
+
+    duty_annotation = make_annotation(verified_stops={})
+
     def report_annotation(verification):
         if callable(annotation_callback):
             annotation_callback({"text": duty_annotation, "verification": verification,
@@ -2852,6 +3036,7 @@ def start_automation(
                 "deduction_count": len(personnel_deductions)})
     # ---------------- 2. 瀏覽器自動化 ----------------
     def initialize_browser(candidate: webdriver.Chrome) -> None:
+        nonlocal duty_annotation
         if browser_window_rect and not position_browser_in_rect(candidate, browser_window_rect):
             log_status("勤務系統視窗無法自動排列，請手動調整至右側。")
         try:
@@ -2864,6 +3049,13 @@ def start_automation(
             pass
         report_stage("login")
         step_login(candidate, user_id, user_pwd)
+        report_stage("preflight")
+        log_status("查詢勤務基準表，核對目標日輪休公假及停休…")
+        rotation, stops = monthly_leave_members(wb, read_rotation_cells(candidate, target_date))
+        checked = make_annotation(rotation, stops)
+        if checked != duty_annotation:
+            duty_annotation = checked
+            report_annotation("prepared")
         report_stage("duty_form_open")
         step_navigate_menu(candidate, WebDriverWait(candidate, 20))
         if browser_window_rect and not position_browser_in_rect(candidate, browser_window_rect):
@@ -2884,14 +3076,22 @@ def start_automation(
         report_stage("browser_start")
         popup_main_window = ""
         annotation_field = None
+        delete_dispatched = False
 
         def open_duty_browser_for_popup_preflight():
-            nonlocal annotation_field
             candidate = retry_duty_browser_session_open(
                 lambda: build_driver(headless=False),
                 initialize_browser,
                 cleanup=quit_driver,
             )
+            try:
+                return prepare_duty_form(candidate)
+            except Exception:
+                quit_driver(candidate)
+                raise
+
+        def prepare_duty_form(candidate):
+            nonlocal annotation_field, delete_dispatched
             candidate_wait = WebDriverWait(candidate, 20)
             if not step_prepare_content(candidate, candidate_wait):
                 raise RuntimeError("勤務表頁面準備失敗，未執行登打。")
@@ -2907,20 +3107,22 @@ def start_automation(
             query_mode = wait_for_duty_query_completion(
                 candidate,
                 query_wait,
+                target_date=target_date,
                 prewrite=True,
             )
-            try:
-                annotation_field = resolve_duty_annotation_field(candidate)
-            except Exception:
-                quit_driver(candidate)
-                raise
+            if delete_dispatched and query_mode == "existing":
+                raise RuntimeError("已刪除過本日勤務表，重新查詢時又有資料，為避免覆蓋他人登打，不重複刪除。")
+            annotation_field = resolve_duty_annotation_field(
+                candidate, target_date=target_date, prewrite=True, setup=query_mode == "setup",
+            )
             if query_mode == "existing":
                 report_stage("duty_existing_data_delete")
                 ensure_existing_duty_delete(candidate)
+                delete_dispatched = True
                 query_mode = wait_for_duty_query_completion(
                     candidate,
                     query_wait,
-                    expected_mode="setup",
+                    expected_mode="setup", target_date=target_date,
                 )
                 log_status("✅ 舊資料已刪除，設定頁已就緒")
             if query_mode != "setup":
@@ -2959,7 +3161,7 @@ def start_automation(
                 WebDriverWait(driver, 60, poll_frequency=0.5),
                 expected_columns=web_idx["休息"],
             )
-            current_annotation_field = resolve_duty_annotation_field(driver)
+            current_annotation_field = resolve_duty_annotation_field(driver, target_date=target_date)
             if annotation_field is not None and current_annotation_field != annotation_field:
                 raise RuntimeError("勤務表附記欄位位置已變更，未執行登打。")
             
@@ -2973,16 +3175,10 @@ def start_automation(
                 hour = str(int(time_cell.split("-")[0].strip()))
                 
                 duty_map[f"_pln_{hour}_{web_idx['值班']}"] = clean_v_excluding(get_merged_val(sheet, r, ex_map["值班"]), excluded_numbers)
-                for i, col_idx in enumerate(out_excel_cols):
-                    duty_map[f"_pln_{hour}_{web_idx['外勤開始'] + i}"] = clean_v_excluding(get_merged_val(sheet, r, col_idx), excluded_numbers)
-                
-                amb1_members, standby_ids, commander_ids = read_duty_row_crews(
-                    sheet, r, ex_map, excluded_numbers, ambulance1_excluded_numbers=ambulance1_excluded_numbers
-                )
-                amb2_members = select_duty_ambulance2_members(standby_ids, commander_ids, amb1_members)
-                remaining_standby = [member for member in unique_member_ids(standby_ids + commander_ids)
-                    if member not in amb2_members]
-                duty_map[f"_pln_{hour}_{web_idx['救護']}"] = ",".join(amb1_members + amb2_members)
+                emergency, remaining_standby, external_columns = daily_crews[r]
+                for i, members in enumerate(external_columns):
+                    duty_map[f"_pln_{hour}_{web_idx['外勤開始'] + i}"] = ",".join(members)
+                duty_map[f"_pln_{hour}_{web_idx['緊急救護']}"] = ",".join(emergency)
                 duty_map[f"_pln_{hour}_{web_idx['備勤']}"] = ",".join(remaining_standby)
                 duty_map[f"_pln_{hour}_{web_idx['休息']}"] = clean_v_excluding(get_merged_val(sheet, r, ex_map["休息_Excel"]), excluded_numbers)
 

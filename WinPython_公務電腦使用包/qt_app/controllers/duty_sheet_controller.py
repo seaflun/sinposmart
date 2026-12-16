@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import re
 from concurrent.futures import Future, InvalidStateError
 from dataclasses import replace
 from datetime import datetime
 from uuid import uuid4
+from threading import Thread
 
 from PySide6.QtCore import QObject, Property, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QCursor, QGuiApplication
@@ -47,8 +49,59 @@ def duty_browser_window_rectangles(area: tuple[int, int, int, int]) -> tuple[tup
     return (x, y, left_width, height), (x + left_width, y, width - left_width, height)
 
 
+def personnel_display_lines(record):
+    """Format list rows without changing the stored or submitted reasons."""
+    people = record["people"]
+    plan = record.get("plan")
+    lines = []
+
+    def add(kind, numbers, reason, first, last, dates=None):
+        fmt = "%Y/%m/%d" if first[:4] != last[:4] else "%m/%d"
+        spans = []
+        if dates is None:
+            start, end = (datetime.strptime(value, "%Y/%m/%d") for value in (first, last))
+            spans.append((start, end))
+            count = (end - start).days + 1
+        else:
+            count = len(dates)
+            for value in sorted(dates):
+                day = datetime.strptime(value, "%Y/%m/%d")
+                if spans and (day - spans[-1][1]).days == 1:
+                    spans[-1] = (spans[-1][0], day)
+                else:
+                    spans.append((day, day))
+        period = "、".join(f"{a:{fmt}}–{b:{fmt}}" if a != b else f"{a:{fmt}}" for a, b in spans)
+        if kind == "扣除人力":
+            reason = re.sub(r"請假達7日以上", "請假達七日以上", reason)
+        detail = "、".join(numbers) + (f"（{reason}）" if reason else "")
+        lines.append(dict(kind=kind, detail=detail, period=period, count=f"{count} 天"))
+
+    if not plan:
+        match = re.fullmatch(r"(公假|輪休公假|搶演停休|停休)(?:[\s：:]+(.*))?", record["reason"])
+        kind, reason = match.groups() if match else ("扣除人力", record["reason"])
+        add(kind, people, reason, record["start_date"], record["end_date"])
+        return lines
+
+    data = plan["input"]
+    if data["deduct"]:
+        add("扣除人力", people, plan["reason"], data["ds"], data["de"])
+    if data["training"]:
+        first, last = data["start"], data["end"]
+        for kind in ("公假", "輪休公假"):
+            grouped = {}
+            for no in people:
+                dates = tuple(sorted(d for d, value in plan["days"][no].items() if value == kind))
+                if dates:
+                    grouped.setdefault(dates, []).append(no)
+            for dates, numbers in grouped.items():
+                add(kind, numbers, data["training"], first, last, dates)
+    return lines
+
+
 class DutySheetController(QObject):
     stateChanged = Signal()
+    trainingReady = Signal(str, str)
+    _training_result = Signal(str, object, str)
     confirmationRequested = Signal()
     runStarted = Signal()
     runSucceeded = Signal(str)
@@ -102,6 +155,9 @@ class DutySheetController(QObject):
         self._read_only_acceptance = bool(read_only_acceptance)
         self._automatic_preparing = False
         self._personnel_deductions: list[dict] = []
+        self._training_result.connect(self._finish_training)
+        self._training_pending = False
+        self._training_cache = None
         self._personnel_deduction_timer = QTimer(self)
         self._personnel_deduction_timer.setInterval(60_000)
         self._personnel_deduction_timer.timeout.connect(self.refreshPersonnelDeductions)
@@ -146,6 +202,10 @@ class DutySheetController(QObject):
     @Property("QVariantList", notify=stateChanged)
     def personnelDeductions(self) -> list[dict]:
         return self._personnel_deductions
+
+    @Slot("QVariantMap", result="QVariantList")
+    def personnelDisplayLines(self, record):
+        return personnel_display_lines(record)
 
     @Property(bool, notify=stateChanged)
     def canEditPersonnelDeductions(self) -> bool:
@@ -266,6 +326,62 @@ class DutySheetController(QObject):
             self._personnel_deductions = rows
             self.stateChanged.emit()
 
+    @Slot(str)
+    def previewTraining(self, key):
+        import json
+
+        if self._training_pending or not self.canEditPersonnelDeductions:
+            self.trainingReady.emit(key, "正在讀取前一筆設定，請稍後重試。")
+            return
+        self._training_cache = None
+        self._training_pending = True
+
+        def read():
+            plan, error = None, ""
+            try:
+                data = json.loads(key)
+                path = data.pop("path")
+                plan = self._service.preview_training(data, path)
+            except ValueError as exc:
+                error = str(exc)
+            except Exception:
+                error = "無法讀取勤務表或 Google 輪休基準表，請確認檔案與網路後重試。"
+            try:
+                self._training_result.emit(key, plan, error)
+            except RuntimeError:
+                pass  # Window was closed during the download.
+
+        Thread(target=read, daemon=True).start()
+
+    @Slot(str, object, str)
+    def _finish_training(self, key, plan, error):
+        self._training_pending = False
+        self._training_cache = (key, plan) if plan else None
+        self.trainingReady.emit(key, error)
+
+    @Slot(str, result=str)
+    def trainingPreviewText(self, key):
+        if self._training_cache and self._training_cache[0] == key:
+            return self._training_cache[1]["preview"]
+        return ""
+
+    @Slot(str, str, result=bool)
+    def saveTraining(self, key, record_id):
+        if self._reject_read_only_execution() or not self.canEditPersonnelDeductions:
+            return False
+        if not self.trainingPreviewText(key):
+            self._set_error("設定已變更，請重新預覽。")
+            return False
+        try:
+            self._personnel_deductions = self._service.save_training(self._training_cache[1], record_id)
+        except (ValueError, DutySheetExecutionError) as exc:
+            self._set_error(str(exc))
+            return False
+        self._training_cache = None
+        self._status_text = "已儲存人力及假別設定。"
+        self.stateChanged.emit()
+        return True
+
     @Slot(str, str, str, str, str, result=bool)
     def savePersonnelDeduction(
         self, people: str, start_date: str, end_date: str, reason: str, record_id: str
@@ -281,7 +397,7 @@ class DutySheetController(QObject):
         except (DutySheetValidationError, DutySheetExecutionError) as exc:
             self._set_error(str(exc))
             return False
-        self._status_text = "已儲存人力扣除。" if record_id else "已新增人力扣除。"
+        self._status_text = "已儲存人力及假別設定。" if record_id else "已新增人力及假別設定。"
         self.stateChanged.emit()
         return True
 
@@ -296,7 +412,7 @@ class DutySheetController(QObject):
         except (DutySheetValidationError, DutySheetExecutionError) as exc:
             self._set_error(str(exc))
             return False
-        self._status_text = "已移除人力扣除。"
+        self._status_text = "已移除人力及假別設定。"
         self.stateChanged.emit()
         return True
 
