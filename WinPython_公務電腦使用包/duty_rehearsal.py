@@ -58,6 +58,7 @@ WORK_LOG_DEFAULTS_PATH = Path(__file__).with_name("work_log_defaults.json")
 DEFAULT_BROWSER_RETENTION_SECONDS = 600
 RETAINED_BROWSER_DRIVERS: list[webdriver.Chrome] = []
 _RETAINED_BROWSER_DRIVERS_LOCK = threading.Lock()
+_RETAINED_BROWSER_TIMERS: dict[int, threading.Timer] = {}
 DROWNING_PATROL_KEYWORD = "防溺車巡"
 DROWNING_PATROL_ENTRY_REASON = "防溺車巡"
 DROWNING_PATROL_RETURN_REASON = "防溺車巡返隊"
@@ -862,6 +863,7 @@ def _close_retained_browser(driver: webdriver.Chrome) -> None:
         pass
     finally:
         with _RETAINED_BROWSER_DRIVERS_LOCK:
+            _RETAINED_BROWSER_TIMERS.pop(id(driver), None)
             RETAINED_BROWSER_DRIVERS[:] = [
                 retained for retained in RETAINED_BROWSER_DRIVERS if retained is not driver
             ]
@@ -874,10 +876,18 @@ def retain_browser_for_seconds(
     """Keep a successful automation browser open, then close its owned driver."""
 
     with _RETAINED_BROWSER_DRIVERS_LOCK:
+        existing = _RETAINED_BROWSER_TIMERS.get(id(driver))
+        if existing is not None:
+            return existing
+        timer = threading.Timer(seconds, _close_retained_browser, args=(driver,))
+        timer.daemon = True
+        _RETAINED_BROWSER_TIMERS[id(driver)] = timer
         RETAINED_BROWSER_DRIVERS.append(driver)
-    timer = threading.Timer(seconds, _close_retained_browser, args=(driver,))
-    timer.daemon = True
-    timer.start()
+    try:
+        timer.start()
+    except Exception:
+        _close_retained_browser(driver)
+        raise
     return timer
 
 

@@ -1067,6 +1067,34 @@ def _compare_rest_entry(
     return {"compare": "未找到", "group": "todo", "matched": []}
 
 
+def _compare_work_log(
+    rows: list[str],
+    action_date: str,
+    staff: dict[str, dict[str, Any]],
+    action: Mapping[str, Any],
+    *,
+    submitting: bool,
+) -> dict[str, Any] | None:
+    """Keep the schedule's matching defaults separate from the two-minute write window."""
+    if action.get("source") == "案件工作審核":
+        matches = (
+            find_case_work_matches(rows, action_date, action, near_minutes=2)
+            if submitting else find_case_work_matches(rows, action_date, action)
+        )
+    else:
+        matches = (
+            find_work_matches(rows, action_date, staff, action, allow_near=True, near_minutes=2)
+            if submitting else find_work_matches(rows, action_date, staff, action)
+        )
+    if matches:
+        return {"compare": "已存在", "group": "done", "matched": matches[:1]}
+    incomplete = find_incomplete_training_work_matches(rows, action_date, staff, dict(action))
+    if incomplete:
+        return {"compare": "已存在相同訓練但事由缺漏", "group": "review", "matched": incomplete[:1],
+                "confirmation_state": "existing_work_missing_reason"}
+    return None
+
+
 def compare_submission_action(
     data: Mapping[str, Any],
     action: Mapping[str, Any],
@@ -1107,31 +1135,14 @@ def compare_submission_action(
                 allow_near=True,
                 near_minutes=2,
             )
+        if matches:
+            return {"compare": "已存在", "group": "done", "matched": matches[:1]}
     elif current_action.get("kind") == "work_log":
         work_source = comparison_data.get("visible_work_rows", [])
         work_rows = flatten_rows(work_source or [], action_date)
-        matches = (
-            find_case_work_matches(work_rows, action_date, current_action, near_minutes=2)
-            if current_action.get("source") == "案件工作審核"
-            else find_work_matches(
-                work_rows,
-                action_date,
-                staff,
-                current_action,
-                allow_near=True,
-                near_minutes=2,
-            )
-        )
-    else:
-        matches = []
-
-    if matches:
-        return {"compare": "已存在", "group": "done", "matched": matches[:1]}
-    if current_action.get("kind") == "work_log":
-        incomplete = find_incomplete_training_work_matches(work_rows, action_date, staff, current_action)
-        if incomplete:
-            return {"compare": "已存在相同訓練但事由缺漏", "group": "review", "matched": incomplete[:1],
-                    "confirmation_state": "existing_work_missing_reason"}
+        comparison = _compare_work_log(work_rows, action_date, staff, current_action, submitting=True)
+        if comparison:
+            return comparison
     return {"compare": "未找到", "group": "todo", "matched": []}
 
 
@@ -1144,7 +1155,8 @@ def build_schedule_comparisons(
 
     target_date = str(data.get("target_date", "") or "")
     comparison_cache: dict[str, dict[str, list[str]]] = {}
-    for action_date in comparison_dates(actions, target_date):
+    dates = [action_target_roc_date(action, target_date) for action in actions]
+    for action_date in ({target_date, *dates} if target_date else set()):
         comparison_data = comparison_data_by_date.get(action_date, {})
         entry_source = comparison_data.get("visible_entry_rows", data.get("visible_entry_rows", []))
         work_source = comparison_data.get("visible_work_rows", data.get("visible_work_rows", []))
@@ -1155,22 +1167,15 @@ def build_schedule_comparisons(
         }
 
     result: dict[int, dict[str, Any]] = {}
-    external_targets: dict[str, set[str]] = {}
-    for action in actions:
-        if action.get("kind") != "entry_log" or not str(action.get("source", "")).startswith("外勤"):
-            continue
-        staff = action_staff(data, action)
+    # This cache is local to a single snapshot. A dated roster never falls back
+    # to a different day, and an undated action keeps the original merge rules.
+    staff_by_date = {}
+    for index, (action, action_date) in enumerate(zip(actions, dates)):
+        roster_date = str(action.get("staff_roc_date", "") or "").strip()
+        if roster_date not in staff_by_date:
+            staff_by_date[roster_date] = action_staff(data, action)
+        staff = staff_by_date[roster_date]
         fields = action.get("fields", {})
-        action_date = action_target_roc_date(action, target_date)
-        key = f"{action_date}:{fields.get('系統寫入時間', action.get('time', ''))}:{fields.get('出或入', '')}"
-        external_targets.setdefault(key, set()).add(
-            str(staff.get(str(action.get("target", "")), {}).get("name", "") or "")
-        )
-
-    for index, action in enumerate(actions):
-        staff = action_staff(data, action)
-        fields = action.get("fields", {})
-        action_date = action_target_roc_date(action, target_date)
         entry_rows = comparison_cache.get(action_date, {}).get("entry_rows", [])
         work_rows = comparison_cache.get(action_date, {}).get("work_rows", [])
         if action.get("kind") == "entry_log":
@@ -1208,7 +1213,6 @@ def build_schedule_comparisons(
             else:
                 exact = find_entry_matches(entry_rows, action_date, staff, action, allow_near=False)
                 arrival_exists = [] if exact else find_arrival_entry_exists(entry_rows, action_date, staff, action)
-                near = [] if exact else find_entry_matches(entry_rows, action_date, staff, action, allow_near=True)
                 if exact:
                     result[index] = {"compare": "已存在", "group": "done", "matched": exact[:1]}
                 elif arrival_exists:
@@ -1217,36 +1221,21 @@ def build_schedule_comparisons(
                     result[index] = {"compare": "尚未到點", "group": "future", "matched": []}
                 elif is_possible_handoff_adjustment(entry_rows, action_date, staff, action):
                     result[index] = {"compare": "可能臨時調整", "group": "adjust", "matched": []}
-                elif near:
+                elif near := find_entry_matches(entry_rows, action_date, staff, action, allow_near=True):
                     result[index] = {"compare": "時間近似", "group": "near", "matched": near[:1]}
                 elif reason in ("到勤", "退勤", "休息後退勤"):
                     result[index] = {"compare": "未找到", "group": "todo", "matched": []}
                 elif str(action.get("source", "")).startswith("外勤"):
-                    result[index] = {"compare": "人工確認", "group": "review", "matched": []}
+                    result[index] = {"compare": "外勤確認", "group": "review", "matched": []}
                 else:
                     result[index] = {"compare": "未找到", "group": "todo", "matched": []}
         else:
-            matches = (
-                find_case_work_matches(work_rows, action_date, action)
-                if action.get("source") == "案件工作審核"
-                else find_work_matches(work_rows, action_date, staff, action)
-            )
-            if matches:
-                result[index] = {"compare": "已存在", "group": "done", "matched": matches[:1]}
-            elif incomplete := find_incomplete_training_work_matches(work_rows, action_date, staff, dict(action)):
-                result[index] = {"compare": "已存在相同訓練但事由缺漏", "group": "review", "matched": incomplete[:1],
-                                 "confirmation_state": "existing_work_missing_reason"}
+            comparison = _compare_work_log(work_rows, action_date, staff, action, submitting=False)
+            if comparison:
+                result[index] = comparison
             elif is_future_action(target_date, dict(action)):
                 result[index] = {"compare": "尚未到點", "group": "future", "matched": []}
             else:
                 result[index] = {"compare": "未找到", "group": "todo", "matched": []}
 
-    for index, action in enumerate(actions):
-        if action.get("kind") != "entry_log" or not str(action.get("source", "")).startswith("外勤"):
-            continue
-        fields = action.get("fields", {})
-        action_date = action_target_roc_date(action, target_date)
-        key = f"{action_date}:{fields.get('系統寫入時間', action.get('time', ''))}:{fields.get('出或入', '')}"
-        if result.get(index, {}).get("compare") == "人工確認" and external_targets.get(key):
-            result[index]["compare"] = "外勤確認"
     return result

@@ -327,7 +327,7 @@ Item {
                 text: reminder.alarm.text || ""
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
-                font.pixelSize: 28
+                font.pixelSize: Design.alarmReminderSize
                 font.weight: Font.ExtraBold
                 color: Design.text
             }

@@ -1802,6 +1802,54 @@ const document = {
 
 
 class DutyTaskProjectionTests(unittest.TestCase):
+    def test_schedule_and_submit_keep_separate_work_match_windows_and_review(self):
+        from unittest.mock import patch
+        from app_core import duty_task_projection as projection
+
+        day = "1151216"
+        data = {"target_date": day}
+        for source, finder, options in (
+            ("案件工作審核", "find_case_work_matches", {"near_minutes": 2}),
+            ("一般工作", "find_work_matches", {"allow_near": True, "near_minutes": 2}),
+        ):
+            action = {"kind": "work_log", "source": source, "time": "09:00", "fields": {}}
+            with self.subTest(source=source), patch.object(projection, finder, return_value=[]) as match, \
+                    patch.object(projection, "find_incomplete_training_work_matches", return_value=["missing"]) as review:
+                schedule = projection.build_schedule_comparisons(data, [action], {})[0]
+                submitted = projection.compare_submission_action(data, action, day, {})
+                self.assertEqual([c.kwargs for c in match.call_args_list], [{}, options])
+                self.assertEqual(schedule, submitted)
+                self.assertEqual(schedule["confirmation_state"], "existing_work_missing_reason")
+                self.assertEqual(schedule["matched"], ["missing"])
+                match.return_value = ["first", "second"]
+                self.assertEqual(projection.compare_submission_action(data, action, day, {})["matched"], ["first"])
+                self.assertEqual(review.call_count, 2)
+
+    def test_comparison_batches_do_not_share_rosters_across_dates_or_calls(self):
+        from unittest.mock import patch
+        from app_core import duty_task_projection as projection
+
+        data = {"target_date": "1151216"}
+        for key, day in (("today", "1151216"), ("tomorrow", "1151217")):
+            data[key] = {"roc_date": day, "staff_complete": True, "staff": {"3": {"name": day}}}
+        actions = [
+            {"kind": "entry_log", "time": "09:00", "source": "外勤測試", "target": "3",
+             "staff_roc_date": day, "fields": {}}
+            for day in ("1151216", "1151217", "1151216")
+        ]
+        with patch.object(projection, "action_staff", wraps=projection.action_staff) as staff, \
+                patch.object(projection, "find_entry_matches", return_value=[]) as match, \
+                patch.object(projection, "is_future_action", return_value=False):
+            result = projection.build_schedule_comparisons(data, actions, {})
+            self.assertEqual([row["compare"] for row in result.values()], ["外勤確認"] * 3)
+            self.assertEqual(staff.call_count, 2)
+            self.assertEqual([c.args[2]["3"]["name"] for c in match.call_args_list
+                              if not c.kwargs["allow_near"]], ["1151216", "1151217", "1151216"])
+            data["today"]["staff"]["3"]["name"] = "異動"
+            projection.build_schedule_comparisons(data, actions[:1], {})
+            self.assertEqual(match.call_args.args[2]["3"]["name"], "異動")
+
+
     def test_drowning_patrol_group_indices_link_outbound_and_inbound_work(self) -> None:
         from app_core.duty_task_projection import drowning_patrol_group_indices
 
@@ -10717,6 +10765,20 @@ class SessionControllerTests(unittest.TestCase):
 
 
 class ScheduleRepositoryTests(unittest.TestCase):
+    def test_identity_lookup_skips_comparisons_but_normal_load_keeps_them(self):
+        from app_core.schedule_repository import ScheduleRepository
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            repo = ScheduleRepository(Path(directory))
+            day = self.duty_day("1151216")
+            self.write_duty_cache(repo, "1151216", today=day)
+            with patch("app_core.schedule_repository.build_schedule_comparisons", return_value={}) as build:
+                self.assertEqual(repo._official_duty_day("1151216"), day)
+                build.assert_not_called()
+                repo.load_for_date("1151216")
+                build.assert_called_once()
+
+
     @staticmethod
     def write_duty_cache(repository, target, *, today=None, tomorrow=None):
         path = repository.schedule_path(target)
@@ -34452,7 +34514,15 @@ if return_code != 0 or loaded:
                     "勤務表完成後側邊面板不應收合",
                 )
                 if not side_by_side:
-                    click(wait_for_visible("toolPanelBackButton"))
+                    back_button = wait_for_visible("toolPanelBackButton")
+                    # The modal can be hidden before the panel receives pointer events again.
+                    back_point = back_button.mapToScene(QPointF(back_button.width() / 2, back_button.height() / 2))
+                    QTest.mouseMove(root, back_point.toPoint())
+                    wait_until(
+                        lambda: back_button.isEnabled() and back_button.property("hovered"),
+                        "勤務表返回鍵應可接收滑鼠事件",
+                    )
+                    click(back_button)
                     wait_until(lambda: main_content_host.isVisible(), "點擊返回後應顯示值班主頁")
                 self.assertEqual(daily_completion_label.property("text"), "已完成 1 / 2")
                 self.assertFalse(duty_quick_button.property("statusLightOn"))

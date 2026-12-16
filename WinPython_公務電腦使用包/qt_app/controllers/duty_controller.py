@@ -913,13 +913,6 @@ class DutyController(QObject):
             return "確認時的當下時間（提前到勤）"
         return "確認時的當下時間"
 
-    def _is_external_return_pause(self, index: int) -> bool:
-        return bool(
-            0 <= index < len(self._actions)
-            and index in self._external_return_queue_ids_by_action_index
-            and self._comparisons.get(index, {}).get("group") == "paused"
-        )
-
     def set_session_context(self, generation: int, user_id: str) -> None:
         """Reset transient duty state when the authenticated identity changes."""
 

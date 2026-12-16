@@ -1565,6 +1565,58 @@ JSON.stringify({empty,loaded,partial,domOnly,selected,unknownModel,indeterminate
 
 
 class PackageSmokeTests(unittest.TestCase):
+    def test_retained_browser_release_during_repeated_requests_and_quit_failure(self) -> None:
+        import threading
+        from types import SimpleNamespace
+
+        module = duty_rehearsal_module()
+        entered = threading.Event()
+        finish = threading.Event()
+
+        def failing_quit():
+            entered.set()
+            finish.wait(5)
+            raise RuntimeError("simulated browser exit")
+
+        driver = SimpleNamespace(quit=mock.Mock(side_effect=failing_quit), service=mock.Mock())
+        timer = module.retain_browser_for_seconds(driver, 0)
+        try:
+            self.assertTrue(entered.wait(5))
+            for _ in range(500):
+                self.assertIs(module.retain_browser_for_seconds(driver), timer)
+        finally:
+            finish.set()
+            timer.join(5)
+        self.assertFalse(timer.is_alive())
+        self.assertNotIn(id(driver), module._RETAINED_BROWSER_TIMERS)
+        self.assertNotIn(driver, module.RETAINED_BROWSER_DRIVERS)
+        driver.quit.assert_called_once()
+        driver.service.stop.assert_called_once()
+
+    def test_retained_browser_has_only_one_live_timer_per_driver(self) -> None:
+        module = duty_rehearsal_module()
+        driver = mock.Mock()
+        with mock.patch.object(module.threading, "Timer") as factory:
+            first = module.retain_browser_for_seconds(driver)
+            try:
+                self.assertIs(module.retain_browser_for_seconds(driver), first)
+                factory.assert_called_once()
+                self.assertEqual(module.RETAINED_BROWSER_DRIVERS.count(driver), 1)
+            finally:
+                factory.call_args.args[1](*factory.call_args.kwargs["args"])
+        driver.quit.assert_called_once()
+        self.assertNotIn(driver, module.RETAINED_BROWSER_DRIVERS)
+
+    def test_retained_browser_start_failure_releases_owned_driver(self) -> None:
+        module = duty_rehearsal_module()
+        driver = mock.Mock()
+        with mock.patch.object(module.threading, "Timer") as factory:
+            factory.return_value.start.side_effect = RuntimeError("test thread limit")
+            with self.assertRaises(RuntimeError):
+                module.retain_browser_for_seconds(driver)
+        self.assertNotIn(driver, module.RETAINED_BROWSER_DRIVERS)
+        driver.quit.assert_called_once()
+
     def test_retained_browser_is_scheduled_to_close_after_ten_minutes(self) -> None:
         module = duty_rehearsal_module()
         module.RETAINED_BROWSER_DRIVERS.clear()
@@ -8882,7 +8934,18 @@ if ($record.close_failure) {{ throw 'Stale failure contaminated a successful upd
         required_block = script.split("$requiredQtPackageFiles = @(", 1)[1].split("\n    )", 1)[0]
         required_paths = {value.replace("\\", "/") for value in re.findall(r'"([^"\n]+)"', required_block)}
 
+        missing = sorted(path for path in required_paths if not (package_dir() / path).is_file())
+        self.assertEqual(missing, [], "更新程式要求的檔案必須保留在套件內")
+
         for relative in (
+            "duty_sheet_legacy/sinposmart_1.py",
+            "legacy_tk/duty_gui.py",
+            "legacy_tk/duty_sheet_automation.py",
+            "legacy_tk/daily_vehicle_automation.py",
+            "legacy_tk/rest_time_dialogs.py",
+            "legacy_tk/duty_sheet_window.py",
+            "legacy_tk/rescue_video_gui.py",
+            "legacy_tk/requirements.txt",
             "app_core/notice_collection_service.py",
             "app_core/notice_collection_browser.py",
             "app_core/notice_collection_dom.js",

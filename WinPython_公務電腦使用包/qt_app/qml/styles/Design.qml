@@ -91,6 +91,7 @@ QtObject {
     readonly property int windowTitleSize: 17
     readonly property int subtitleSize: 18
     readonly property int panelTitleSize: 19
+    readonly property int alarmReminderSize: 28
     readonly property int heroTitleSize: 24
     readonly property int displaySize: 31
     readonly property int appTitleBarHeight: 32

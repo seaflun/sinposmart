@@ -1128,28 +1128,6 @@ class DutySubmissionService:
         except (TypeError, ValueError):
             raise DutySubmissionExecutionError("未返隊出勤時間無法確認，已停止自動登打。", "unreturned_evidence_invalid") from None
 
-    def _should_pause_for_open_assignment(
-        self,
-        action: Mapping[str, Any],
-        action_date: str,
-        comparison_data: Mapping[str, Any],
-        staff: Mapping[str, Mapping[str, Any]],
-        request: DutySubmissionRequest,
-        *,
-        query_range: Mapping[str, Any] | None = None,
-    ) -> bool:
-        return (
-            self._open_assignment_pause_details(
-                action,
-                action_date,
-                comparison_data,
-                staff,
-                request,
-                query_range=query_range,
-            )
-            is not None
-        )
-
     @staticmethod
     def _mapping(value: Any) -> dict[str, Any]:
         if isinstance(value, Mapping):

@@ -100,6 +100,7 @@ class ScheduleRepository:
         path: Path,
         *,
         expected_target_date: str = "",
+        include_comparisons: bool = True,
     ) -> ScheduleSnapshot:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
@@ -143,6 +144,8 @@ class ScheduleRepository:
             except (KeyError, TypeError, ValueError) as exc:
                 raise ScheduleLoadError(f"救護勤務排程無法重建：{path.name}") from exc
         actions = payload["actions"]
+        if not include_comparisons:
+            return ScheduleSnapshot(path, payload, target_roc_date)
         comparison_data = {
             action_date: self._load_comparison_data(action_date)
             for action_date in comparison_dates(actions, payload["target_date"])
@@ -170,14 +173,14 @@ class ScheduleRepository:
         path = self.schedule_path(target)
         try:
             if path.is_file():
-                day = self._load_path(path, expected_target_date=target).data.get("today")
+                day = self._load_path(path, expected_target_date=target, include_comparisons=False).data.get("today")
             else:
                 previous = base - timedelta(days=1)
                 previous_target = f"{previous.year - 1911:03d}{previous.month:02d}{previous.day:02d}"
                 previous_path = self.schedule_path(previous_target)
                 if not previous_path.is_file():
                     return None
-                day = self._load_path(previous_path, expected_target_date=previous_target).data.get("tomorrow")
+                day = self._load_path(previous_path, expected_target_date=previous_target, include_comparisons=False).data.get("tomorrow")
         except (OSError, ScheduleLoadError):
             return None
         if (not isinstance(day, dict) or day.get("roc_date") != target
