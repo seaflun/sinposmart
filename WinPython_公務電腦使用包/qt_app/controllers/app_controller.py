@@ -324,6 +324,13 @@ class AppController(QObject):
             )
         )
         self._notice_collection_controller.verificationStatusChanged.connect(self._remote_notice_verification_changed)
+        self._start_background_timers(automatic_tools_enabled)
+        self._connect_session_signals()
+        self._connect_tool_signals()
+        self._connect_execution_signals()
+        self._start_overtime_and_heartbeat()
+
+    def _start_background_timers(self, automatic_tools_enabled: bool) -> None:
         self._background_manual_chains: dict[str, _BackgroundManualChain] = {}
         self._background_manual_workers: dict[
             int,
@@ -367,6 +374,8 @@ class AppController(QObject):
         self._automatic_tools_timer.timeout.connect(self._check_daily_automatic_tools)
         if automatic_tools_enabled and not self._read_only_acceptance:
             self._automatic_tools_timer.start()
+
+    def _connect_session_signals(self) -> None:
         self._tool_controller.automaticNotice.connect(self._record_automatic_notice)
         self._session_controller.sessionChanged.connect(self._sync_session_actor)
         self._session_controller.sessionChanged.connect(self._notice_collection_controller.refreshReminder)
@@ -402,6 +411,8 @@ class AppController(QObject):
         self._duty_controller.scheduleChanged.connect(self._retry_pending_live_refresh)
         self._work_log_settings_controller.settingsSaved.connect(self._refresh_after_settings_save)
         self._duty_execution_controller.allLanesUnavailable.connect(self._handle_execution_unavailable)
+
+    def _connect_tool_signals(self) -> None:
         self._duty_sheet_controller.runStarted.connect(
             lambda: self._tool_run_started("duty_sheet", "勤務表登打")
         )
@@ -472,6 +483,8 @@ class AppController(QObject):
                 snapshot_extra=self._rescue_video_controller.completed_preflight_details(),
             )
         )
+
+    def _connect_execution_signals(self) -> None:
         self._duty_execution_controller.submissionQueued.connect(self._submission_queued)
         self._duty_execution_controller.submissionStarted.connect(self._submission_started)
         self._duty_execution_controller.submissionProgress.connect(self._submission_progress)
@@ -486,6 +499,8 @@ class AppController(QObject):
         self._tray_controller.setStopGuard(self._stop_block_reason)
         self._tray_controller.stateChanged.connect(self._stop_alarms_on_quit)
         self._update_controller.setStopGuard(self._stop_block_reason)
+
+    def _start_overtime_and_heartbeat(self) -> None:
         from qt_app.overtime_dialog import OvertimeAgent
 
         self._overtime_agent = OvertimeAgent(self)
