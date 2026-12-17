@@ -514,6 +514,9 @@ def process(task, auth, root, workbook, progress, cancelled):
                 for p in targets:
                     p.warnings.append("休息異動表欄名缺少或重複，請核對日期、姓名、時段及原因" if str(exc)=="rest_header"
                                       else "休息異動表未讀取，請核對年度分頁及檢視權限")
+    if task.get("readCalendar") and task["action"] == "query":
+        from app_core.overtime_browser import check_history_leave
+        check_history_leave(people, year, month)
     if progress:
         progress(("finish",0,0,""))
     result = dict(month=task["month"], queried=queried, rule=rule,
@@ -923,7 +926,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.15.1908"
+WORKER_VERSION = "2026.12.18.0040"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

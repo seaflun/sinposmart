@@ -448,6 +448,33 @@ class TestTeam(unittest.TestCase):
         self.assertEqual(plans[0][3][1],"⊙")
         self.assertEqual(len(plans[0][4]),29)
 
+    def test_initial_after_year_change_uses_history(self):
+        from io import BytesIO
+        from openpyxl import Workbook
+        book = Workbook()
+        sheet = book.active
+        sheet.title = "輪休基準表"
+        sheet["D2"], sheet["E2"], sheet["G2"] = 115, 12, 31
+        sheet.append(["番號", "姓名", "班表欄位"])
+        sheet.append([2, "甲", "A班"])
+        sheet.append([8, "乙", "隊員"])
+        buf = BytesIO()
+        book.save(buf)
+        active = "116年1月份\n,,2,8\n,,甲,乙\n1,,月,月"
+        history = "年,月,日,星期,8,2\n,,,,乙,甲\n116,1,1,五,月,月\n" + "\n".join(
+            f"115,12,{day},二,休,公" for day in range(1, 32))
+        with patch.object(rt, "download_monthly_base_csv", side_effect=[active, history]) as fetch:
+            plans, skipped = team.source(buf.getvalue(), 115, 12, False)
+            self.assertEqual(fetch.call_count, 2)
+            fetch.assert_called_with(rt.HISTORY_BASE_GID)
+        self.assertEqual(skipped, [])
+        self.assertEqual([p[3][1] for p in plans], ["公", "○"])
+        for bad in (history.rsplit("\n", 1)[0], history + "\n115,12,1,二,休,公",
+                    history.replace("星期,8,2", "星期,02,2")):
+            with patch.object(rt, "download_monthly_base_csv", side_effect=[active, bad]):
+                with self.assertRaisesRegex(RuntimeError, "歷史紀錄區"):
+                    team.source(buf.getvalue(), 115, 12, False)
+
     def test_only_web_review_can_authorize_once(self):
         from qt_app.overtime_dialog import execute_one
         task = dict(action="preview", leader="甲", job="test", lease="a", month="115-12", mode="initial")

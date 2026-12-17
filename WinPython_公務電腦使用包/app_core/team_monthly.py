@@ -1,6 +1,5 @@
 """Two-stage duty desk entry. Only confirmed provisional entries may be replaced."""
 import calendar
-import csv
 import hashlib
 import io
 import re
@@ -11,7 +10,7 @@ from pathlib import Path
 
 import openpyxl
 import rest_time_automation as rt
-from app_core.overtime_browser import background_driver
+from app_core.overtime_browser import background_driver, overtime_base_rows
 from duty_rehearsal import login
 
 
@@ -86,9 +85,7 @@ def source(path, year, month, correction):
         members = roster(book)
         google = None
         if not correction:
-            google = list(csv.reader(io.StringIO(rt.download_monthly_base_csv())))
-            if rt.monthly_base_source_month(google) != (year, month):
-                raise ValueError("Google 輪休基準表年月不符")
+            google = overtime_base_rows(year, month)
         names = Counter(name for _, name, _ in members)
         numbers = Counter(no for no, _, _ in members)
         plans, skipped = [], []

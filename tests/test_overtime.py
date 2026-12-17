@@ -117,6 +117,33 @@ class TestOvertime(unittest.TestCase):
             result=q.process(task,{"甲":("test","test")},None,lambda *_:"book",lambda *_:None,lambda:False)
             self.assertEqual(result["people"][0]["approvals"],old["approvals"])
 
+    def test_history_check_keeps_actual_overtime(self):
+        from unittest.mock import patch
+        from qt_app.overtime_dialog import process
+        import rest_time_automation as rt
+        active = "116年1月份\n,,2\n,,甲\n1,,月"
+        history = "年,月,日,星期,2\n,,,,甲\n" + "\n".join(
+            f"115,12,{d},二," + ("休" if d <= 3 else "") for d in range(1,32))
+        task = dict(month="115-12", action="query", leader="乙", readCalendar=True)
+        top = ["○", "⊙", "○□4", "休2", "補"] + ["休2"]*26
+        def query(data, no="02"):
+            person = Person("甲", "隊員", top.copy(), [""]*31, number=no)
+            with patch("qt_app.overtime_dialog.collect", return_value=[person]), \
+                    patch("app_core.overtime_browser.read_red_days", return_value=[6]), \
+                    patch.object(rt, "download_monthly_base_csv", side_effect=[active, data]):
+                return process(task, {"乙": ("x","y")}, None, lambda *_:None, lambda _:None, lambda:False)
+        result = query(history)
+        self.assertEqual(result["redDays"], [6])
+        active = active.replace("116年1月份", "115年12月份")
+        self.assertFalse(any("歷史紀錄區" in w for w in query(AssertionError())["people"][0]["warnings"]))
+        active = active.replace("115年12月份", "116年1月份")
+        p = result["people"][0]
+        self.assertEqual(p["top"], top)
+        self.assertIn("歷史紀錄區與勤務系統整日假別不同：2、5 日", p["warnings"])
+        for item in (query(history, "03"), query(history.rsplit("\n",1)[0]), query(OSError())):
+            self.assertIn("歷史紀錄區", " ".join(item["people"][0]["warnings"]))
+            self.assertEqual(item["people"][0]["top"], top)
+
     def test_red_calendar(self):
         from app_core.overtime_browser import calendar_days
         rows = "國定假日匯入\n日期\n"+"".join(f"2026/12/{i:02}\n" for i in (5,6,12,13,19,20,25,26,27))

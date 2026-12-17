@@ -18,9 +18,19 @@ with zipfile.ZipFile(target,"w") as archive:
             import textwrap
             rest = (root/"rest_time_automation.py").read_text("utf-8-sig")
             popup = rest[rest.index("def read_rest_popup("):rest.index("REST_DATE_PATTERN =")]
+            # The independent worker may run before the desktop has applied its update.
+            history = rest[rest.index("def history_month_rows("):rest.index("def monthly_plan_from_rows(")]
+            download = rest[rest.index("def download_monthly_base_csv("):rest.index("def translate_monthly_base_code(")]
+            gid = next(line for line in rest.splitlines() if line.startswith("HISTORY_BASE_GID = "))
+            compatibility = ("if not hasattr(rt, 'history_month_rows'):\n" + textwrap.indent(
+                "from calendar import monthrange\nfrom urllib.parse import urlencode\n"
+                "from urllib.request import urlopen\nfrom urllib.error import HTTPError, URLError\n"
+                "from rest_time_automation import MONTHLY_BASE_SHEET_GID, MONTHLY_BASE_SHEET_ID, MONTHLY_BASE_EXPORT_URL\n"
+                + gid + "\n" + history + download + "rt.HISTORY_BASE_GID = HISTORY_BASE_GID\n"
+                "rt.history_month_rows = history_month_rows\nrt.download_monthly_base_csv = download_monthly_base_csv\n", "    "))
             team = (root/"app_core/team_monthly.py").read_text("utf-8-sig")
             body = ("from rest_time_automation import RestPopupRow, parse_rest_popup_row\n"
-                    + popup + team + "\nrt.read_rest_popup = read_rest_popup\nreturn run_team, run_cleanup\n")
+                    + popup + team + "\n" + compatibility + "\nrt.read_rest_popup = read_rest_popup\nreturn run_team, run_cleanup\n")
             data += ("\n\ndef _bundled_team():\n"+textwrap.indent(body,"    ")).encode()
         compile(data,name,"exec")
         if name.startswith("qt_app"):

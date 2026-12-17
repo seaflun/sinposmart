@@ -1,5 +1,6 @@
 """Duty and attendance queries with explicit team-only stop-hours synchronization."""
 import calendar
+import csv
 import ctypes
 from ctypes import wintypes
 import subprocess
@@ -1169,6 +1170,63 @@ def calendar_days(text, year, month):
     dates = [datetime.strptime(r[0].strip(),"%Y/%m/%d") for r in rows[2:] if r and r[0].strip()]
     days = sorted({d.day for d in dates if (d.year,d.month)==(year+1911,month)})
     return days if len(days)>=4 else []
+
+
+def overtime_base_rows(year, month, *, history_only=False):
+    """全隊共用同一份假表。換月後直接按年月讀取歷史紀錄區。"""
+    import io
+    import rest_time_automation as rt
+
+    period = (year, month)
+    current = list(csv.reader(io.StringIO(rt.download_monthly_base_csv())))
+    active = rt.monthly_base_source_month(current)
+    if history_only and period >= active:
+        return None
+    if period == active:
+        return current
+    if period > active:
+        raise ValueError("Google 輪休基準表尚未排到指定月份")
+    history = csv.reader(io.StringIO(rt.download_monthly_base_csv(rt.HISTORY_BASE_GID)))
+    rows = rt.history_month_rows(period, list(history))
+    numbers = [int(no) for no in rows[1][2:] if no.strip().isdigit()]
+    if len(set(numbers)) != len(numbers):
+        raise RuntimeError("歷史紀錄區番號重複")
+    return rows
+
+
+def check_history_leave(people, year, month):
+    """歷史假表只核對整日假別，不覆寫實際勤務或推算小時假。"""
+    import rest_time_automation as rt
+
+    try:
+        rows = overtime_base_rows(year, month, history_only=True)
+    except (OSError, RuntimeError, ValueError, csv.Error):
+        for p in people:
+            p.warnings.append("歷史紀錄區未能核對，請檢查假表月份及完整性")
+        return
+    if rows is None:
+        return
+    symbols = set(rt.MONTHLY_BASE_SYMBOLS.values())
+    for p in people:
+        try:
+            plan = rt.monthly_plan_from_rows(rows, p.number, p.name)
+            if (not p.name.strip() or not str(p.number).isdigit() or int(plan.actor_no) != int(p.number)
+                    or len(p.top) != plan.days):
+                raise ValueError
+        except (ValueError, RuntimeError):
+            p.warnings.append("歷史紀錄區姓名、番號或假別無法核對")
+            continue
+        changed = []
+        for day, expected in sorted(plan.day_symbols.items()):
+            actual = "".join(p.top[day-1].split()).replace("\ufe0f", "")
+            if re.fullmatch(r"(?:休\d+)+", actual):
+                actual = ""
+            elif not actual or actual not in symbols:
+                continue
+            if actual != expected:
+                changed.append(str(day))
+        if changed:
+            p.warnings.append("歷史紀錄區與勤務系統整日假別不同：" + "、".join(changed) + " 日")
 
 
 def read_red_days(year, month):
