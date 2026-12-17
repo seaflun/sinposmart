@@ -39,6 +39,7 @@ class RestMonthlyController(QObject):
         self._month_options: list[str] = []
         self._rest_month = ""
         self._monthly_month = ""
+        self._latest_month_index = 0
         self._monthly_source_loading = False
         self._monthly_source_ready = False
         self._status_text = "尚未載入設定"
@@ -194,6 +195,18 @@ class RestMonthlyController(QObject):
         self._rest_month = f"{request.month:02d}"
         self._prepare_confirmation("rest_time", request)
 
+    @Slot(int)
+    def stepMonthlyPeriod(self, delta: int) -> None:
+        if not self._monthly_source_ready or self.isRunning or delta not in (-1, 1):
+            return
+        index = self._roc_year * 12 + int(self._monthly_month) - 1 + delta
+        if not 12 <= index <= self._latest_month_index:
+            return
+        self._roc_year, month = divmod(index, 12)
+        self._monthly_month = f"{month + 1:02d}"
+        self._status_text = self._ready_status() if index == self._latest_month_index else "補登會先核對前月輪休基準表，再查歷史紀錄區。"
+        self.stateChanged.emit()
+
     @Slot()
     def prepareMonthlyRun(self) -> None:
         if self._reject_read_only_execution():
@@ -343,6 +356,7 @@ class RestMonthlyController(QObject):
             return
         self._roc_year = int(roc_year)
         self._monthly_month = f"{int(month):02d}"
+        self._latest_month_index = int(roc_year) * 12 + int(month) - 1
         self._monthly_source_ready = True
         self._status_text = self._ready_status()
         self.stateChanged.emit()

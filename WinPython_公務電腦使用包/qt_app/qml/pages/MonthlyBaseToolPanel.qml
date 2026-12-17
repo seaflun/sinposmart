@@ -79,12 +79,23 @@ ToolSidePanel {
                         ToolFieldLabel {
                             text: "年月"
                         }
+                        ToolDateStepButton {
+                            text: "‹"
+                            enabled: monthlyBaseDialog.controller.monthlySourceReady && !monthlyBaseDialog.controller.isRunning
+                            onClicked: monthlyBaseDialog.controller.stepMonthlyPeriod(-1)
+                        }
                         Label {
                             objectName: "monthlySourceMonthLabel"
                             Layout.fillWidth: true
                             Layout.minimumWidth: 0
                             text: monthlyBaseDialog.controller.monthlySourcePeriod
+                            horizontalAlignment: Text.AlignHCenter
                             elide: Text.ElideRight
+                        }
+                        ToolDateStepButton {
+                            text: "›"
+                            enabled: monthlyBaseDialog.controller.monthlySourceReady && !monthlyBaseDialog.controller.isRunning
+                            onClicked: monthlyBaseDialog.controller.stepMonthlyPeriod(1)
                         }
                     }
                 }

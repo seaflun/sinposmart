@@ -70,6 +70,8 @@ REST_TIME_CONFIG = Path(__file__).resolve().with_name("rest_time_automation_conf
 RETAINED_DRIVERS = RETAINED_BROWSER_DRIVERS
 MONTHLY_BASE_SHEET_ID = "1m-zy4KNR8_GMO94dYtFotyWPIvuT_tt32J9l7hhGZt0"
 MONTHLY_BASE_SHEET_GID = "1587057625"
+PREVIOUS_BASE_GID = "1266709343"
+HISTORY_BASE_GID = "649436300"
 MONTHLY_BASE_EXPORT_URL = "https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?{query}"
 MONTHLY_BASE_SYMBOLS = {
     "": "",
@@ -467,6 +469,7 @@ def submit_monthly_base_entries(
     expected_roc_year: int | None = None,
     expected_month: int | None = None,
     actor_name: str = "",
+    history_actor_no: str = "",
     stage_callback: Callable[[str], None] | None = None,
 ) -> str:
     status = status or (lambda _message: None)
@@ -480,7 +483,8 @@ def submit_monthly_base_entries(
     )
     plan_future = source_executor.submit(
         fetch_monthly_base_plan,
-        actor_no,
+        history_actor_no or actor_no,
+        period=(expected_roc_year, expected_month) if expected_roc_year and expected_month else None,
         actor_name=actor_name,
     )
     status("輪休基準表解析與瀏覽器查詢同步進行...")
@@ -741,9 +745,39 @@ def monthly_base_source_month(rows: list[list[str]]) -> tuple[int, int]:
     return int(month_match.group(1)), int(month_match.group(2))
 
 
-def fetch_monthly_base_plan(actor_no: str, *, actor_name: str = "") -> MonthlyBasePlan:
-    csv_text = download_monthly_base_csv()
-    return monthly_plan_from_rows(list(csv.reader(io.StringIO(csv_text))), actor_no, actor_name)
+def fetch_monthly_base_plan(actor_no: str, *, actor_name: str = "", period=None) -> MonthlyBasePlan:
+    rows = list(csv.reader(io.StringIO(download_monthly_base_csv())))
+    if period is None or monthly_base_source_month(rows) == period:
+        return monthly_plan_from_rows(rows, actor_no, actor_name)
+    if not actor_name.strip():
+        raise RuntimeError("補登必須核對本人姓名，不能單靠番號。")
+    if period > monthly_base_source_month(rows):
+        raise RuntimeError("選取年月晚於輪休基準表，請重新確認。")
+    rows = list(csv.reader(io.StringIO(download_monthly_base_csv(PREVIOUS_BASE_GID))))
+    if monthly_base_source_month(rows) != period:
+        rows = history_month_rows(period, list(csv.reader(io.StringIO(download_monthly_base_csv(HISTORY_BASE_GID)))))
+    plan = monthly_plan_from_rows(rows, actor_no, actor_name)
+    if not plan.actor_no.isdigit() or (actor_no and actor_no.lstrip("0") != plan.actor_no.lstrip("0")):
+        raise RuntimeError("補登姓名與番號無法對應，已停止登打。")
+    return plan
+
+
+def history_month_rows(period, history):
+    year, month = period
+    if len(history) < 3 or min(len(history[0]), len(history[1])) < 5:
+        raise RuntimeError("歷史紀錄區缺少人員欄位。")
+    rows = [[f"{year}年{month}月份"], history[0][2:], history[1][2:]]
+    days = set()
+    for row in history[2:]:
+        if len(row) < 2 or tuple(value.strip().lstrip("0") for value in row[:2]) != (str(year), str(month)):
+            continue
+        if len(row) < 5 or not row[2].strip().isdigit() or int(row[2]) in days:
+            raise RuntimeError("歷史紀錄區日期無效或重複。")
+        days.add(int(row[2]))
+        rows.append(row[2:])
+    if days != set(range(1, monthrange(year + 1911, month)[1] + 1)):
+        raise RuntimeError(f"歷史紀錄區沒有完整的 {year} 年 {month} 月，已停止登打。")
+    return rows
 
 
 def monthly_plan_from_rows(rows, actor_no: str, actor_name: str = "") -> MonthlyBasePlan:
@@ -799,8 +833,8 @@ def monthly_plan_from_rows(rows, actor_no: str, actor_name: str = "") -> Monthly
     )
 
 
-def download_monthly_base_csv() -> str:
-    query = urlencode({"tqx": "out:csv", "gid": MONTHLY_BASE_SHEET_GID})
+def download_monthly_base_csv(gid=MONTHLY_BASE_SHEET_GID) -> str:
+    query = urlencode({"tqx": "out:csv", "gid": gid})
     url = MONTHLY_BASE_EXPORT_URL.format(sheet_id=MONTHLY_BASE_SHEET_ID, query=query)
     try:
         with urlopen(url, timeout=20) as response:

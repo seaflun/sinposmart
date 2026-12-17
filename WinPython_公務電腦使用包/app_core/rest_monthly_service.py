@@ -300,6 +300,7 @@ class RestMonthlyService:
                 expected_roc_year=request.roc_year,
                 expected_month=request.month,
                 actor_name=request.actor_name,
+                history_actor_no=request.actor_no,
                 stage_callback=report_stage,
             )
             return str(result)

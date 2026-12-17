@@ -9142,6 +9142,35 @@ class RestMonthlyServiceTests(unittest.TestCase):
             self.assertEqual(calls[1][0][2], "")
             self.assertEqual(calls[1][1]["actor_name"], "王小明")
 
+    def test_monthly_history_priorities_and_guards(self):
+        from unittest.mock import patch
+        import rest_time_automation as module
+
+        current = "116年1月份\n,,4\n,,測試員\n1,,休"
+        previous = "115年12月份\n,,4\n,,測試員\n1,,月"
+        history = "年,月,日,星期,4\n,,,,測試員\n" + "\n".join(
+            f"115,11,{day},一,休" for day in range(1, 31)
+        )
+
+        def read(year, month, sheet=history, name="測試員"):
+            with patch.object(module, "download_monthly_base_csv", side_effect=[current, previous, sheet]) as fetch:
+                plan = module.fetch_monthly_base_plan("04", actor_name=name, period=(year, month))
+                return plan, fetch.call_count
+
+        self.assertEqual(read(116, 1)[1], 1)
+        self.assertEqual(read(115, 12)[1], 2)
+        plan, count = read(115, 11)
+        self.assertEqual((count, plan.day_symbols), (3, dict.fromkeys(range(1, 31), "○")))
+        for sheet in (history.rsplit("\n", 1)[0], history + "\n115,11,1,一,休",
+                      history.replace("測試員", "別人"), history.replace("休", "未知"),
+                      history.replace("測試員", "測試員,測試員"), history.replace("星期,4", "星期,5")):
+            with self.subTest(case=sheet[:25]), self.assertRaises(RuntimeError):
+                read(115, 11, sheet)
+        with self.assertRaises(RuntimeError):
+            read(115, 11, name="")
+        with self.assertRaises(RuntimeError):
+            read(115, 10)
+
     def test_monthly_base_source_requires_a_unique_name_match(self) -> None:
         from unittest.mock import patch
 
@@ -22783,6 +22812,12 @@ if return_code != 0 or loaded:
                     break
                 QTest.qWait(50)
             self.assertTrue(controller.monthlySourceReady)
+            self.assertEqual(controller.monthlySourcePeriod, "115年9月")
+            for _ in range(9):
+                controller.stepMonthlyPeriod(-1)
+            self.assertEqual(controller.monthlySourcePeriod, "114年12月")
+            for _ in range(10):
+                controller.stepMonthlyPeriod(1)
             self.assertEqual(controller.monthlySourcePeriod, "115年9月")
             controller.prepareMonthlyRun()
             self.assertEqual(confirmation_spy.count(), 2)
