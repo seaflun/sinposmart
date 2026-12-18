@@ -74,6 +74,51 @@ class TestOvertime(unittest.TestCase):
             submit.assert_called_once()
             self.assertEqual(query.click.call_count,3)
 
+    def test_captain_duty_identity_is_not_an_attendance_login(self):
+        from unittest.mock import patch
+        from qt_app import overtime_dialog as q
+        p=Person("甲","分隊長",["休2"],[""],"1")
+        p._duty_staff_no="1234"
+        with patch.object(q,"identity_seed",return_value=b"x"*32):
+            directory={}
+            q.add_duty_identities([p],directory)
+            key=directory["甲"]
+            self.assertRegex(key,r"^[a-p]{32}$")
+            self.assertNotIn("1234",str(q.snapshot(p,12,defaults(115))))
+            item=dict(name="甲",role="分隊長",no=1,personId=key)
+            task=dict(action="confirm",mode="rest",review=[item])
+            q.bind_task(task,{})
+            self.assertTrue(task["_check_duty"](item,"1234"))
+            self.assertFalse(task["_check_duty"](item,"4321"))
+            for change in ({"role":"隊員"},{"personId":""}):
+                with self.assertRaises(ValueError):
+                    q.bind_task(dict(task,review=[dict(item,**change)]),{})
+            with self.assertRaises(ValueError):
+                q.bind_task(dict(task,mode="rotation"),{})
+            member=Person("乙","隊員",["休2"],[""],"2")
+            member._duty_staff_no="2222"
+            q.add_duty_identities([member],directory)
+            self.assertNotIn("乙",directory)
+            self.assertEqual(q.duty_identity("1234"),key)
+
+    def test_duty_identity_survives_selected_readback_but_not_a_staff_change(self):
+        from unittest.mock import patch
+        from qt_app import overtime_dialog as q
+        p=Person("甲","分隊長",["休2"],[""],"1",details={1:[("休息","12–14","2","")]})
+        with patch.object(q,"identity_seed",return_value=b"x"*32),patch.object(q,"collect",return_value=[p]):
+            prior=q.snapshot(p,12,defaults(115))
+            prior["personId"]=q.duty_identity("1234")
+            for number in ("1234","9999"):
+                p._duty_staff_no=number
+                task=dict(action="query",leader="乙",month="115-12",teamDays=[[1,"甲",1]],previous={"people":[prior]})
+                q.bind_task(task,{})
+                args=(task,{"乙":("test","test")},None,lambda *_:None,lambda *_:None,lambda:False)
+                if number=="1234":
+                    self.assertEqual(q.process(*args)["people"][0]["number"],"1")
+                else:
+                    with self.assertRaises(ValueError):
+                        q.process(*args)
+
     def test_staff_identity(self):
         from qt_app.overtime_dialog import identity_map, same_person, bind_task
         key = b"x"*32

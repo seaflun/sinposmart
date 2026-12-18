@@ -10,6 +10,47 @@ import rest_time_automation as rt
 
 
 class TestTeam(unittest.TestCase):
+    def test_rest_timeout_confirms_full_popup_without_resubmission(self):
+        from contextlib import ExitStack
+        old = rt.RestPopupRow(rt.RestEntry(21,21,8,21,10),2,None)
+        new = rt.RestPopupRow(rt.RestEntry(21,21,12,21,14),2,None)
+        keep = rt.RestPopupRow(rt.RestEntry(22,22,8,22,10),2,None)
+        change = team.Change(21,"manual","",(new.entry,),(old.key,),"休2","")
+        driver = Mock(current_window_handle="main",window_handles=["main"])
+        pair = ("隊員",["休2"]*31,[""]*31,12,26)
+        for rows,ok in (([keep,new],True),([old,keep],False),([new],False),([new,new,keep],False)):
+            with self.subTest(ok=ok),ExitStack() as stack:
+                stack.enter_context(patch.object(rt,"select_base_month"))
+                stack.enter_context(patch.object(rt,"close_current_popup"))
+                stack.enter_context(patch.object(team,"page_rows",return_value={"甲":pair}))
+                stack.enter_context(patch.object(team,"popup",return_value=rows))
+                save = stack.enter_context(patch.object(team,"save_person",side_effect=rt.TimeoutException()))
+                args = (driver,Mock(),115,12,(8,"甲","隊員",{},{}),(change,),lambda:None,[],[old,keep],"main",pair)
+                if ok:
+                    self.assertTrue(team.save_reviewed_rest(*args))
+                else:
+                    with self.assertRaises(ValueError):
+                        team.save_reviewed_rest(*args)
+                save.assert_called_once()
+
+    def test_duty_only_captain_requires_live_match_before_saving(self):
+        from qt_app import overtime_dialog as q
+        driver = Mock()
+        pair = ("分隊長",["休2"],[""],1,2)
+        with patch.object(q,"identity_seed",return_value=b"x"*32), \
+             patch.object(rt,"find_person_link") as lookup,patch.object(team,"save_person") as save:
+            review = [dict(name="甲",no=1,role="分隊長",personId=q.duty_identity("1234"))]
+            task = dict(action="confirm",mode="rest",review=review)
+            q.bind_task(task,{})
+            args = (driver,Mock(),115,12,(1,"甲","幹部",{},{}),(),lambda:None,review,[],"main",pair,task["_check_duty"])
+            lookup.return_value.staff_no="9999"
+            with self.assertRaises(ValueError):
+                team.save_reviewed_rest(*args)
+            save.assert_not_called()
+            lookup.return_value.staff_no="1234"
+            self.assertFalse(team.save_reviewed_rest(*args))
+            save.assert_called_once()
+
     def test_month_floor_waiver_only_while_open(self):
         from datetime import date
         pair=("隊員",[],[],11,24)

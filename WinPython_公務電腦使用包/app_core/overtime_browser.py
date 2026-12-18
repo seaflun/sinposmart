@@ -607,6 +607,9 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None, 
                 if (not re.search(r"姓名[:：]?" + re.escape(p.name) + r"月份", text)
                         or f"{year}{month:02}" not in text):
                     raise ValueError("個人月份不符")
+                if p.role=="分隊長":
+                    # Keep the duty identifier out of dataclass snapshots and the wire format.
+                    p._duty_staff_no = link.staff_no
                 if include_stats:
                     notice = rest_check(driver,year,month,p)
                 for row in table_rows(driver):

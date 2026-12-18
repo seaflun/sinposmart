@@ -466,7 +466,50 @@ def save_person(driver, db, year, month, plan, changes, check, *, direct=False, 
     db.commit()
 
 
-def run_team(auth, path, year, month, correction, approved, status, check, ledger, protected=None, verified=None):
+def save_reviewed_rest(driver, db, year, month, plan, changes, check, review, rows, main, pair,
+                       check_duty=None):
+    name = plan[1]
+
+    def verify_identity():
+        if check_duty and any(item.get("role")=="分隊長" for item in review):
+            link = rt.find_person_link(driver,"",target_name=name,strict_target_name=True)
+            if pair[0]!="分隊長" or not all(check_duty(item,link.staff_no) for item in review):
+                raise ValueError("勤務人員識別不符")
+
+    verify_identity()
+    try:
+        save_person(driver,db,year,month,plan,changes,check,direct=True,review=review)
+        return False
+    except (rt.TimeoutException,rt.DutyBaseReadbackUnavailable):
+        # A submission can have succeeded even when the browser did not acknowledge it.
+        # Never click again. Verify all rows, including days outside this selection.
+        check()
+        expected = rt.rest_row_counts(rows)
+        for change in changes:
+            expected.subtract(change.prior)
+            expected.update((entry,entry.hours,True) for entry in change.entries)
+        if any(n<0 for n in expected.values()) or +expected==rt.rest_row_counts(rows):
+            raise ValueError("無法確認校正前後差異")
+        if driver.current_window_handle!=main:
+            rt.close_current_popup(driver,main)
+        if set(driver.window_handles)!={main}:
+            raise ValueError("勤務視窗未確認")
+        rt.select_base_month(driver,year,month,acknowledge_alerts=True)
+        current = page_rows(driver,year,month).get(name)
+        if not current or current[0]!=pair[0] or current[2]!=pair[2]:
+            raise ValueError("人員或假別變動")
+        verify_identity()
+        check()
+        refreshed = popup(driver,name,year,month)
+        if rt.rest_row_counts(refreshed)!=+expected:
+            raise ValueError("逾時後休息回查不符")
+        rt.close_current_popup(driver,main)
+        check()
+        return True
+
+
+def run_team(auth, path, year, month, correction, approved, status, check, ledger, protected=None,
+             verified=None, check_duty=None):
     """A preview never submits. A confirmed run can only perform the exact reviewed changes."""
     check()
     status("核對名冊與來源月份…")
@@ -536,7 +579,8 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
             try:
                 if correction=="rest":
                     status(f"校正 {no} 番 " + "、".join(f"{c.day}日" for c in changes))
-                    save_person(driver,db,year,month,plan,changes,check,direct=True,review=reviewed)
+                    if save_reviewed_rest(driver,db,year,month,plan,changes,check,reviewed,rows,main,pair,check_duty):
+                        lines.append(f"{no} 番　逾時後重新查詢相符，未重送")
                 else:
                     save_person(driver, db, year, month, plan, changes, check)
             except Exception as exc:

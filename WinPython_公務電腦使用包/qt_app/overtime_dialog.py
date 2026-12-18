@@ -134,6 +134,31 @@ def staff_directory(root):
     return identity_map(accounts,key)
 
 
+def duty_identity(staff_no):
+    import hmac
+    if not re.fullmatch(r"[0-9]{1,32}",str(staff_no)):
+        raise ValueError("identity")
+    raw = hmac.new(identity_seed(),("overtime:duty:v1:"+str(staff_no)).encode(),hashlib.sha256)
+    return raw.hexdigest()[:32].translate(str.maketrans("0123456789abcdef","abcdefghijklmnop"))
+
+
+def add_duty_identities(people,directory):
+    if directory is None:
+        return
+    for p in people:
+        staff_no = getattr(p,"_duty_staff_no",None)
+        if p.role!="分隊長" or not staff_no or directory.get(p.name):
+            continue
+        value = duty_identity(staff_no)
+        if value in directory.values() or sum(x.name==p.name for x in people)!=1:
+            raise ValueError("identity")
+        directory[p.name] = value
+
+
+def check_duty_identity(item,staff_no):
+    return item.get("role")=="分隊長" and item.get("personId")==duty_identity(staff_no)
+
+
 def same_person(old, name, number, directory):
     if old["name"]!=name:
         return False
@@ -148,12 +173,22 @@ def bind_task(task, directory):
         person = people[task["index"]]
         if not same_person(person,person["name"],person["number"],directory):
             raise ValueError("identity")
-    for _,name,_ in task.get("teamDays",[]):
-        matches = [p for p in people if p["name"]==name and p.get("personId") and p["personId"]==directory.get(name)]
+    for no,name,_ in task.get("teamDays",[]):
+        matches = [p for p in people if p["name"]==name and p.get("personId")]
         if len(matches)!=1:
             raise ValueError("identity")
+        p = matches[0]
+        if (p["personId"]!=directory.get(name) and not (task["action"]=="query"
+                and not directory.get(name) and p.get("role")=="分隊長" and str(p["number"])==str(no))):
+            raise ValueError("identity")
     for item in task.get("review",[]):
-        if not item.get("personId") or item["personId"]!=directory.get(item["name"]):
+        known = directory.get(item["name"])
+        if (not known and task["action"]=="confirm" and task.get("mode")=="rest"
+                and item.get("role")=="分隊長" and re.fullmatch("[a-p]{32}",item.get("personId") or "")):
+            # The duty-only ID is verified against the live duty row before any edit.
+            task["_check_duty"] = check_duty_identity
+            continue
+        if not item.get("personId") or item["personId"]!=known:
             raise ValueError("identity")
     task["_staff"] = directory
 
@@ -311,6 +346,7 @@ def process(task, auth, root, workbook, progress, cancelled):
         if task.get("teamDays"):
             selected = {name for _,name,_ in task["teamDays"]}
             refreshed = collect(year,month,auth[task["leader"]],path,progress,cancelled,selected)
+            add_duty_identities(refreshed,directory)
             people = [restore_person(raw) for raw in old["people"]]
             prior = {(raw.get("personId") if directory is not None else str(p.number),p.name):p
                      for raw,p in zip(old["people"],people)}
@@ -343,6 +379,7 @@ def process(task, auth, root, workbook, progress, cancelled):
         if not people or cancelled():
             raise InterruptedError
         queried = datetime.now().isoformat(timespec="seconds")
+        add_duty_identities(people,directory)
         prior = {raw.get("personId") if directory is not None else raw["name"]:raw
                  for raw in old.get("people",[]) if directory is None or raw.get("personId")}
         for p in people:
@@ -635,7 +672,9 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                     raise ValueError
                 changes, text = run_team(auth[task["leader"]], path, year, month,
                                          "rest" if direct else "manual" if manual else task["mode"]=="correct",
-                                         approved, progress, check, ledger, verified=extra.get("verified"), **({"protected":task["protected"]}
+                                         approved, progress, check, ledger, verified=extra.get("verified"),
+                                         **({"check_duty":task["_check_duty"]} if "_check_duty" in task else {}),
+                                         **({"protected":task["protected"]}
                                          if "protected" in task else {}))
                 if manual and preview:
                     import secrets
@@ -796,6 +835,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
         claim.update(pid=os.getpid(), version=WORKER_VERSION, teamWriter=True, noticeOcr=True, noticeSearch=True,
                      team=True, directReview=True, cleanup=True)
     if directory is not None:
+        directory = dict(directory)
         claim["staffSupport"] = True
     reply = send(claim)
     if directory is not None and reply.get("bind"):
@@ -926,7 +966,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.18.0040"
+WORKER_VERSION = "2026.12.18.0939"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
