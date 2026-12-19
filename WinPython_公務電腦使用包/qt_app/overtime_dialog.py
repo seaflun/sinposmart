@@ -56,14 +56,34 @@ def stop_checks(p):
     return days
 
 
-def refresh_stop_statistics(requests, auth, year, month, progress, cancelled):
+def refresh_stop_statistics(requests, auth, year, month, progress, cancelled, directory):
+    if auth or not directory:
+        if progress:
+            progress("比對人員停休統計表")
+        read_stop_statistics(requests,auth,year,month,cancelled)
+        return
+    # Autonomous polling can have a verified staff directory but no current officer.
+    # Restrict each personal duty session to the same employee's rows.
+    from app_core.credential_repository import create_default_credential_repository
+    saved = create_default_credential_repository().load()
+    identities = identity_map(saved.accounts,identity_seed()) if saved.can_persist and not saved.invalid_file else {}
+    for index,(p,days) in enumerate(requests):
+        if cancelled():
+            raise InterruptedError
+        if progress:
+            progress(("statistics",index,len(requests),str(p.number or "")))
+        credentials = saved_person(saved,p.name) if (directory.get(p.name)
+                        and identities.get(p.name)==directory[p.name]) else None
+        selected = {p.name:credentials} if credentials else {}
+        read_stop_statistics([(p,days)],selected,year,month,cancelled)
+
+
+def read_stop_statistics(requests, auth, year, month, cancelled):
     from app_core.overtime_browser import background_driver, query_statistics
     from duty_rehearsal import login, query_authenticated_person_name
     from rest_time_automation import current_login_name
     if cancelled():
         raise InterruptedError
-    if progress:
-        progress("比對人員停休統計表")
     copies = [Person(p.name,p.role,[],[]) for p,days in requests]
     prefix = "停休統計補查未確認"
     for p,days in requests:
@@ -510,7 +530,7 @@ def process(task, auth, root, workbook, progress, cancelled):
                     statistics.append((p,needed))
             eligible.append((p,stops))
         if statistics:
-            refresh_stop_statistics(statistics,auth,year,month,progress,cancelled)
+            refresh_stop_statistics(statistics,auth,year,month,progress,cancelled,directory)
         for p,stops in eligible:
             if automatic:
                 days = stops & stop_checks(p)
@@ -1033,7 +1053,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.20.0003"
+WORKER_VERSION = "2026.12.20.0022"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

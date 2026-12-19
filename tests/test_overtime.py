@@ -916,6 +916,32 @@ class TestOvertime(unittest.TestCase):
             self.assertEqual(driver.return_value.quit.call_count,3)
             login.assert_not_called()
 
+    def test_statistics_without_desk_uses_only_matching_person(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from qt_app import overtime_dialog as q
+        a,b = [Person(n,"隊員",["停1"],["停1"],no) for n,no in (("甲","8"),("乙","12"))]
+        saved = SimpleNamespace(can_persist=True,invalid_file=False,
+                                accounts=[dict(name=n,user_id=n,password="test") for n in ("甲","乙")])
+        roster = q.identity_map(saved.accounts,b"test")
+        roster["乙"] = "changed"
+        def read(driver,people,y,m,**kw):
+            self.assertEqual([p.name for p in people],["甲"])
+            self.assertTrue(kw["only_selected"])
+            people[0].stats = {1:[(1,1)]}
+        with patch("app_core.credential_repository.create_default_credential_repository") as repo, \
+                patch("app_core.overtime_browser.background_driver"), \
+                patch("app_core.overtime_browser.query_statistics",side_effect=read) as table, \
+                patch("duty_rehearsal.login") as login, patch.object(q,"identity_seed",return_value=b"test"), \
+                patch("rest_time_automation.current_login_name",return_value="甲"):
+            repo.return_value.load.return_value = saved
+            q.refresh_stop_statistics([(a,{1}),(b,{1})],{},115,12,None,lambda:False,roster)
+            table.assert_called_once()
+            login.assert_called_once()
+            self.assertEqual(a.stats,{1:[(1,1)]})
+            self.assertEqual(b.stats,{})
+            self.assertTrue(any("統計" in w for w in b.warnings))
+
     def test_targeted_recheck(self):
         from unittest.mock import patch
         from qt_app.overtime_dialog import process, snapshot
