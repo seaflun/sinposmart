@@ -841,6 +841,81 @@ class TestOvertime(unittest.TestCase):
         self.assertEqual(stop_reason("救護教育訓練"),"救護教育訓練")
         self.assertIn("待核",stop_reason("火警、救護"))
 
+    def test_missing_stop_documents_and_statistics(self):
+        from datetime import date
+        from unittest.mock import patch
+        from qt_app import overtime_dialog as q
+        def person(name, number, days):
+            p = Person(name,"隊員",[""]*31,[""]*31,number)
+            for d in days:
+                p.top[d-1], p.lower[d-1] = "○停1", "停1"
+                p.stats[d] = [(1,1)]
+            return p
+        a,b,c = person("甲","8",[17,21]),person("乙","12",[4,17]),person("丙","1",[4])
+        c.role = "分隊長"
+        a.stats[21] = [(1,0)]
+        b.stats[4] = [(1,0)]
+        task = dict(action="missing",month="115-12",previous={"people":[q.snapshot(p,12,defaults(115)) for p in (a,b,c)]})
+        def lookup(root,name,y,m,days,*args):
+            return {d:[(1,"超勤加班費","08–09","勤務")] for d in days}
+        def stats(driver,people,y,m,**kw):
+            self.assertNotIn("sync",kw)
+            self.assertTrue(kw["only_selected"])
+            for p in people:
+                p.stats = {4:[(1,1)],17:[(1,1)],21:[(1,1)]}
+        with patch.object(q,"attendance_today",return_value=date(2026,12,20)), \
+                patch.object(q,"personal",side_effect=lookup) as login, \
+                patch("app_core.overtime_browser.background_driver"), \
+                patch("duty_rehearsal.login"), \
+                patch("rest_time_automation.current_login_name",return_value="幹部"), \
+                patch("app_core.overtime_browser.query_statistics",side_effect=stats) as table:
+            def run():
+                result = q.process(task,{"幹部":("u","p")},"",None,None,lambda:False)
+                task["previous"] = result
+                return result["people"]
+            first = run()
+            self.assertEqual([(c.args[1],c.args[4]) for c in login.call_args_list],[("甲",{17}),("乙",{4,17})])
+            table.assert_called_once()
+            self.assertEqual(first[0]["pending"],[21])
+            self.assertEqual(first[0]["stats"],{17:[(1,1)],21:[(1,0)]})
+            self.assertEqual(first[1]["stats"][4],[(1,1)])
+            run()
+            self.assertEqual(login.call_count,2)
+            self.assertEqual(table.call_count,1)
+            task["previous"]["people"][1]["approvals"][4] = [(1,"補休","08–09","勤務")]
+            table.side_effect = ValueError("unavailable")
+            login.side_effect = lambda *args: {}
+            last = run()
+            self.assertEqual(login.call_args.args[4],{4})
+            self.assertEqual(last[1]["pending"],[4])
+            self.assertEqual(last[1]["stats"][4],[(1,1)])
+            self.assertEqual(last[1]["approvals"][4][0][1],"補休")
+            self.assertTrue(any("統計" in w for w in last[1]["warnings"]))
+
+    def test_missing_only_refreshes_statistics_for_approved_stop(self):
+        from datetime import date
+        from unittest.mock import patch
+        from qt_app import overtime_dialog as q
+        p = Person("甲","隊員",["○停1"],["停1"],"8",approvals={1:[(1,"補休","08–09","勤務")]})
+        task = dict(action="missing",month="115-12",previous={"people":[q.snapshot(p,12,defaults(115))]})
+        def run():
+            return q.process(task,{"幹部":("u","p")},"",None,None,lambda:False)["people"][0]
+        with patch.object(q,"attendance_today",return_value=date(2026,12,1)), \
+                patch.object(q,"personal") as login, patch("duty_rehearsal.login"), \
+                patch("app_core.overtime_browser.background_driver") as driver, \
+                patch("rest_time_automation.current_login_name",return_value="其他") as identity, \
+                patch("app_core.overtime_browser.query_statistics") as table:
+            self.assertTrue(any("統計" in w for w in run()["warnings"]))
+            table.assert_not_called()
+            identity.return_value = "幹部"
+            table.side_effect = lambda driver,people,*a,**k: setattr(people[0],"stats",{1:[(1,0)]})
+            self.assertEqual(run()["stats"],{1:[(1,0)]})
+            table.side_effect = InterruptedError
+            with self.assertRaises(InterruptedError):
+                run()
+            self.assertEqual(driver.return_value.quit.call_count,3)
+            login.assert_not_called()
+
     def test_targeted_recheck(self):
         from unittest.mock import patch
         from qt_app.overtime_dialog import process, snapshot
@@ -1013,7 +1088,8 @@ class TestOvertime(unittest.TestCase):
             fetch.assert_not_called()
             out=process(task,{"乙":("x","y")},*args)
             self.assertEqual(lookup.call_args.args[4],{1,2,4})
-            self.assertEqual(out["people"][0]["pending"],[2,4])
+            # Day 3 has a consistent statistic but still lacks a personal approval.
+            self.assertEqual(out["people"][0]["pending"],[2,3,4])
             person.warnings.append("統計查詢未確認")
             process(task,{"乙":("x","y")},*args)
             lookup.assert_called_once()

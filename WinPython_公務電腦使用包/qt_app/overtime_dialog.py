@@ -44,10 +44,61 @@ def restore_person(raw):
     return Person(**values)
 
 
+def stop_checks(p):
+    """A matching summary row alone cannot establish a personal approval."""
+    days = pending_days(p)
+    if p.role != "分隊長":
+        for d,rows in p.stats.items():
+            approved = p.approvals.get(d,[])
+            paid = sum(a[0] for a in approved if a[1]=="超勤加班費")
+            if not approved or len(rows)!=1 or tuple(rows[0])!=(sum(a[0] for a in approved),paid):
+                days.add(d)
+    return days
+
+
+def refresh_stop_statistics(requests, auth, year, month, progress, cancelled):
+    from app_core.overtime_browser import background_driver, query_statistics
+    from duty_rehearsal import login, query_authenticated_person_name
+    from rest_time_automation import current_login_name
+    if cancelled():
+        raise InterruptedError
+    if progress:
+        progress("比對人員停休統計表")
+    copies = [Person(p.name,p.role,[],[]) for p,days in requests]
+    prefix = "停休統計補查未確認"
+    for p,days in requests:
+        p.warnings = [w for w in p.warnings if not w.startswith(prefix)]
+    try:
+        if not auth or len({p.name for p in copies})!=len(copies):
+            raise ValueError("identity")
+        leader, credentials = next(iter(auth.items()))
+        driver = background_driver()
+        try:
+            login(driver,*credentials)
+            actual = current_login_name(driver) or query_authenticated_person_name(driver,credentials[0])
+            if not actual or "".join(actual.split())!=leader:
+                raise ValueError("identity")
+            query_statistics(driver,copies,year,month,only_selected=True,cancelled=cancelled)
+        finally:
+            driver.quit()
+    except InterruptedError:
+        raise
+    except Exception:
+        for p,days in requests:
+            p.warnings.append(prefix+"，保留原統計")
+        return
+    for (p,days),fresh in zip(requests,copies):
+        for d in sorted(days):
+            if fresh.stats.get(d):
+                p.stats[d] = fresh.stats[d]
+            else:
+                p.warnings.append(prefix+f"：{d} 日未見統計列")
+
+
 def snapshot(p, month, rule):
     summary, _ = audit(p, rule)
     gaps, capacity, notes = rest_days(p, rule)
-    return dict(asdict(p), pending=sorted(pending_days(p)), summary=summary,
+    return dict(asdict(p), pending=sorted(stop_checks(p)), summary=summary,
                 reports=list(reports(p, month, rule)), gaps=gaps, capacity=capacity, notes=notes)
 
 
@@ -437,6 +488,9 @@ def process(task, auth, root, workbook, progress, cancelled):
         notice_reasons = {}
         today = attendance_today()
         force = action=="verify" or "targets" in task
+        eligible = []
+        statistics = []
+        automatic = task["action"]=="missing" and not force
         for p in targets:
             if p.role=="分隊長":
                 continue
@@ -449,8 +503,20 @@ def process(task, auth, root, workbook, progress, cancelled):
             if cancelled():
                 raise InterruptedError
             stops = {d for d,row in enumerate(p.lower,1) if "停" in row+p.top[d-1] or d in p.stats}
-            days = stops if force else pending_days(p) | {
-                d for d in stops if d in p.approvals and attendance_due(p,"approvals",d,today)}
+            if automatic:
+                stops = {d for d in stops if date(year+1911,month,d)<=today}
+                needed = stops & (stop_checks(p) | {d for d in stops if not p.stats.get(d)})
+                if needed:
+                    statistics.append((p,needed))
+            eligible.append((p,stops))
+        if statistics:
+            refresh_stop_statistics(statistics,auth,year,month,progress,cancelled)
+        for p,stops in eligible:
+            if automatic:
+                days = stops & stop_checks(p)
+            else:
+                days = stops if force else pending_days(p) | {
+                    d for d in stops if d in p.approvals and attendance_due(p,"approvals",d,today)}
             leave = {d:row for d,row in enumerate(p.lower,1)
                      if "公" in row and (force or attendance_due(p,"public_leave",d,today))}
             for d,(top,low) in enumerate(zip(p.top,p.lower),1):
@@ -472,7 +538,8 @@ def process(task, auth, root, workbook, progress, cancelled):
                 ("hourly_leave" if kind in ("補","△") else "public_leave",d) for d,kind in leave.items()]
             for field,d in requested:
                 p.attendance_checked.pop(f"{field}:{d}",None)
-                getattr(p,field).pop(d,None)
+                if not (automatic and field=="approvals"):
+                    getattr(p,field).pop(d,None)
             try:
                 # Include previously verified neighbours when checking a multi-day application.
                 periods = {}
@@ -494,7 +561,7 @@ def process(task, auth, root, workbook, progress, cancelled):
                     value = (results if field=="approvals" else periods).get(d)
                     if value:
                         getattr(p,field)[d] = value
-                        if field!="approvals" or d not in pending_days(p):
+                        if field!="approvals" or d not in stop_checks(p):
                             p.attendance_checked[f"{field}:{d}"] = today.isoformat()
                 absent_hours = [str(d) for d,k in leave.items() if k in ("補","△") and d not in p.hourly_leave]
                 if absent_hours and not any(s.startswith("小時假未見") for s in sources):
@@ -966,7 +1033,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.18.0939"
+WORKER_VERSION = "2026.12.20.0003"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
