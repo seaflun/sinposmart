@@ -458,6 +458,33 @@ class DailyAutomaticAdmissionTests(unittest.TestCase):
             finally:
                 app._background_manual_chains.clear()
 
+    def test_vehicle_waits_for_nine_oclock_refresh_before_claiming_once(self) -> None:
+        app = self.controller
+        self.now = self.now.replace(hour=9, minute=0)
+        self.login()
+        app._automatic_verified_context = app._daily_identity_context(self.now)
+        app._last_hourly_refresh_key = "2026092008"
+        with patch.object(app._daily_vehicle_controller, "start_automatic", return_value=True) as start:
+            app._check_daily_automatic_tools(self.now)
+            start.assert_not_called()
+            self.assertIsNone(app._automatic_tool_record)
+            app._last_hourly_refresh_key = "2026092009"
+            with patch.object(app, "_daily_tools_idle", return_value=False):
+                app._check_daily_automatic_tools(self.now)
+            start.assert_not_called()
+            app._check_daily_automatic_tools(self.now.replace(second=48))
+            app._check_daily_automatic_tools(self.now.replace(second=58))
+            start.assert_called_once_with("1150920")
+
+    def test_vehicle_still_checks_roster_after_hourly_refresh_window(self) -> None:
+        app = self.controller
+        self.now = self.now.replace(hour=9, minute=5)
+        self.login()
+        app._automatic_verified_context = app._daily_identity_context(self.now)
+        with patch.object(app._daily_vehicle_controller, "start_automatic", return_value=True) as start:
+            app._check_daily_automatic_tools(self.now)
+            start.assert_called_once_with("1150920")
+
     def test_automatic_vehicle_reports_which_preflight_check_failed(self) -> None:
         from dataclasses import replace
         from app_core.daily_vehicle_service import DailyVehicleValidationError
@@ -9306,6 +9333,14 @@ class RestMonthlyServiceTests(unittest.TestCase):
 
 
 class DailyVehicleServiceTests(unittest.TestCase):
+    def test_vehicle_incomplete_staff_reports_counts_without_reading_credentials(self) -> None:
+        from app_core.daily_vehicle_service import DailyVehicleValidationError, vehicle_duty_accounts
+
+        day = {"roc_date": "1151219", "staff_complete": False,
+               "staff": {str(i): {} for i in range(1, 26)}, "summary": {"在勤": list(range(1, 9))}}
+        with self.assertRaisesRegex(DailyVehicleValidationError, "名冊.*25.*在勤.*8"):
+            vehicle_duty_accounts(day, "1151219", lambda *_: self.fail("不可讀取帳密"))
+
     def test_daily_vehicle_credentials_require_on_duty_non_officer_identity(self) -> None:
         from app_core.daily_vehicle_service import DailyVehicleValidationError, vehicle_duty_accounts
 
@@ -11405,6 +11440,41 @@ class ScheduleCaptureServiceTests(unittest.TestCase):
         self.assertEqual(sheet.roc_date, "1150808")
         self.assertEqual(sheet.rows[0].columns["值班"], ["10"])
         self.assertTrue(sheet.staff_complete)
+
+    def test_duty_sheet_rechecks_incomplete_staff_without_another_query(self) -> None:
+        import duty_rehearsal
+
+        class Driver:
+            def get(self, _url):
+                pass
+
+            def execute_script(self, script, *_args):
+                if "function cellText(cell)" not in script:
+                    return True
+                self.reads += 1
+                return {
+                    "captured_date": "1151220" if drift and self.reads > 1 else "1151219",
+                    "rows": [{"slot": "8-9", "columns": {"值班": str(self.reads)}}],
+                    "staff": {"10": {"role": "隊員", "name": "測試員"}},
+                    "staff_complete": self.reads >= ready,
+                    "summary": {"在勤": "10"},
+                }
+
+        for ready, drift, expected in [(1, False, 1), (2, False, 2), (99, False, 4), (2, True, 2)]:
+            driver = Driver()
+            driver.reads = 0
+            with self.subTest(ready=ready, drift=drift), patch("duty_rehearsal.time.sleep"), patch(
+                "duty_rehearsal.js_click", return_value=True
+            ) as click:
+                if drift:
+                    with self.assertRaisesRegex(RuntimeError, "日期"):
+                        duty_rehearsal.query_duty_sheet(driver, "1151219")
+                else:
+                    sheet = duty_rehearsal.query_duty_sheet(driver, "1151219")
+                    self.assertEqual(sheet.staff_complete, ready <= expected)
+                    self.assertEqual(sheet.rows[0].columns["值班"], [str(expected)])
+                self.assertEqual(driver.reads, expected)
+                click.assert_called_once_with(driver, "_btnQuery")
 
     def test_official_staff_completeness_requires_full_ready_unique_table_in_actual_parser_script(self) -> None:
         import ast

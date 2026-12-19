@@ -67,6 +67,12 @@ def vehicle_duty_accounts(
     summary = day.get("summary")
     staff = day.get("staff")
     on_duty = summary.get("在勤") if isinstance(summary, Mapping) else None
+    if (day.get("roc_date") == target_roc_date and day.get("staff_complete") is False
+            and isinstance(staff, Mapping) and isinstance(on_duty, list)):
+        raise DailyVehicleValidationError(
+            f"當日勤務表名冊未通過完整性檢查（讀到 {len(staff)} 人、在勤 {len(on_duty)} 人），"
+            "車輛清點未送出，請重新整理勤務表後再試。"
+        )
     if (day.get("roc_date") != target_roc_date or day.get("staff_complete") is not True
             or not isinstance(staff, Mapping) or not isinstance(on_duty, list) or not on_duty):
         raise DailyVehicleValidationError("尚無完整的當日勤務表在勤名單，車輛清點待處理。")

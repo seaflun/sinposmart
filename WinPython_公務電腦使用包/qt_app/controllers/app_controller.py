@@ -950,6 +950,10 @@ class AppController(QObject):
         if identity is None or identity != self._automatic_verified_context or not self._daily_tools_idle():
             return
         if self._automatic_tool_record is None:
+            # Let the hourly timer start first. While it runs, _daily_tools_idle blocks admission.
+            if (record["tool_id"] == "daily_vehicle" and current.hour == 9 and current.minute < 5
+                    and self._last_hourly_refresh_key != f"{current:%Y%m%d%H}"):
+                return
             try:
                 if not self._tool_controller.claim_daily_automatic(record["key"], current):
                     return

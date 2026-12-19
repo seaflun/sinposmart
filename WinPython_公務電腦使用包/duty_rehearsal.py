@@ -1982,8 +1982,10 @@ def query_duty_sheet(driver: webdriver.Chrome, target_roc_date: str) -> DutyShee
         )
     except TimeoutException as exc:
         raise RuntimeError("勤務表讀取逾時：等待查詢結果超過 15 秒。") from exc
-    data = driver.execute_script(
-        """
+
+    def read_result():
+        return driver.execute_script(
+            """
         function cellText(cell) {
           const text = (cell.innerText || '').trim();
           const controls = Array.from(cell.querySelectorAll('textarea,input,select'));
@@ -2140,9 +2142,20 @@ def query_duty_sheet(driver: webdriver.Chrome, target_roc_date: str) -> DutyShee
           numbers.length === Object.keys(result.staff).length && numbers.every(no =>
             result.staff[no]?.name === verifiedStaff[no].name && result.staff[no]?.role === verifiedStaff[no].role);
         return result;
-        """,
-        target_roc_date,
-    )
+            """,
+            target_roc_date,
+        )
+
+    # The slot grid may appear before the staff table. Read a whole snapshot each time.
+    data = read_result()
+    for _ in range(3):
+        if (data.get("captured_date") != target_roc_date or not data.get("rows")
+                or data.get("staff_complete") is not False):
+            break
+        time.sleep(0.5)
+        data = read_result()
+        if "captured_date" not in data:
+            raise RuntimeError("勤務表讀取失敗：重讀時無法確認查詢結果日期。")
     if "captured_date" in data and data["captured_date"] != target_roc_date:
         raise RuntimeError("勤務表讀取失敗：查詢結果日期與要求日期不一致，已停止讀取。")
     if not data.get("rows"):
