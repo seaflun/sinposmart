@@ -307,31 +307,38 @@ def matches_review(change, item):
             and change.top==item["top"] and change.lower==item["lower"] and slots==item["hours"])
 
 
-def edit_single_rest(driver, old, entry, check):
-    # Scope the edit button to the exact rest row already checked above.
-    buttons = old.delete_button.find_elements("xpath",
-        "./ancestor::tr[1]//*[self::input or self::button][@value='修改' or normalize-space(.)='修改']")
-    if len(buttons)!=1 or not buttons[0].is_enabled():
-        raise ValueError("修改按鈕不唯一")
-    buttons[0].click()
-    def values():
-        return driver.execute_script("""
-            const ids = ['_selOFFTYPE','_selLEAVETYPE','_selTASKDATE','_selDATES','_selTASKHOURS',
-                         '_selDATEE','_selTASKHOURE','_txtSumHour','_txtNoqkMemo','_btnUpdate'];
-            return ids.map(id => {
-                const e = document.getElementById(id);
-                if (!e || e.disabled || !e.offsetWidth) return null;
-                return (e.selectedOptions?.[0]?.text ?? e.value).trim();
-            });
-        """)
-    def expected(e):
-        return ["小時假","休息",*(f"{n:02}" for n in
-                (e.duty_day,e.start_day,e.start_hour,e.end_day,e.end_hour)),str(e.hours),"","確定"]
-    rt.WebDriverWait(driver,10).until(lambda _: values()==expected(old.entry))
-    rt.set_form_values(driver,entry)
-    if values()!=expected(entry):
-        raise ValueError("修改欄位未確認")
+class RestPreflightError(ValueError):
+    """A single-row edit stopped before its update button was pressed."""
+    def __init__(self,day,reason):
+        self.day = day
+        super().__init__(reason)
+
+
+def edit_single_rest(driver, old, entry, check, before_submit=None):
+    from app_core.overtime_browser import rest_edit_button, rest_form_values, rest_form_check, REST_FORM_MATCH
+    # The row's 修改 control opens the form. Only _btnUpdate can confirm this change.
+    button = rest_edit_button(old)
+    if button is None:
+        raise RestPreflightError(entry.duty_day,"修改按鈕不唯一或不可用")
+    button.click()
+
+    def matches(expected):
+        code,_ = rest_form_check(rest_form_values(driver),expected)
+        return code in REST_FORM_MATCH
+
+    try:
+        rt.WebDriverWait(driver,10).until(lambda _: matches(old.entry))
+    except rt.TimeoutException:
+        raise RestPreflightError(entry.duty_day,"原休息日期、時段或欄位未確認") from None
+    try:
+        rt.set_form_values(driver,entry)
+    except (rt.TimeoutException,RuntimeError):
+        raise RestPreflightError(entry.duty_day,"目標時段設定未確認") from None
+    if not matches(entry):
+        raise RestPreflightError(entry.duty_day,"修改欄位未確認")
     check()
+    if before_submit:
+        before_submit()
     if not rt.js_click(driver,"_btnUpdate"):
         raise ValueError("未確認修改按鈕")
 
@@ -425,22 +432,25 @@ def save_person(driver, db, year, month, plan, changes, check, *, direct=False, 
                 from app_core.overtime_browser import table_rows
                 fresh = [r for r in table_rows(driver) if len(r)>=7 and r[2].isdigit() and int(r[2])==c.day]
                 if len(fresh)!=1 or fresh[0][1]!="休息" or fresh[0][6].strip():
-                    raise ValueError("休息事由或明細已變更")
+                    raise RestPreflightError(c.day,"休息事由或明細已變更")
             if c.action=="manual" and old.entry.start_hour!=8 and not direct:
                 raise ValueError("非暫排時段限勾選核對")
+            if direct and old.delete_button is None:
+                raise RestPreflightError(c.day,"休息列缺少唯一操作按鈕")
             if old.delete_button is None or (c.action=="replace" and saved != old.entry):
                 raise ValueError("暫排無法確認")
-            # Consume ownership before a destructive step. Never retry an uncertain submission.
-            db.execute("DELETE FROM provisional WHERE id=?", (receipt,))
-            db.commit()
+            def consume_receipt():
+                db.execute("DELETE FROM provisional WHERE id=?", (receipt,))
+                db.commit()
             check()
             if direct and len(c.entries)==1:
                 entry, = c.entries
-                edit_single_rest(driver,old,entry,check)
+                edit_single_rest(driver,old,entry,check,consume_receipt)
                 expected.subtract([old.key])
                 expected.update([(entry,entry.hours,True)])
                 rows = rt.wait_for_rest_popup(driver,year,month,+expected)
                 continue
+            consume_receipt()
             try:
                 old.delete_button.click()
             except rt.UnexpectedAlertPresentException:
@@ -583,6 +593,19 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                         lines.append(f"{no} 番　逾時後重新查詢相符，未重送")
                 else:
                     save_person(driver, db, year, month, plan, changes, check)
+            except RestPreflightError as exc:
+                index = next(i for i,c in enumerate(changes) if c.day==exc.day)
+                earlier = "、".join(str(c.day) for c in changes[:index])
+                later = "、".join(str(c.day) for c in changes[index+1:])
+                line = f"{no} 番　{exc.day} 日 · {exc}，本次修改未送出。"
+                if changes[index].action=="calendar":
+                    line += "同日其他時段請回查。"
+                if earlier:
+                    line += f"{earlier} 日請回查，勿重送。"
+                if later:
+                    line += f"{later} 日尚未執行。"
+                lines.append(line)
+                break
             except Exception as exc:
                 dates = "、".join(str(c.day) for c in changes)
                 lines.append(f"{no} 番 {name}　{dates} 日 · {type(exc).__name__} · 登打或回查未確認，已停止。可能部分寫入，請重查，勿重送。")

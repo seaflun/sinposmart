@@ -462,6 +462,135 @@ def query_statistics(driver, people, year, month, *, only_selected=False, sync=N
     attach_stats(people, data, year, month)
 
 
+def rest_edit_button(row):
+    if row.delete_button is None:
+        return None
+    buttons = row.delete_button.find_elements("xpath",
+        "./ancestor::tr[1]//*[self::input or self::button][@value='修改' or normalize-space(.)='修改']")
+    return buttons[0] if len(buttons)==1 and buttons[0].is_enabled() else None
+
+
+def rest_form_values(driver):
+    return driver.execute_script("""
+        const ids = ['_selOFFTYPE','_selLEAVETYPE','_selTASKDATE','_selDATES','_selTASKHOURS',
+                     '_selDATEE','_selTASKHOURE','_txtSumHour','_txtNoqkMemo','_btnUpdate'];
+        return ids.map(id => {
+            const e = document.getElementById(id);
+            if (!e || e.disabled || !e.offsetWidth) return null;
+            return (e.selectedOptions?.[0]?.text ?? e.value).trim();
+        });
+    """)
+
+
+def rest_form_check(values, entry):
+    """Compare explicit form fields. Only an end at 24:00 may roll to the next date."""
+    if not isinstance(values,list) or len(values)!=10 or None in values:
+        return "disabled", []
+    if values[:2]!=["小時假","休息"]:
+        return "controls", []
+    if values[8]!="" or values[9]!="確定":
+        return ("reason" if values[8] else "buttonText"), []
+    day = r"([0-9]{1,2})(?:日|號)?"
+    hour = r"([0-9]{1,2})(?::00|時|點)?"
+    fields = []
+    for pattern,text in zip((day,day,hour,day,hour,r"([0-9]{1,2})"),values[2:8]):
+        match = re.fullmatch(pattern,text)
+        if not match or int(match[1])>31:
+            return "format", []
+        fields.append(int(match[1]))
+    d,start,h,end,k,total = fields
+    if (d,start,h)!=(entry.duty_day,entry.start_day,entry.start_hour):
+        return "originalMismatch", fields
+    if total!=entry.hours:
+        return "hours", fields
+    midnight = entry.end_hour==0 and entry.end_day!=entry.duty_day
+    if midnight and (end,k)==(entry.duty_day,24):
+        return "midnight24", fields
+    if (end,k)!=(entry.end_day,entry.end_hour):
+        return ("sameDay00" if midnight and (end,k)==(d,0) else "time"), fields
+    return ("midnight00" if midnight else "match"), fields
+
+
+REST_FORM_MATCH = {"match","midnight00","midnight24"}
+
+
+def inspect_rest_row(driver, rows, day):
+    """Inspect the original fields in a disconnected popup. No target values or save path."""
+    result = dict(day=day,code="rowMismatch")
+    matches = [r for r in rows if r.entry.duty_day==day]
+    if len(matches)!=1 or not matches[0].calendar_matches or matches[0].entry.hours!=matches[0].recorded_hours:
+        return result
+    row = matches[0]
+    fresh = [r for r in table_rows(driver) if len(r)>=7 and r[2].isdigit() and int(r[2])==day]
+    if len(fresh)!=1 or fresh[0][1]!="休息" or fresh[0][6].strip():
+        return dict(day=day,code="reason")
+    button = rest_edit_button(row)
+    if button is None:
+        return dict(day=day,code="noDelete" if row.delete_button is None else "noEdit")
+    driver.execute_cdp_cmd("Network.enable",{})
+    driver.execute_cdp_cmd("Network.setBlockedURLs",{"urls":["*"]})
+    driver.execute_cdp_cmd("Network.emulateNetworkConditions",
+                           dict(offline=True,latency=0,downloadThroughput=0,uploadThroughput=0))
+    if driver.execute_script("""
+        if (navigator.onLine !== false) return false;
+        window.addEventListener('submit', e => e.preventDefault(), true);
+        HTMLFormElement.prototype.submit = function(){};
+        HTMLFormElement.prototype.requestSubmit = function(){};
+        return true;
+    """) is not True:
+        return dict(day=day,code="networkBlocked")
+    button.click()
+    def loaded(browser):
+        values = rest_form_values(browser)
+        return values if values and values[-1] is not None else False
+    import rest_time_automation as rt
+    try:
+        result["code"],fields = rest_form_check(WebDriverWait(driver,4).until(loaded),row.entry)
+    except rt.TimeoutException:
+        return dict(day=day,code="formTimeout")
+    if fields:
+        result["fields"] = fields
+    return result
+
+
+def inspect_rest_forms(person, credentials, year, month, days, cancelled):
+    import rest_time_automation as rt
+    from duty_rehearsal import login, query_authenticated_person_name
+    driver = background_driver()
+    try:
+        if cancelled():
+            raise InterruptedError
+        login(driver,*credentials)
+        actual = rt.current_login_name(driver) or query_authenticated_person_name(driver,credentials[0])
+        if not actual or "".join(actual.split())!=person.name:
+            raise ValueError("identity")
+        rt.open_duty_base_table(driver)
+        if rt.extract_base_month_from_text(rt.current_page_text(driver))!=(year,month):
+            rt.select_base_month(driver,year,month,acknowledge_alerts=True)
+        if rt.extract_base_month_from_text(rt.current_page_text(driver))!=(year,month):
+            raise ValueError("invalid")
+        main = driver.current_window_handle
+        inspected = []
+        for day in days:
+            if cancelled():
+                raise InterruptedError
+            link = rt.find_person_link(driver,"",target_name=person.name,strict_target_name=True)
+            rt.open_person_popup(driver,link)
+            try:
+                header = re.sub(r"\s+","",driver.find_element(By.TAG_NAME,"body").text)
+                if not re.search(r"姓名[:：]?"+re.escape(person.name)+rf"月份[:：]?{year}{month:02}(?!\d)",header):
+                    raise ValueError("identity")
+                rows = rt.wait_for_rest_popup(driver,year,month)
+                inspected.append(inspect_rest_row(driver,rows,day))
+            finally:
+                if driver.current_window_handle!=main:
+                    driver.close()
+                driver.switch_to.window(main)
+        return dict(inspection=inspected)
+    finally:
+        driver.quit()
+
+
 def rest_check(driver, year, month, person=None):
     """Read the desk parser's input. Never send free text, identifiers or controls."""
     import rest_time_automation as rt

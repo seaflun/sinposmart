@@ -303,6 +303,136 @@ class TestTeam(unittest.TestCase):
             with self.assertRaises(ValueError):
                 q.process(task,{"甲":("","")},None,lambda *_:b"x",lambda _:None,lambda:False)
 
+    def test_midnight_edit_checks_calendar_without_resubmitting(self):
+        from selenium.common.exceptions import TimeoutException
+        driver = Mock()
+        old = rt.RestPopupRow(rt.RestEntry(20,20,22,21,0),2,Mock())
+        old.delete_button.find_elements.return_value = [Mock()]
+        entry = rt.RestEntry(20,20,16,20,18)
+        def fields(day,hour):
+            return ["小時假","休息","20","20","22",day,hour,"2","","確定"]
+        target = ["小時假","休息","20","20","16","20","18","2","","確定"]
+        def once(test):
+            if not test(driver):
+                raise TimeoutException()
+        for day,hour,valid in [("20","24",True),("21","00",True),("21","00時",True),
+                               ("20","00",False),("21","24",False),("21","00:30",False)]:
+            with self.subTest(day=day,hour=hour),patch.object(rt,"set_form_values") as fill, \
+                    patch.object(rt,"js_click",return_value=True) as save, patch.object(rt,"WebDriverWait") as wait:
+                wait.return_value.until.side_effect = once
+                driver.execute_script.side_effect = [fields(day,hour),target]
+                if valid:
+                    team.edit_single_rest(driver,old,entry,lambda:None)
+                    fill.assert_called_once_with(driver,entry)
+                    save.assert_called_once_with(driver,"_btnUpdate")
+                else:
+                    with self.assertRaises(ValueError):
+                        team.edit_single_rest(driver,old,entry,lambda:None)
+                    fill.assert_not_called()
+                    save.assert_not_called()
+
+    def test_inspection_is_offline_and_never_submits(self):
+        from app_core import overtime_browser as browser
+        row = rt.RestPopupRow(rt.RestEntry(20,20,22,21,0),2,Mock())
+        button = Mock()
+        row.delete_button.find_elements.return_value = [button]
+        driver = Mock()
+        with patch.object(rt,"set_form_values") as fill, patch.object(rt,"js_click") as save, \
+                patch.object(browser,"table_rows",return_value=[["小時假","休息","20","22","00","2",""]]):
+            driver.execute_script.return_value = False
+            self.assertEqual(browser.inspect_rest_row(driver,[row],20)["code"],"networkBlocked")
+            button.click.assert_not_called()
+            driver.execute_script.side_effect = [True,["小時假","休息","20","20","22","20","24","2","","確定"]]
+            self.assertEqual(browser.inspect_rest_row(driver,[row],20),
+                             dict(day=20,code="midnight24",fields=[20,20,22,20,24,2]))
+            button.click.assert_called_once()
+            fill.assert_not_called()
+            save.assert_not_called()
+
+    @unittest.skipUnless(os.environ.get("SINPOSMART_FORM_TEST_CHROMEDRIVER"),"需本機 ChromeDriver")
+    def test_disconnected_rest_inspection_in_chrome(self):
+        from urllib.parse import quote
+        from selenium import webdriver
+        from selenium.webdriver.chrome.service import Service
+        from app_core.overtime_browser import inspect_rest_row
+        opts = webdriver.ChromeOptions()
+        opts.add_argument("--headless=new")
+        driver = webdriver.Chrome(service=Service(os.environ["SINPOSMART_FORM_TEST_CHROMEDRIVER"]),options=opts)
+        self.addCleanup(driver.quit)
+        fields = dict(_selOFFTYPE="小時假",_selLEAVETYPE="休息",_selTASKDATE="20",_selDATES="20",
+                      _selTASKHOURS="22",_selDATEE="20",_selTASKHOURE="24",_txtSumHour="2",_txtNoqkMemo="")
+        inputs = "".join(f'<input id="{key}" value="{val}">' for key,val in fields.items())
+        html = """<meta charset="utf8"><script>window.edits=window.saves=0</script>
+          <div id="form" hidden>""" + inputs + """<input type="button" id="_btnUpdate" value="確定" onclick="saves++"></div>
+          <input type="button" id="_btnInsert" value="新增" onclick="saves++">
+          <table><tr><td>小時假</td><td>休息</td><td>20</td><td>22</td><td>00</td><td>2</td><td></td>
+          <td><input type="button" value="修改" onclick="if(!navigator.onLine){edits++;document.getElementById('form').hidden=false}">
+          <input type="button" value="刪除" onclick="saves++"></td></tr></table>"""
+        driver.get("data:text/html;charset=utf-8,"+quote(html))
+        rows = rt.read_rest_popup(driver,115,12)
+        self.assertEqual(inspect_rest_row(driver,rows,20),dict(day=20,code="midnight24",fields=[20,20,22,20,24,2]))
+        self.assertEqual(driver.execute_script("return [edits,saves,navigator.onLine]"),[1,0,False])
+
+    def test_inspect_task_does_not_refresh_person_or_workbook(self):
+        from types import SimpleNamespace
+        from qt_app import overtime_dialog as q
+        p = q.Person("甲","隊員",["休2"]*31,[""]*31,"28")
+        saved = SimpleNamespace(can_persist=True,invalid_file=False,accounts=[dict(name="甲",user_id="a",password="test")])
+        roster = q.identity_map(saved.accounts,b"test")
+        item = dict(q.snapshot(p,12,q.defaults(115)),personId=roster["甲"])
+        task = dict(action="restInspect",month="115-12",days=[20,22],index=0,previous={"people":[item]},job="j",lease="l")
+        replies = []
+        def send(message):
+            replies.append(message)
+            return {"task":task} if message["action"]=="claim" else {}
+        with patch("app_core.credential_repository.create_default_credential_repository") as repo, \
+                patch.object(q,"staff_directory",return_value=roster),patch.object(q,"identity_seed",return_value=b"test"), \
+                patch.object(q,"collect") as refresh, patch("app_core.overtime_browser.inspect_rest_forms") as inspect:
+            repo.return_value.load.return_value = saved
+            inspect.return_value = {"inspection":[dict(day=d,code="match") for d in task["days"]]}
+            q.execute_one(send,{},None,None,lambda:False,channel="independent",directory=roster)
+            self.assertEqual(replies[-1]["action"],"done")
+            self.assertEqual(replies[-1]["result"],inspect.return_value)
+            item["personId"] = "changed"
+            q.execute_one(send,{},None,None,lambda:False,channel="independent",directory=roster)
+            self.assertEqual(replies[-1]["code"],"identity")
+            inspect.assert_called_once()
+            refresh.assert_not_called()
+
+    def test_first_day_preflight_does_not_submit_second_day(self):
+        import sqlite3
+        from contextlib import ExitStack
+        from selenium.common.exceptions import TimeoutException
+        pair = ("隊員",["休2"]*31,[""]*31)
+        original = [rt.RestPopupRow(rt.build_entry(d,a,b,31),2,Mock()) for d,a,b in [(20,22,0),(22,8,10)]]
+        for row in original:
+            row.delete_button.find_elements.return_value = [Mock()]
+        plan = (28,"甲","隊員",{20:"",22:""},
+                {20:[rt.build_entry(20,16,18,31)],22:[rt.build_entry(22,20,22,31)]})
+        review = [dict(day=d,role="隊員",top="休2",lower="",old=2,time=t,hours=h)
+                  for d,t,h in [(20,"22–00",[16,17]),(22,"08–10",[20,21])]]
+        with ExitStack() as stack:
+            for name in ("open_duty_base_table","select_base_month","close_current_popup"):
+                stack.enter_context(patch.object(rt,name))
+            for name,value in [("source",([plan],[])),("page_rows",{"甲":pair}),("popup",original)]:
+                stack.enter_context(patch.object(team,name,return_value=value))
+            stack.enter_context(patch.object(team,"background_driver"))
+            stack.enter_context(patch.object(team,"login"))
+            db = sqlite3.connect(":memory:")
+            stack.enter_context(patch.object(team.sqlite3,"connect",return_value=db))
+            stack.enter_context(patch("app_core.overtime_browser.table_rows",
+                                      return_value=[["小時假","休息","20","22","00","2",""]]))
+            wait = stack.enter_context(patch.object(rt,"WebDriverWait"))
+            wait.return_value.until.side_effect = TimeoutException()
+            save = stack.enter_context(patch.object(rt,"js_click"))
+            _,text = team.run_team(("test","test"),None,115,12,"rest",{(28,"甲"):review},
+                                   lambda *_:None,lambda:None,Path("isolated.db"))
+            self.assertIn("20 日",text)
+            self.assertIn("未送出",text)
+            self.assertIn("22 日尚未執行",text)
+            original[1].delete_button.find_elements.assert_not_called()
+            save.assert_not_called()
+
     def test_direct_edit_checks_original_and_uses_update(self):
         driver=Mock()
         old=rt.RestPopupRow(team.provisional(116,"幹部",1),4,Mock())

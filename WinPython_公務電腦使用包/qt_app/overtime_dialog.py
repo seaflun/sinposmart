@@ -240,7 +240,7 @@ def same_person(old, name, number, directory):
 
 def bind_task(task, directory):
     people = (task.get("previous") or {}).get("people",[])
-    if task["action"] in ("verify","duty","signed","review"):
+    if task["action"] in ("verify","duty","restInspect","signed","review"):
         person = people[task["index"]]
         if not same_person(person,person["name"],person["number"],directory):
             raise ValueError("identity")
@@ -330,7 +330,7 @@ def process(task, auth, root, workbook, progress, cancelled):
     sync = None
     if action=="restSheet":
         return rest_sheet_only(task,old,workbook,year,month,rule,progress,cancelled)
-    if action in ("verify","duty") and old["people"][task["index"]].get("role")=="分隊長":
+    if action in ("verify","duty","restInspect") and old["people"][task["index"]].get("role")=="分隊長":
         raise ValueError("account")
     if action=="signed":
         from app_core.overtime_browser import supplement_signed_hours
@@ -347,7 +347,7 @@ def process(task, auth, root, workbook, progress, cancelled):
         except Exception:
             raise ValueError("signed_unavailable") from None
         return old
-    if action=="duty":
+    if action in ("duty","restInspect"):
         from app_core.credential_repository import create_default_credential_repository
         index = task["index"]
         before = restore_person(old["people"][index])
@@ -372,6 +372,20 @@ def process(task, auth, root, workbook, progress, cancelled):
             raise ValueError("account")
         if directory is not None and staff_directory(root).get(before.name)!=directory.get(before.name):
             raise ValueError("identity")
+        if action=="restInspect":
+            from app_core.overtime_browser import inspect_rest_forms
+            days = task.get("days")
+            if (not directory or not same_person(old["people"][index],before.name,before.number,directory)
+                    or refresh or not isinstance(days,list) or not 1<=len(days)<=2
+                    or any(type(d)!=int or not 1<=d<=len(before.top) for d in days)
+                    or len(set(days))!=len(days)):
+                raise ValueError("invalid")
+            account_id = identity_map([dict(name=before.name,user_id=credentials[0])],identity_seed())
+            if account_id.get(before.name)!=directory[before.name]:
+                raise ValueError("identity")
+            if progress:
+                progress(("members",0,1,str(before.number)))
+            return inspect_rest_forms(before,credentials,year,month,days,cancelled)
         path = workbook(year,month)
         fresh, = collect(year,month,credentials,path,progress,cancelled,selected={before.name},include_stats=True)
         if (not fresh.number or fresh.role!=before.role or
@@ -1001,7 +1015,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
         if task.get("nasBook") and task["action"] in ("query","duty","verify","missing","restSheet"):
             workbook = lambda year, month: receive_book(send, task)
         result = process(task, auth, root, workbook, progress, stopped)
-        if directory is not None:
+        if directory is not None and task["action"]!="restInspect":
             previous = (task.get("previous") or {}).get("people",[])
             full = task["action"]=="query" and not task.get("teamDays")
             for i,p in enumerate(result["people"]):
@@ -1053,7 +1067,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.20.0022"
+WORKER_VERSION = "2026.12.20.0046"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
