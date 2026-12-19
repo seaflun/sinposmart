@@ -314,7 +314,7 @@ class RestPreflightError(ValueError):
         super().__init__(reason)
 
 
-def edit_single_rest(driver, old, entry, check, before_submit=None):
+def edit_single_rest(driver, old, entry, check, before_submit=None, *, month_days=None):
     from app_core.overtime_browser import rest_edit_button, rest_form_values, rest_form_check, REST_FORM_MATCH
     # The row's 修改 control opens the form. Only _btnUpdate can confirm this change.
     button = rest_edit_button(old)
@@ -322,12 +322,17 @@ def edit_single_rest(driver, old, entry, check, before_submit=None):
         raise RestPreflightError(entry.duty_day,"修改按鈕不唯一或不可用")
     button.click()
 
-    def matches(expected):
+    def matches(expected, *, original=False):
         code,_ = rest_form_check(rest_form_values(driver),expected)
+        # The editor can reopen a verified 22–00 row with the duty day on both dates.
+        # Never accept this ambiguous representation for a newly filled target.
+        if original and code=="sameDay00" and month_days:
+            return (old.calendar_matches and old.recorded_hours==2 and 1<=entry.duty_day<=month_days
+                    and old.entry==rt.build_entry(entry.duty_day,22,0,month_days))
         return code in REST_FORM_MATCH
 
     try:
-        rt.WebDriverWait(driver,10).until(lambda _: matches(old.entry))
+        rt.WebDriverWait(driver,10).until(lambda _: matches(old.entry,original=True))
     except rt.TimeoutException:
         raise RestPreflightError(entry.duty_day,"原休息日期、時段或欄位未確認") from None
     try:
@@ -445,7 +450,8 @@ def save_person(driver, db, year, month, plan, changes, check, *, direct=False, 
             check()
             if direct and len(c.entries)==1:
                 entry, = c.entries
-                edit_single_rest(driver,old,entry,check,consume_receipt)
+                edit_single_rest(driver,old,entry,check,consume_receipt,
+                                 month_days=calendar.monthrange(year+1911,month)[1])
                 expected.subtract([old.key])
                 expected.update([(entry,entry.hours,True)])
                 rows = rt.wait_for_rest_popup(driver,year,month,+expected)

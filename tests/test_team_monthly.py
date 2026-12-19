@@ -331,6 +331,44 @@ class TestTeam(unittest.TestCase):
                     fill.assert_not_called()
                     save.assert_not_called()
 
+    def test_same_day_midnight_only_for_verified_original(self):
+        from selenium.common.exceptions import TimeoutException
+        def once(test):
+            if not test(driver):
+                raise TimeoutException()
+        driver = Mock()
+        midnight = ["小時假","休息","20","20","22","20","00","2","","確定"]
+        target = ["小時假","休息","20","20","16","20","18","2","","確定"]
+        old = rt.build_entry(20,22,0,31)
+        new = rt.build_entry(20,16,18,31)
+        for prior,hours,valid,wanted,original,after,allow in [
+            (old,2,True,new,midnight,target,True),
+            (old,2,False,new,midnight,target,False),
+            (old,1,True,new,midnight,target,False),
+            (rt.RestEntry(20,20,22,22,0),2,True,new,midnight,target,False),
+            (old,2,True,new,midnight[:7]+["1","","確定"],target,False),
+            (old,2,True,new,midnight[:8]+["事由","確定"],target,False),
+            (new,2,True,old,target,midnight,False),
+        ]:
+            with self.subTest(prior=prior,hours=hours,valid=valid,original=original), \
+                    patch.object(rt,"WebDriverWait") as wait,patch.object(rt,"set_form_values") as fill, \
+                    patch.object(rt,"js_click",return_value=True) as save:
+                row = rt.RestPopupRow(prior,hours,Mock(),valid)
+                row.delete_button.find_elements.return_value = [Mock()]
+                wait.return_value.until.side_effect = once
+                driver.execute_script.side_effect = [original,after]
+                consume = Mock()
+                if allow:
+                    team.edit_single_rest(driver,row,wanted,lambda:None,consume,month_days=31)
+                    fill.assert_called_once_with(driver,new)
+                    consume.assert_called_once_with()
+                    save.assert_called_once_with(driver,"_btnUpdate")
+                else:
+                    with self.assertRaises(team.RestPreflightError):
+                        team.edit_single_rest(driver,row,wanted,lambda:None,consume,month_days=31)
+                    consume.assert_not_called()
+                    save.assert_not_called()
+
     def test_inspection_is_offline_and_never_submits(self):
         from app_core import overtime_browser as browser
         row = rt.RestPopupRow(rt.RestEntry(20,20,22,21,0),2,Mock())
@@ -400,6 +438,12 @@ class TestTeam(unittest.TestCase):
             refresh.assert_not_called()
 
     def test_first_day_preflight_does_not_submit_second_day(self):
+        self.run_two_day_correction(timeout=True)
+
+    def test_two_day_correction_accepts_original_midnight_and_verifies_both_days(self):
+        self.run_two_day_correction(timeout=False)
+
+    def run_two_day_correction(self, *, timeout):
         import sqlite3
         from contextlib import ExitStack
         from selenium.common.exceptions import TimeoutException
@@ -416,17 +460,38 @@ class TestTeam(unittest.TestCase):
                 stack.enter_context(patch.object(rt,name))
             for name,value in [("source",([plan],[])),("page_rows",{"甲":pair}),("popup",original)]:
                 stack.enter_context(patch.object(team,name,return_value=value))
-            stack.enter_context(patch.object(team,"background_driver"))
+            driver = stack.enter_context(patch.object(team,"background_driver")).return_value
             stack.enter_context(patch.object(team,"login"))
             db = sqlite3.connect(":memory:")
             stack.enter_context(patch.object(team.sqlite3,"connect",return_value=db))
-            stack.enter_context(patch("app_core.overtime_browser.table_rows",
-                                      return_value=[["小時假","休息","20","22","00","2",""]]))
+            stack.enter_context(patch("app_core.overtime_browser.table_rows",return_value=[
+                ["小時假","休息","20","22","00","2",""],["小時假","休息","22","08","10","2",""]]))
             wait = stack.enter_context(patch.object(rt,"WebDriverWait"))
-            wait.return_value.until.side_effect = TimeoutException()
-            save = stack.enter_context(patch.object(rt,"js_click"))
+            if timeout:
+                wait.return_value.until.side_effect = TimeoutException()
+            else:
+                def once(test):
+                    if not test(driver):
+                        raise TimeoutException()
+                wait.return_value.until.side_effect = once
+            driver.execute_script.side_effect = [
+                ["小時假","休息",d,d,a,d,b,"2","","確定"] for d,a,b in [
+                    ("20","22","00"),("20","16","18"),("22","08","10"),("22","20","22")]]
+            final = [rt.RestPopupRow(plan[4][day][0],2,Mock()) for day in (20,22)]
+            team.popup.side_effect = [original,original,final]
+            stack.enter_context(patch.object(rt,"wait_for_rest_popup",side_effect=[[final[0],original[1]],final]))
+            fill = stack.enter_context(patch.object(rt,"set_form_values"))
+            save = stack.enter_context(patch.object(rt,"js_click",return_value=True))
+            verified = []
             _,text = team.run_team(("test","test"),None,115,12,"rest",{(28,"甲"):review},
-                                   lambda *_:None,lambda:None,Path("isolated.db"))
+                                   lambda *_:None,lambda:None,Path("isolated.db"),verified=verified)
+            if not timeout:
+                self.assertEqual(verified,[[28,20],[28,22]],text)
+                self.assertEqual([call.args[1] for call in fill.call_args_list],[r.entry for r in final])
+                self.assertEqual([call.args[1] for call in save.call_args_list],["_btnUpdate"]*2)
+                return
+            self.assertFalse(verified)
+            fill.assert_not_called()
             self.assertIn("20 日",text)
             self.assertIn("未送出",text)
             self.assertIn("22 日尚未執行",text)
