@@ -756,6 +756,7 @@ def fetch_monthly_base_plan(actor_no: str, *, actor_name: str = "", period=None)
     rows = list(csv.reader(io.StringIO(download_monthly_base_csv(PREVIOUS_BASE_GID))))
     if monthly_base_source_month(rows) != period:
         rows = history_month_rows(period, list(csv.reader(io.StringIO(download_monthly_base_csv(HISTORY_BASE_GID)))))
+        return monthly_plan_from_rows(rows, "", actor_name)
     plan = monthly_plan_from_rows(rows, actor_no, actor_name)
     if not plan.actor_no.isdigit() or (actor_no and actor_no.lstrip("0") != plan.actor_no.lstrip("0")):
         raise RuntimeError("補登姓名與番號無法對應，已停止登打。")
@@ -764,11 +765,20 @@ def fetch_monthly_base_plan(actor_no: str, *, actor_name: str = "", period=None)
 
 def history_month_rows(period, history):
     year, month = period
-    if len(history) < 3 or min(len(history[0]), len(history[1])) < 5:
+    if len(history) < 2 or len(history[0]) < 4:
         raise RuntimeError("歷史紀錄區缺少人員欄位。")
-    rows = [[f"{year}年{month}月份"], history[0][2:], history[1][2:]]
+    # A legacy number row may precede the names. Discard it even if numbers repeat.
+    first = [v.strip() for v in history[0][4:] if v.strip()]
+    header = 1 if not first or all(v.isdigit() for v in first) else 0
+    if header and any(v.strip() for v in history[1][:3]):
+        raise RuntimeError("歷史紀錄區缺少姓名列。")
+    names = ["".join(v.replace("\u200b", "").replace("\ufeff", "").split()) for v in history[header][4:]]
+    present = [name for name in names if name]
+    if not present or len(set(present)) != len(present) or any(name.isdigit() for name in present):
+        raise RuntimeError("歷史紀錄區姓名缺漏或重複。")
+    rows = [[f"{year}年{month}月份"], [], ["日", "星期", *names]]
     days = set()
-    for row in history[2:]:
+    for row in history[header + 1:]:
         if len(row) < 2 or tuple(value.strip().lstrip("0") for value in row[:2]) != (str(year), str(month)):
             continue
         if len(row) < 5 or not row[2].strip().isdigit() or int(row[2]) in days:

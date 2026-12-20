@@ -9188,9 +9188,12 @@ class RestMonthlyServiceTests(unittest.TestCase):
         self.assertEqual(read(115, 12)[1], 2)
         plan, count = read(115, 11)
         self.assertEqual((count, plan.day_symbols), (3, dict.fromkeys(range(1, 31), "○")))
+        single = history.replace("星期,4\n,,,,測試員","星期,測 試員")
+        for data in (single, history.replace("星期,4", "星期,5"), history.replace("星期,4","星期,")):
+            self.assertEqual(read(115,11,data)[0].day_symbols, plan.day_symbols)
         for sheet in (history.rsplit("\n", 1)[0], history + "\n115,11,1,一,休",
                       history.replace("測試員", "別人"), history.replace("休", "未知"),
-                      history.replace("測試員", "測試員,測試員"), history.replace("星期,4", "星期,5")):
+                      history.replace("測試員", "測試員,測試員"), single.replace("測 試員","測試員,測 試員")):
             with self.subTest(case=sheet[:25]), self.assertRaises(RuntimeError):
                 read(115, 11, sheet)
         with self.assertRaises(RuntimeError):
