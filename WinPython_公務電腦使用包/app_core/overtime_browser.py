@@ -1313,17 +1313,13 @@ def overtime_base_rows(year, month, *, history_only=False):
     current = list(csv.reader(io.StringIO(rt.download_monthly_base_csv())))
     active = rt.monthly_base_source_month(current)
     if history_only and period >= active:
-        return None
+        return None, False
     if period == active:
-        return current
+        return current, False
     if period > active:
         raise ValueError("Google 輪休基準表尚未排到指定月份")
     history = csv.reader(io.StringIO(rt.download_monthly_base_csv(rt.HISTORY_BASE_GID)))
-    rows = rt.history_month_rows(period, list(history))
-    numbers = [int(no) for no in rows[1][2:] if no.strip().isdigit()]
-    if len(set(numbers)) != len(numbers):
-        raise RuntimeError("歷史紀錄區番號重複")
-    return rows
+    return rt.history_month_rows(period, list(history)), True
 
 
 def check_history_leave(people, year, month):
@@ -1331,7 +1327,7 @@ def check_history_leave(people, year, month):
     import rest_time_automation as rt
 
     try:
-        rows = overtime_base_rows(year, month, history_only=True)
+        rows, _ = overtime_base_rows(year, month, history_only=True)
     except (OSError, RuntimeError, ValueError, csv.Error):
         for p in people:
             p.warnings.append("歷史紀錄區未能核對，請檢查假表月份及完整性")
@@ -1341,12 +1337,11 @@ def check_history_leave(people, year, month):
     symbols = set(rt.MONTHLY_BASE_SYMBOLS.values())
     for p in people:
         try:
-            plan = rt.monthly_plan_from_rows(rows, p.number, p.name)
-            if (not p.name.strip() or not str(p.number).isdigit() or int(plan.actor_no) != int(p.number)
-                    or len(p.top) != plan.days):
+            plan = rt.monthly_plan_from_rows(rows, "", p.name)
+            if not p.name.strip() or len(p.top) != plan.days or len(plan.day_symbols) != plan.days:
                 raise ValueError
         except (ValueError, RuntimeError):
-            p.warnings.append("歷史紀錄區姓名、番號或假別無法核對")
+            p.warnings.append("歷史紀錄區姓名或假別無法核對")
             continue
         changed = []
         for day, expected in sorted(plan.day_symbols.items()):

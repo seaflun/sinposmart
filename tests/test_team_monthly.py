@@ -705,8 +705,12 @@ class TestTeam(unittest.TestCase):
             fetch.assert_called_with(rt.HISTORY_BASE_GID)
         self.assertEqual(skipped, [])
         self.assertEqual([p[3][1] for p in plans], ["公", "○"])
+        single = history.replace("星期,8,2\n,,,,乙,甲", "星期,乙,甲")
+        for data in (single, history.replace("星期,8,2","星期,02,2")):
+            with patch.object(rt, "download_monthly_base_csv", side_effect=[active, data]):
+                self.assertEqual(team.source(buf.getvalue(),115,12,False), (plans, []))
         for bad in (history.rsplit("\n", 1)[0], history + "\n115,12,1,二,休,公",
-                    history.replace("星期,8,2", "星期,02,2")):
+                    single.replace("星期,乙,甲","星期,乙, 乙")):
             with patch.object(rt, "download_monthly_base_csv", side_effect=[active, bad]):
                 with self.assertRaisesRegex(RuntimeError, "歷史紀錄區"):
                     team.source(buf.getvalue(), 115, 12, False)

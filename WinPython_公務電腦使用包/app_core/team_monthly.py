@@ -85,7 +85,7 @@ def source(path, year, month, correction):
         members = roster(book)
         google = None
         if not correction:
-            google = overtime_base_rows(year, month)
+            google, historical = overtime_base_rows(year, month)
         names = Counter(name for _, name, _ in members)
         numbers = Counter(no for no, _, _ in members)
         plans, skipped = [], []
@@ -104,11 +104,12 @@ def source(path, year, month, correction):
                 rests = rt.group_rest_entries(slots, n)
             else:
                 try:
-                    plan = rt.monthly_plan_from_rows(google, str(no), name)
-                    if plan.days != n or len(plan.day_symbols) != n or int(plan.actor_no) != no:
+                    plan = rt.monthly_plan_from_rows(google, "" if historical else str(no), name)
+                    if plan.days != n or len(plan.day_symbols) != n or (not historical and int(plan.actor_no) != no):
                         raise ValueError
                 except (ValueError, RuntimeError):
-                    skipped.append(f"{no} 番　Google 姓名、番號或假別不符")
+                    reason = "歷史紀錄區姓名或假別不符" if historical else "Google 姓名、番號或假別不符"
+                    skipped.append(f"{no} 番　{reason}")
                     continue
                 symbols = plan.day_symbols
                 rests = [provisional(year, kind, d) for d, s in symbols.items() if not s]

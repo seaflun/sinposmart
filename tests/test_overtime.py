@@ -185,7 +185,11 @@ class TestOvertime(unittest.TestCase):
         p = result["people"][0]
         self.assertEqual(p["top"], top)
         self.assertIn("歷史紀錄區與勤務系統整日假別不同：2、5 日", p["warnings"])
-        for item in (query(history, "03"), query(history.rsplit("\n",1)[0]), query(OSError())):
+        single = history.replace("星期,2\n,,,,甲", "星期,甲")
+        for data in (history, single, history.replace("星期,2", "星期,")):
+            self.assertEqual(query(data, "03")["people"][0]["warnings"], p["warnings"])
+        for item in (query(single.replace("星期,甲","星期,甲,甲")), query(single.replace("星期,甲","星期,乙")),
+                     query(single.replace(",休",",未知")), query(history.rsplit("\n",1)[0]), query(OSError())):
             self.assertIn("歷史紀錄區", " ".join(item["people"][0]["warnings"]))
             self.assertEqual(item["people"][0]["top"], top)
 
