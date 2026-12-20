@@ -1998,53 +1998,56 @@ def step_config_popups(driver, wait, out_duty_names, daily_commander, main_windo
 
     # --- 2. 設定外勤項目 ---
     log_status(f"➡️ 開始設定外勤項目 (從 Excel 讀取到 {len(out_duty_names)} 項)...")
+    before = set(driver.window_handles)
     click_duty_external_setup_button_when_ready(driver, wait)
-
     try:
-        wait.until(lambda d: len(d.window_handles) > 1)
-    except TimeoutException:
-        raise RuntimeError("外勤設定視窗未開啟，已停止登打。")
+        opened = wait.until(lambda d: set(d.window_handles) - before)
+    except TimeoutException as error:
+        raise RuntimeError("外勤設定視窗未開啟，已停止登打。") from error
+    if len(opened) != 1:
+        raise RuntimeError("外勤設定視窗無法唯一辨識，已停止登打。")
+    h = next(iter(opened))
+    stage = "切換外勤視窗"
+    try:
+        driver.switch_to.window(h)
+        stage = "等待外勤欄位"
+        time.sleep(1.5)
+        item_inputs = {
+            i: wait.until(EC.presence_of_element_located((By.ID, f"_txtNAME{i}")))
+            for i in range(2, 9)
+        }
+        stage = "填寫外勤欄位"
+        for i in range(2, 7):
+            inp = item_inputs[i]
+            inp.clear()
+            if (i-2) < len(out_duty_names):
+                raw_name = out_duty_names[i-2]
+                task_name = truncate_external_duty_name(raw_name)
+                if task_name != str(raw_name or ""):
+                    log_status(f"外勤項目超過 12 個中文字限制，已截短：{task_name}")
+                inp.send_keys(task_name)
 
-    for h in driver.window_handles:
-        if h != main_window:
-            driver.switch_to.window(h)
-            try:
-                # 給小視窗一點時間載入，避免被系統清空
-                time.sleep(1.5)
+        item_inputs[7].clear()
+        item_inputs[8].clear()
+        item_inputs[8].send_keys("緊急救護")
 
-                item_inputs = {
-                    i: wait.until(EC.presence_of_element_located((By.ID, f"_txtNAME{i}")))
-                    for i in range(2, 9)
-                }
-                for i in range(2, 7):
-                    inp = item_inputs[i]
-                    inp.clear()
-                    if (i-2) < len(out_duty_names):
-                        raw_name = out_duty_names[i-2]
-                        task_name = truncate_external_duty_name(raw_name)
-                        if task_name != str(raw_name or ""):
-                            log_status(f"外勤項目超過 12 個中文字限制，已截短：{task_name}")
-                        inp.send_keys(task_name)
-
-                item_inputs[7].clear()
-                item_inputs[8].clear()
-                item_inputs[8].send_keys("緊急救護")
-
-                time.sleep(0.5)
-                driver.find_element(By.ID, "_btnSave").click()
-                accept_pending_alerts(driver, timeout=3)
-                wait_for_popup_close_and_return_to_main(
-                    driver,
-                    wait,
-                    main_window,
-                    h,
-                )
-            except Exception as e:
-                log_status(f"   ❌ 外勤設定發生錯誤: {e}")
-                raise RuntimeError("外勤設定儲存失敗，已停止登打。") from e
-            break
-    else:
-        raise RuntimeError("外勤設定視窗未開啟，已停止登打。")
+        time.sleep(0.5)
+        stage = "等待儲存按鈕"
+        save = wait.until(EC.element_to_be_clickable((By.ID, "_btnSave")))
+        stage = "按下儲存，結果待核對"
+        save.click()
+        stage = "儲存後等待主視窗，結果待核對"
+        accept_pending_alerts(driver, timeout=3)
+        wait_for_popup_close_and_return_to_main(
+            driver,
+            wait,
+            main_window,
+            h,
+        )
+    except Exception as error:
+        reason = f"{stage}，{type(error).__name__}"
+        log_status(f"   ❌ 外勤設定發生錯誤：{reason}")
+        raise RuntimeError(f"外勤設定儲存失敗（{reason}），已停止登打。") from error
 
     if not step_prepare_content(driver, wait):
         raise RuntimeError("外勤設定後，勤務基準表未重新載入。")

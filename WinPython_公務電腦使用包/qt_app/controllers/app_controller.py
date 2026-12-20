@@ -2399,6 +2399,9 @@ class AppController(QObject):
                 return session.user_id, session.password
             return self._session_controller.saved_credentials_for_person(actor, name)
 
+        if (roster.get("staff_complete") is False and roster.get("roc_date") == roc_date
+                and self._schedule_repository.vehicle_roster_verified(roster)):
+            roster = {**roster, "staff_complete": True}
         return vehicle_duty_accounts(roster, roc_date, credentials_for_person)
 
     @staticmethod

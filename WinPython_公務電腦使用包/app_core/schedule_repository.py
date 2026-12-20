@@ -188,6 +188,79 @@ class ScheduleRepository:
             return None
         return day
 
+    def vehicle_roster_verified(self, day: dict) -> bool:
+        """Cross-check numbered staff for vehicle assignment only, without changing the schedule."""
+        target = day.get("roc_date")
+        if day.get("staff_complete") is not False or not isinstance(target, str) or not re.fullmatch(r"[0-9]{7}", target):
+            return False
+        try:
+            current = datetime(int(target[:3]) + 1911, int(target[3:5]), int(target[5:]))
+        except ValueError:
+            return False
+        staff, summary, rows = day.get("staff"), day.get("summary"), day.get("rows")
+        if (not isinstance(staff, dict) or not staff or not isinstance(summary, dict)
+                or not summary.get("在勤") or not isinstance(rows, list) or len(rows) != 24
+                or not isinstance(day.get("unit"), str) or not day["unit"].strip()):
+            return False
+        names = set()
+        for number, member in staff.items():
+            if not isinstance(number, str) or not re.fullmatch(r"[1-9][0-9]?", number) or not isinstance(member, dict):
+                return False
+            name = member.get("name")
+            role = member.get("role")
+            if (not isinstance(name, str) or not name.strip() or role not in ("分隊長", "小隊長", "隊員")
+                    or (int(number) > 5) != (role == "隊員")):
+                return False
+            names.add("".join(name.split()).casefold())
+        if len(names) != len(staff):
+            return False
+        # Each number must have exactly one attendance status, and all 24 slots must agree.
+        classified = []
+        for label, numbers in summary.items():
+            if label not in {"在勤", "輪休", "請休", "補休", "公假", "病假", "事假", "婚假", "喪假", "產假"}:
+                return False
+            if not isinstance(numbers, list) or any(not isinstance(n, str) for n in numbers):
+                return False
+            classified.extend(numbers)
+        if len(classified) != len(staff) or set(classified) != set(staff):
+            return False
+        assigned = set()
+        for index, row in enumerate(rows):
+            hour = (index + 8) % 24
+            if not isinstance(row, dict) or row.get("slot") != f"{hour}~{hour + 1}":
+                return False
+            columns = row.get("columns")
+            if not isinstance(columns, dict) or not any(columns.values()):
+                return False
+            for numbers in columns.values():
+                if not isinstance(numbers, list) or any(not isinstance(n, str) for n in numbers):
+                    return False
+                assigned.update(numbers)
+        if assigned != set(summary["在勤"]):
+            return False
+        # Use only the newest verified identity list. Never import another day's attendance.
+        for offset in range(1, 8):
+            previous = current - timedelta(days=offset)
+            key = f"{previous.year - 1911:03d}{previous:%m%d}"
+            path = self.schedule_path(key)
+            if not path.is_file():
+                continue
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return False
+            if not isinstance(payload, dict) or payload.get("target_date") != key:
+                return False
+            for field, expected in (("today", previous), ("yesterday", previous - timedelta(days=1))):
+                if (current - expected).days > 7:
+                    continue
+                reference = payload.get(field)
+                if not isinstance(reference, dict) or reference.get("staff_complete") is not True:
+                    continue
+                return (reference.get("roc_date") == f"{expected.year - 1911:03d}{expected:%m%d}"
+                        and reference.get("unit") == day["unit"] and reference.get("staff") == staff)
+        return False
+
     def duty_report_officer(self, target: str, *, commanders: frozenset[int] | None = None) -> str:
         """Choose one report officer from the formal roster for the specified duty day."""
         day = self._official_duty_day(target)
