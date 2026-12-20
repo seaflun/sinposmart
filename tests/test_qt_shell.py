@@ -10829,6 +10829,37 @@ class SessionControllerTests(unittest.TestCase):
 
 
 class ScheduleRepositoryTests(unittest.TestCase):
+    def test_vehicle_roster_requires_matching_recent_staff_and_full_attendance(self) -> None:
+        from copy import deepcopy
+        from app_core.schedule_repository import ScheduleRepository
+
+        with tempfile.TemporaryDirectory() as directory:
+            repo = ScheduleRepository(Path(directory))
+            staff = {"1": {"role": "分隊長", "name": "甲"}, "6": {"role": "隊員", "name": "乙"}}
+            today = {"roc_date": "1151220", "staff_complete": False, "staff": staff, "unit": "測試",
+                     "summary": {"在勤": ["6"], "輪休": ["1"]},
+                     "rows": [{"slot": f"{h}~{h+1}", "columns": {"值班": ["6"]}}
+                              for h in [*range(8, 24), *range(8)]]}
+            self.assertFalse(repo.vehicle_roster_verified(today))
+            prior = dict(today, roc_date="1151218", staff_complete=True)
+            repo.schedule_dir.mkdir()
+            repo.schedule_path("1151219").write_text(json.dumps(
+                {"target_date": "1151219", "yesterday": prior, "actions": []}), encoding="utf-8")
+            self.assertTrue(repo.vehicle_roster_verified(today))
+            self.assertFalse(today["staff_complete"])
+            for change in (
+                lambda day: day["staff"]["6"].update(name="丙"),
+                lambda day: day.update(unit="別隊"),
+                lambda day: day["summary"].pop("輪休"),
+                lambda day: day["summary"]["輪休"].append("6"),
+                lambda day: day["rows"].pop(),
+                lambda day: day["rows"][0]["columns"].update(值班=["1"]),
+                lambda day: day.update(roc_date="1151226"),
+            ):
+                invalid = deepcopy(today)
+                change(invalid)
+                self.assertFalse(repo.vehicle_roster_verified(invalid))
+
     def test_identity_lookup_skips_comparisons_but_normal_load_keeps_them(self):
         from app_core.schedule_repository import ScheduleRepository
         from unittest.mock import patch

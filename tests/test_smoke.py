@@ -4870,6 +4870,7 @@ try {
     def test_external_popup_failure_stops_before_external_settings_are_written(self) -> None:
         module = legacy_duty_sheet_module()
         driver = mock.Mock()
+        driver.window_handles = ["main"]
 
         with mock.patch.object(module, "save_duty_number_popup"), mock.patch.object(
             module, "step_prepare_content", return_value=True
@@ -4888,11 +4889,14 @@ try {
         for names in (["勤務一", "勤務二", "勤務三", "勤務四", "勤務五"], ["勤務一"], []):
             with self.subTest(items=len(names)):
                 driver = mock.Mock()
-                driver.window_handles = ["main", "popup"]
+                type(driver).window_handles = mock.PropertyMock(side_effect=[["main", "old"], ["main", "old", "popup"]])
                 fields = {f"_txtNAME{i}": mock.Mock() for i in range(2, 9)}
+                save = mock.Mock()
+                save.is_displayed.return_value = True
+                save.is_enabled.return_value = True
                 def find_element(_by, field_id):
                     if field_id == "_btnSave":
-                        return mock.Mock()
+                        return save
                     return fields[field_id]
                 driver.find_element.side_effect = find_element
                 wait = mock.Mock()
@@ -4903,6 +4907,8 @@ try {
                     module, "wait_for_popup_close_and_return_to_main"
                 ), mock.patch.object(module, "accept_pending_alerts"), mock.patch.object(module.time, "sleep"):
                     module.step_config_popups(driver, wait, names, "2", "main")
+                save.click.assert_called_once_with()
+                driver.switch_to.window.assert_called_once_with("popup")
                 for index, name in enumerate(names, start=2):
                     fields[f"_txtNAME{index}"].clear.assert_called_once()
                     fields[f"_txtNAME{index}"].send_keys.assert_called_once_with(name)
@@ -4914,11 +4920,25 @@ try {
                 fields["_txtNAME8"].clear.assert_called_once()
                 fields["_txtNAME8"].send_keys.assert_called_once_with("緊急救護")
 
+    def test_external_popup_rejects_multiple_new_windows_before_writing(self) -> None:
+        module = legacy_duty_sheet_module()
+        driver = mock.Mock()
+        type(driver).window_handles = mock.PropertyMock(side_effect=[["main"], ["main", "one", "two"]])
+        wait = mock.Mock()
+        wait.until.side_effect = lambda predicate: predicate(driver)
+        with mock.patch.object(module, "save_duty_number_popup"), mock.patch.object(
+            module, "step_prepare_content", return_value=True
+        ), mock.patch.object(module, "click_duty_external_setup_button_when_ready"):
+            with self.assertRaisesRegex(RuntimeError, "無法唯一辨識"):
+                module.step_config_popups(driver, wait, [], "2", "main")
+        driver.switch_to.window.assert_not_called()
+        driver.find_element.assert_not_called()
+
     def test_external_popup_missing_eighth_field_stops_before_any_write(self) -> None:
         from selenium.common.exceptions import NoSuchElementException
         module = legacy_duty_sheet_module()
         driver = mock.Mock()
-        driver.window_handles = ["main", "popup"]
+        type(driver).window_handles = mock.PropertyMock(side_effect=[["main", "old"], ["main", "old", "popup"]])
         fields = {f"_txtNAME{i}": mock.Mock() for i in range(2, 8)}
         def find_element(_by, field_id):
             if field_id not in fields:
