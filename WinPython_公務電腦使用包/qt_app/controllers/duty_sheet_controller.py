@@ -259,10 +259,15 @@ class DutySheetController(QObject):
         if self._completion_report:
             QGuiApplication.clipboard().setText(self._completion_report)
 
-    def _refresh_completion_report(self) -> None:
-        if not self.completionReportPending or self._schedule_repository is None:
+    def _refresh_completion_report(self, workbook_officer: str = "") -> None:
+        if not self.completionReportPending:
             return
-        officer = self._schedule_repository.duty_report_officer(self._completed_duty_date, commanders=self._report_commanders)
+        officer = ""
+        if self._schedule_repository is not None:
+            officer = self._schedule_repository.duty_report_officer(
+                self._completed_duty_date, commanders=self._report_commanders
+            )
+        officer = officer or workbook_officer
         if officer:
             date_label = datetime.strptime(self._run_target_date, "%Y/%m/%d").strftime("%m/%d")
             self._completion_report = (
@@ -615,8 +620,8 @@ class DutySheetController(QObject):
             self._completed_duty_date = f"{previous.year - 1911:03d}{previous:%m%d}"
             worker_pair = self._workers.get(request_id)
             self._report_commanders = getattr(worker_pair[1], "report_commanders", None) if worker_pair else None
-            self._refresh_completion_report()
             worker = worker_pair[1] if worker_pair else None
+            self._refresh_completion_report(getattr(worker, "report_officer", ""))
             draft = getattr(worker, "brigade_form_draft", None)
             form_error = str(getattr(worker, "brigade_form_error", "") or "")
             preview = self._brigade_run_previews.pop(request_id, None)

@@ -2980,7 +2980,7 @@ class DutySheetServiceTests(unittest.TestCase):
             request = DutySheetRequest("u", "p", str(source), "2026/12/11", "A", "B", "C", "D", False)
             draft = {"values": {}, "warnings": [], "comparisons": []}
             with patch.object(service, "prepare_brigade_form", return_value=(draft, WorkbookSignature(stat.st_size, stat.st_mtime_ns))), \
-                 patch.object(service, "_report_commanders", return_value=None):
+                 patch.object(service, "_report_context", return_value=(None, "")):
                 result = service.execute(request)
             self.assertIn("勤務表已登打完成", result)
             self.assertIsNone(result.brigade_form_draft)
@@ -3341,6 +3341,14 @@ class DutySheetServiceTests(unittest.TestCase):
             roster.cell(row, 38, name)
             roster.cell(row, 39, kind)
         deductions = [{"people": ["22"], "start_date": "2026/04/13", "end_date": "2026/12/18", "reason": "TP訓"}]
+        from app_core.duty_sheet_service import _workbook_report_officer
+        self.assertEqual(_workbook_report_officer(book, sheet, 1), "小隊長小隊長乙")
+        self.assertEqual(_workbook_report_officer(book, sheet, 5), "")
+        sheet.cell(9, 43).value = "輪休"
+        sheet.cell(11, 43).value = "上班"
+        self.assertEqual(_workbook_report_officer(book, sheet, 2), "小隊長小隊長丙")
+        sheet.cell(9, 43).value = "上班"
+        sheet.cell(11, 43).value = "輪休"
         draft = build_brigade_form_draft(book, "2026/12/11", deductions)
         values = draft["values"]
         self.assertEqual(values["station"], "7.新坡分隊")
@@ -3465,7 +3473,7 @@ class DutySheetServiceTests(unittest.TestCase):
         for row in range(10, 34):
             hour = (row - 10 + 8) % 24
             sheet.cell(row, 2, f"{hour:02d}-{hour + 1:02d}")
-        for row, value in ((10, "全體"), (11, "在隊人員"), (12, "全員")):
+        for row, value in ((10, "全體"), (11, "在隊人員"), (12, "全員"), (13, "分隊同仁")):
             sheet.cell(row, 5, value)
         sheet.cell(10, 4, "5")
         sheet.cell(12, 7, "5")
@@ -3547,7 +3555,7 @@ class DutySheetServiceTests(unittest.TestCase):
                 workbook.close()
             for target, path, expected in (("2026/12/11", december, {2}), ("2027/01/01", january, {1, 3})):
                 request = DutySheetRequest("", "", str(path), target, "", "", "", "", False)
-                self.assertEqual(service._report_commanders(request), expected)
+                self.assertEqual(service._report_context(request), (expected, ""))
             self.assertFalse((root / "runtime_outputs" / "daily_workbook_selection.json").exists())
 
     def test_personnel_deductions_persist_edit_and_expire_by_date(self):
@@ -15710,7 +15718,7 @@ class QtShellTests(unittest.TestCase):
             driver.find_elements.return_value = [object()]
             try:
                 with patch.object(service, "prepare_brigade_form", return_value=(draft, WorkbookSignature(stat.st_size, stat.st_mtime_ns))), \
-                     patch.object(service, "_report_commanders", return_value=None), \
+                     patch.object(service, "_report_context", return_value=(None, "")), \
                      patch("duty_rehearsal.build_driver", return_value=driver), \
                      patch("duty_rehearsal.quit_driver"), \
                      patch("qt_app.workers.duty_sheet_worker.fill_brigade_google_form") as fill:
@@ -15799,6 +15807,7 @@ class QtShellTests(unittest.TestCase):
             future = Future()
             draft = {"values": {}, "warnings": [], "comparisons": []}
             worker = SimpleNamespace(brigade_form_draft=draft, brigade_form_error="", report_commanders=None,
+                                     report_officer="小隊長測試甲",
                                      annotation_report={})
             controller._request_id = 1
             controller._run_target_date = "2026/12/12"
@@ -15813,6 +15822,7 @@ class QtShellTests(unittest.TestCase):
                 with patch.object(future, "set_result", side_effect=close_before_result), \
                      patch.object(controller, "_schedule_brigade_form") as schedule:
                     controller._succeeded(1, "勤務完成")
+                self.assertEqual(controller.completionReport.count("小隊長測試甲"), 2)
                 schedule.assert_called_once_with("2026/12/12", draft)
             finally:
                 controller._workers.clear()
@@ -15882,7 +15892,7 @@ class QtShellTests(unittest.TestCase):
             driver.find_elements.return_value = [object()]
             try:
                 with patch.object(service, "prepare_brigade_form", return_value=(draft, WorkbookSignature(stat.st_size, stat.st_mtime_ns))), \
-                     patch.object(service, "_report_commanders", return_value=None), \
+                     patch.object(service, "_report_context", return_value=(None, "")), \
                      patch("duty_rehearsal.build_driver", return_value=driver), \
                      patch("duty_rehearsal.quit_driver"), \
                      patch("qt_app.workers.duty_sheet_worker.fill_brigade_google_form") as fill:

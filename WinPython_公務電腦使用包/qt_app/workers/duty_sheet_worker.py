@@ -80,6 +80,7 @@ class DutySheetWorker(QObject):
             report = getattr(result, "annotation_report", None)
             self.annotation_report = dict(report) if isinstance(report, dict) else {}
             self.report_commanders = getattr(result, "report_commanders", None)
+            self.report_officer = getattr(result, "report_officer", "")
             self.brigade_form_draft = getattr(result, "brigade_form_draft", None)
             self.brigade_form_error = str(getattr(result, "brigade_form_error", "") or "")
             self.succeeded.emit(self.request_id, result)

@@ -231,10 +231,11 @@ def collect_brigade_form_duties(sheet, staff_number: str) -> tuple[list[tuple[st
         explicit, all_staff = [], []
         for label, cols in columns:
             values = [cell_value(row, col) for col in cols]
-            if any(re.sub(r"\s+", "", str(value or "")) in ("全體", "全員", "在隊人員") for value in values):
+            if any(re.sub(r"\s+", "", str(value or "")) in ("全體", "全員", "在隊人員", "分隊同仁") for value in values):
                 if len(cols) != 1 or cols[0] <= duty_col or cols[0] >= rest_col:
                     raise ValueError("勤務表全體人員的適用範圍無法確認。")
-                all_staff.append(label)
+                if re.sub(r"\s+", "", str(values[0])) != "分隊同仁":
+                    all_staff.append(label)
             elif any(contains_member(value) for value in values):
                 explicit.append(label)
         for label in explicit:
@@ -308,13 +309,7 @@ def _roster_members(workbook):
     return members
 
 
-def build_brigade_form_draft(workbook, target_date: str, deductions: list[dict]) -> dict:
-    """Prepare the form from the selected workbook without submitting it."""
-    target = datetime.strptime(target_date, "%Y/%m/%d")
-    title = f"{target.day}號"
-    if title not in workbook.sheetnames:
-        raise ValueError("勤務表缺少目標日期分頁。")
-    sheet = workbook[title]
+def _daily_staff(workbook, sheet):
     def compact(value) -> str:
         return re.sub(r"\s+", "", str(value or ""))
 
@@ -350,7 +345,35 @@ def build_brigade_form_draft(workbook, target_date: str, deductions: list[dict])
     on_duty = {number for number in regular_members if compact(statuses[number]) == "上班"}
     if not on_duty:
         raise ValueError("勤務表沒有可確認的上班正職人員。")
+    return members, officers, statuses, on_duty
+
+
+def _workbook_report_officer(workbook, sheet, commander: int) -> str:
+    """Use only the report day's validated staff, excluding the acting commander."""
+    members, officers, _, on_duty = _daily_staff(workbook, sheet)
+    present = on_duty & officers
+    if commander not in present:
+        return ""
+    leaders = present - {1}
+    if 1 not in present and len(leaders) > 1:
+        leaders.discard(commander)
+    number = min(leaders) if leaders else 1
+    role = "分隊長" if number == 1 else "小隊長"
+    return role + members[number]["name"]
+
+
+def build_brigade_form_draft(workbook, target_date: str, deductions: list[dict]) -> dict:
+    """Prepare the form from the selected workbook without submitting it."""
+    target = datetime.strptime(target_date, "%Y/%m/%d")
+    title = f"{target.day}號"
+    if title not in workbook.sheetnames:
+        raise ValueError("勤務表缺少目標日期分頁。")
+    sheet = workbook[title]
+    members, officers, statuses, on_duty = _daily_staff(workbook, sheet)
     on_duty_officers = on_duty & officers
+
+    def compact(value) -> str:
+        return re.sub(r"\s+", "", str(value or ""))
 
     def position(label: str) -> int | None:
         found = [(row, col) for row in range(10, min(sheet.max_row, 33) + 1)
@@ -491,11 +514,12 @@ class DutySheetResult(str):
     """Keep the existing message API while carrying this execution's annotation."""
 
     def __new__(cls, message: str, *, annotation_report: dict | None = None,
-                report_commanders: frozenset[int] | None = None,
+                report_commanders: frozenset[int] | None = None, report_officer: str = "",
                 brigade_form_draft: dict | None = None, brigade_form_error: str = ""):
         result = super().__new__(cls, message)
         result.annotation_report = dict(annotation_report or {})
         result.report_commanders = report_commanders
+        result.report_officer = report_officer
         result.brigade_form_draft = brigade_form_draft
         result.brigade_form_error = brigade_form_error
         return result
@@ -1296,9 +1320,9 @@ class DutySheetService:
             finally:
                 workbook.close()
 
-    def _report_commanders(
+    def _report_context(
         self, request: DutySheetRequest, *, recalculated_workbook: bytes | None = None,
-    ) -> frozenset[int] | None:
+    ) -> tuple[frozenset[int] | None, str]:
         from openpyxl import load_workbook
         from openpyxl.utils.exceptions import InvalidFileException
 
@@ -1317,17 +1341,23 @@ class DutySheetService:
                 else path.open("rb")
             )
             with source_file as source:
-                workbook = load_workbook(source, read_only=True, data_only=True, keep_links=False)
+                workbook = load_workbook(source, data_only=True, keep_links=False)
                 try:
                     sheet = workbook[f"{previous.day}號"]
                     commander = daily_commander_from_role_summary(sheet)
                     if commander is not None:
-                        return frozenset({commander}) if commander else None
+                        if not commander:
+                            return None, ""
+                        try:
+                            officer = _workbook_report_officer(workbook, sheet, commander)
+                        except ValueError:
+                            officer = ""
+                        return frozenset({commander}), officer
                     header = next(sheet.iter_rows(min_row=6, max_row=6, max_col=99, values_only=True), ())
                     columns = [index for index, value in enumerate(header, start=1)
                                if re.sub(r"\s+", "", str(value or "")) == "指揮官"]
                     if len(columns) != 1:
-                        return None
+                        return None, ""
                     column = columns[0]
                     commanders = set()
                     for (value,) in sheet.iter_rows(min_row=10, max_row=33, min_col=column, max_col=column,
@@ -1335,13 +1365,13 @@ class DutySheetService:
                         tokens = re.split(r"[\s,，、.．]+", str(value or "").strip())
                         for token in filter(None, tokens):
                             if not re.fullmatch(r"[0-9]{1,4}", token):
-                                return None
+                                return None, ""
                             commanders.add(int(token))
-                    return frozenset(commanders - {0}) or None
+                    return frozenset(commanders - {0}) or None, ""
                 finally:
                     workbook.close()
         except (OSError, ValueError, KeyError, BadZipFile, InvalidFileException, ParseError):
-            return None
+            return None, ""
 
     def _record_workbook_selection(self, target_date: str, candidates: list[dict], selected: Path | None) -> None:
         path = self.package_root / "runtime_outputs" / "daily_workbook_selection.json"
@@ -1525,10 +1555,11 @@ class DutySheetService:
             suffix = "（LINE 截圖通知失敗）"
         else:
             suffix = ""
+        commanders, officer = self._report_context(request, recalculated_workbook=recalculated_workbook)
         return DutySheetResult(
             f"勤務表已登打完成：{target_date}{suffix}{selection_warning}",
             annotation_report=annotation_report,
-            report_commanders=self._report_commanders(request, recalculated_workbook=recalculated_workbook),
+            report_commanders=commanders, report_officer=officer,
             brigade_form_draft=brigade_draft, brigade_form_error=brigade_error,
         )
 
