@@ -1343,7 +1343,7 @@ def check_history_leave(people, year, month):
         except (ValueError, RuntimeError):
             p.warnings.append("歷史紀錄區姓名或假別無法核對")
             continue
-        changed = []
+        changed, labels = [], []
         for day, expected in sorted(plan.day_symbols.items()):
             actual = "".join(p.top[day-1].split()).replace("\ufe0f", "")
             if re.fullmatch(r"(?:休\d+)+", actual):
@@ -1352,8 +1352,10 @@ def check_history_leave(people, year, month):
                 continue
             if actual != expected:
                 changed.append(str(day))
+                labels.append({"": "上班", "○": "輪休", "⊙": "月輪休"}.get(expected,expected))
         if changed:
-            p.warnings.append("歷史紀錄區與勤務系統整日假別不同：" + "、".join(changed) + " 日")
+            p.warnings.append("歷史紀錄區與勤務系統整日假別不同：" + "、".join(changed)
+                              + " 日（班表：" + "、".join(labels) + "）")
 
 
 def read_red_days(year, month):

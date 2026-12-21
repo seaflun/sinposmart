@@ -184,7 +184,7 @@ class TestOvertime(unittest.TestCase):
         active = active.replace("115年12月份", "116年1月份")
         p = result["people"][0]
         self.assertEqual(p["top"], top)
-        self.assertIn("歷史紀錄區與勤務系統整日假別不同：2、5 日", p["warnings"])
+        self.assertIn("歷史紀錄區與勤務系統整日假別不同：2、5 日（班表：輪休、上班）", p["warnings"])
         single = history.replace("星期,2\n,,,,甲", "星期,甲")
         for data in (history, single, history.replace("星期,2", "星期,")):
             self.assertEqual(query(data, "03")["people"][0]["warnings"], p["warnings"])
