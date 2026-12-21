@@ -41,7 +41,9 @@ def restore_person(raw):
         values[key] = raw.get(key,{})
     for k in ("hourly_leave","duty_slots","plan","stats","details","approvals","public_leave","notices"):
         values[k] = {int(d): v for d, v in values[k].items()}
-    return Person(**values)
+    person = Person(**values)
+    person._history = raw.get("historyCodes",{})
+    return person
 
 
 def stop_checks(p):
@@ -118,7 +120,8 @@ def read_stop_statistics(requests, auth, year, month, cancelled):
 def snapshot(p, month, rule):
     summary, _ = audit(p, rule)
     gaps, capacity, notes = rest_days(p, rule)
-    return dict(asdict(p), pending=sorted(stop_checks(p)), summary=summary,
+    evidence = {"historyCodes":p._history} if getattr(p,"_history",None) else {}
+    return dict(asdict(p), **evidence, pending=sorted(stop_checks(p)), summary=summary,
                 reports=list(reports(p, month, rule)), gaps=gaps, capacity=capacity, notes=notes)
 
 
@@ -298,6 +301,25 @@ def reuse_attendance(before,fresh):
                 fresh.attendance_checked[key]=before.attendance_checked[key]
 
 
+def excel_only(task,old,workbook,year,month,rule,progress,cancelled):
+    from app_core.overtime_browser import read_schedule, check_history_leave
+    if not task.get("nasBook") or not old.get("people") or old.get("month",task["month"])!=task["month"]:
+        raise ValueError("book")
+    people = [restore_person(raw) for raw in old["people"]]
+    progress(("sheet",0,0,""))
+    for p in people:
+        p.plan, p.duty_slots = {}, {}
+    read_schedule(people,workbook(year,month),year,month)
+    if cancelled():
+        raise InterruptedError
+    for raw,p in zip(old["people"],people):
+        if (not raw["number"] or str(raw["number"])!=str(p.number)
+                or set(getattr(p,"_excel_leave",None) or {})!=set(range(1,len(p.top)+1))):
+            raise ValueError("book")
+    check_history_leave(people,year,month,saved_only=True)
+    return dict(old,people=[snapshot(p,month,rule) for p in people])
+
+
 def rest_sheet_only(task,old,workbook,year,month,rule,progress,cancelled):
     from app_core.overtime_browser import read_changes, read_schedule
     if not task.get("nasBook") or not task.get("restSheet") or not old.get("people"):
@@ -328,6 +350,8 @@ def process(task, auth, root, workbook, progress, cancelled):
     action = task["action"]
     queried = old.get("queried")
     sync = None
+    if action=="excelOnly":
+        return excel_only(task,old,workbook,year,month,rule,progress,cancelled)
     if action=="restSheet":
         return rest_sheet_only(task,old,workbook,year,month,rule,progress,cancelled)
     if action in ("verify","duty","restInspect") and old["people"][task["index"]].get("role")=="分隊長":
@@ -963,7 +987,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
         if directory is None and root:
             directory = staff_directory(root)
         claim.update(pid=os.getpid(), version=WORKER_VERSION, teamWriter=True, noticeOcr=True, noticeSearch=True,
-                     team=True, directReview=True, cleanup=True, scheduleReview=True)
+                     team=True, directReview=True, cleanup=True, scheduleReview=True, excelOnly=True)
     if directory is not None:
         directory = dict(directory)
         claim["staffSupport"] = True
@@ -1041,7 +1065,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
     try:
         if cancelled():
             raise InterruptedError
-        if task.get("nasBook") and task["action"] in ("query","duty","verify","missing","restSheet"):
+        if task.get("nasBook") and task["action"] in ("query","duty","verify","missing","restSheet","excelOnly"):
             workbook = lambda year, month: receive_book(send, task)
         result = process(task, auth, root, workbook, progress, stopped)
         if directory is not None and task["action"]!="restInspect":
@@ -1096,7 +1120,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.21.1241"
+WORKER_VERSION = "2026.12.21.2201"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

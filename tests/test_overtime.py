@@ -804,6 +804,59 @@ class TestOvertime(unittest.TestCase):
             run(absent)
             self.assertEqual(login.call_count,8)
 
+    def test_excel_only_preserves_matching_history_for_future_changes(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from app_core import overtime_browser as ob
+        from qt_app import overtime_dialog as q
+        p=Person("甲","隊員",["○","休2"],["",""],"4")
+        p._excel_leave={1:"○",2:""}
+        with patch.object(ob,"history_rows",return_value=[]), patch("rest_time_automation.monthly_plan_from_rows",
+                return_value=SimpleNamespace(day_symbols={1:"○",2:""})):
+            ob.check_history_leave([p],115,12)
+        raw=q.snapshot(p,12,defaults(115))
+        self.assertEqual(raw["historyCodes"],{"1":"○","2":""})
+        restored=q.restore_person(raw)
+        restored._excel_leave={1:"○",2:"公"}
+        ob.check_history_leave([restored],115,12,saved_only=True)
+        self.assertIn("2日班表來源差異：Excel 公假，GSheet 上班",restored.warnings)
+        self.assertIn("2日差勤待確認：原排公假，未見整日差勤紀錄",restored.warnings)
+
+    def test_excel_only_reuses_saved_evidence(self):
+        from unittest.mock import patch
+        from qt_app import overtime_dialog as q
+        from app_core import overtime_browser as ob
+        from copy import deepcopy
+        raw=q.snapshot(Person("甲","隊員",["○","休2","公"],["","","公"],"4",
+            plan={2:1},warnings=["1日班表來源差異：Excel 上班，GSheet 輪休","其他警示"]),12,defaults(115))
+        task=dict(action="excelOnly",month="115-12",nasBook=True,previous=dict(people=[raw],queried="old"))
+        def schedule(people,*args):
+            people[0]._excel_leave={1:"○",2:"",3:"公"}
+            people[0].plan={2:2}
+            people[0].number="4"
+        def run():
+            return q.process(task,{},None,lambda *_:b"book",lambda *_:None,lambda:False)
+        with patch.object(q,"personal") as login, patch.object(q,"collect") as duty, \
+                patch.object(ob,"history_rows") as history, patch.object(ob,"read_schedule",side_effect=schedule):
+            before=deepcopy(task)
+            result=run()
+            self.assertEqual(task,before)
+            self.assertEqual(result["queried"],"old")
+            self.assertEqual(result["people"][0]["plan"],{2:2})
+            self.assertEqual(result["people"][0]["warnings"],["其他警示"])
+            self.assertEqual(result["people"][0]["historyCodes"],{"1":"○"})
+            raw["historyCodes"]={"1":"○","2":"○","3":""}
+            raw["lower"][1]="補"
+            warnings=run()["people"][0]["warnings"]
+            self.assertIn("2日勤務登打錯誤：差勤為補休，勤務為上班",warnings)
+            self.assertIn("3日班表來源差異：Excel 公假，GSheet 上班",warnings)
+            raw["number"]="5"
+            with self.assertRaises(ValueError):
+                run()
+            history.assert_not_called()
+            login.assert_not_called()
+            duty.assert_not_called()
+
     def test_rest_sheet_only_never_logs_in(self):
         from unittest.mock import patch
         from qt_app import overtime_dialog as q

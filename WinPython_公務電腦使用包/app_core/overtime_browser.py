@@ -1352,7 +1352,7 @@ def history_rows(year,month):
     return rt.history_month_rows((year,month),list(rows))
 
 
-def check_history_leave(people, year, month):
+def check_history_leave(people, year, month, *, saved_only=False):
     """Use definite whole-day attendance first, Excel for rotations, history for comparison."""
     from app_core.overtime import hourly_kind
     import rest_time_automation as rt
@@ -1363,6 +1363,22 @@ def check_history_leave(people, year, month):
     leave = set(rt.MONTHLY_BASE_SYMBOLS.values()) - {"","○","⊙"}
     valid = []
     for p in people:
+        if saved_only:
+            # Older snapshots contain GSheet values only on differing days.
+            codes = dict(getattr(p,"_history",{}))
+            symbols = {label(code):code for code in rt.MONTHLY_BASE_SYMBOLS.values()}
+            for warning in p.warnings:
+                match = re.fullmatch(r"(\d+)日班表來源差異：Excel .+，GSheet (.+)",warning)
+                if match:
+                    day, value = match.groups()
+                    if value not in symbols or codes.get(day,symbols[value])!=symbols[value]:
+                        raise ValueError("book")
+                    codes[day] = symbols[value]
+            p._history = codes
+            p.warnings = [w for w in p.warnings if not w.startswith("Excel輪休基準表")
+                          and not re.match(r"\d+日(?:班表來源差異|臨時請假|勤務登打錯誤|差勤待確認)：",w)]
+        else:
+            p._history = {}
         excel = getattr(p,"_excel_leave",None)
         if not excel or len(excel)!=len(p.top):
             p.warnings.append("Excel輪休基準表月份、姓名或假別無法核對")
@@ -1398,6 +1414,16 @@ def check_history_leave(people, year, month):
                               +" 日（班表："+"、".join(labels)+"）")
     if not valid:
         return
+    def compare(p):
+        for day,expected in p._excel_leave.items():
+            other = p._history.get(str(day))
+            if other is not None and other!=expected:
+                p.warnings.append(f"{day}日班表來源差異：Excel {label(expected)}，GSheet {label(other)}")
+
+    if saved_only:
+        for p in valid:
+            compare(p)
+        return
     try:
         rows = history_rows(year,month)
     except (OSError,RuntimeError,ValueError,csv.Error):
@@ -1412,10 +1438,8 @@ def check_history_leave(people, year, month):
         except (ValueError,RuntimeError):
             p.warnings.append("歷史紀錄區姓名或假別無法核對")
             continue
-        for day,expected in p._excel_leave.items():
-            other = plan.day_symbols[day]
-            if other!=expected:
-                p.warnings.append(f"{day}日班表來源差異：Excel {label(expected)}，GSheet {label(other)}")
+        p._history = {str(d):code for d,code in plan.day_symbols.items()}
+        compare(p)
 
 
 def read_red_days(year, month):
