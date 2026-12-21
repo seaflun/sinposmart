@@ -99,7 +99,7 @@ def source(path, year, month, correction):
                 for d in symbols:
                     if f"{d}號" in book.sheetnames:
                         hours = rt.read_duty_day_rest(book[f"{d}號"], str(no))
-                        if hours:
+                        if hours or (correction=="schedule" and hours is not None):
                             slots[d] = hours
                 rests = rt.group_rest_entries(slots, n)
             else:
@@ -116,6 +116,9 @@ def source(path, year, month, correction):
             by_day = defaultdict(list)
             for entry in rests:
                 by_day[entry.duty_day].append(entry)
+            if correction=="schedule":
+                for d in slots:
+                    by_day.setdefault(d,[])
             plans.append((no, name, kind, symbols, dict(by_day)))
         return plans, skipped
     finally:
@@ -525,11 +528,125 @@ def save_reviewed_rest(driver, db, year, month, plan, changes, check, review, ro
         return True
 
 
+def save_schedule(driver,db,year,month,plan,review,pair,check):
+    """One person's confirmed workday/rotation changes. Never retry a write."""
+    from app_core.overtime_browser import table_rows
+
+    no,name,_,symbols,by_day = plan
+    days = len(symbols)
+    main = driver.current_window_handle
+    history,historical = overtime_base_rows(year,month,history_only=True)
+    if not historical or not pair or not review:
+        raise ValueError("無法核對歷史班表或勤務列")
+    base = rt.monthly_plan_from_rows(history,"",name)
+    if (base.roc_year,base.month,base.days)!=(year,month,days) or len(base.day_symbols)!=days:
+        raise ValueError("班表月份或日期不符")
+    role,top,lower = pair[:3]
+    expected = dict(enumerate(top,1))
+    edits,remove,insert = {},{},{}
+    for item in review:
+        d,target = item["day"],item["target"]
+        if (item["no"]!=no or item["name"]!=name or not item.get("personId") or item["role"]!=role
+                or d in edits or target not in ("","○") or base.day_symbols[d]!=target
+                or expected[d]!=item["top"] or lower[d] or item["lower"] or d not in by_day):
+            raise ValueError("身分、班表或勤務已變動")
+        slots = item["before"] if target else item["hours"]
+        if (not isinstance(slots,list) or len(slots) not in (2,3,4) or not 8<=slots[0]<=slots[-1]<32
+                or slots!=list(range(slots[0],slots[0]+len(slots)))):
+            raise ValueError("休息時段不明")
+        entry = rt.build_entry(d,slots[0]%24,(slots[-1]+1)%24,days)
+        if target:
+            if expected[d]!=f"休{len(slots)}" or by_day[d] or item["hours"]:
+                raise ValueError("輪休日有其他原排")
+            remove[d] = entry
+        else:
+            if expected[d]!="○" or item["before"]!="none" or by_day[d]!=[entry]:
+                raise ValueError("上班日原排不符")
+            insert[d] = entry
+        edits[d] = target
+
+    def inspect():
+        check()
+        rt.select_base_month(driver,year,month,acknowledge_alerts=True)
+        current = page_rows(driver,year,month).get(name)
+        if (not current or current[0]!=role or current[2]!=lower or list(expected.values())!=current[1]
+                or rt.read_monthly_base_row(driver,name,days)!=expected):
+            raise ValueError("勤務基準表回查不符")
+        rows = popup(driver,name,year,month)
+        raw = table_rows(driver)
+        for d in edits:
+            details = [r for r in raw if len(r)>=3 and r[2].isdigit() and int(r[2])==d]
+            rests = [r for r in rows if r.entry.duty_day==d]
+            if expected[d]=="":
+                if details or rests:
+                    raise ValueError("當日仍有明細")
+                continue
+            if len(details)!=1 or len(details[0])<7 or details[0][6].strip():
+                raise ValueError("明細非唯一或有註記")
+            row = details[0]
+            if expected[d]=="○":
+                if rests or row[1]!="輪休" or row[3:6]!=["08","20","8"]:
+                    raise ValueError("輪休明細不符")
+            else:
+                entry = remove.get(d) or insert[d]
+                if (row[1]!="休息" or len(rests)!=1 or rests[0].key!=(entry,entry.hours,True)
+                        or d in remove and rests[0].delete_button is None):
+                    raise ValueError("休息明細不符")
+        return rows
+
+    rows = inspect()
+    counts = rt.rest_row_counts(rows)
+    def refresh():
+        rt.wait_for_rest_popup(driver,year,month,+counts)
+        rt.close_current_popup(driver,main)
+        fresh = inspect()
+        if rt.rest_row_counts(fresh)!=+counts:
+            raise ValueError("休息清單回查不符")
+        return fresh
+
+    check()
+    db.executemany("DELETE FROM provisional WHERE id=?",[(key(year,month,name,d),) for d in edits])
+    db.commit()
+    for d,entry in remove.items():
+        old, = [r for r in rows if r.entry==entry]
+        check()
+        try:
+            old.delete_button.click()
+        except rt.UnexpectedAlertPresentException:
+            pass
+        rt.wait_for_alert_if_any(driver)
+        counts.subtract([old.key])
+        expected[d] = ""
+        rows = refresh()
+    rt.close_current_popup(driver,main)
+    check()
+    if rt.read_monthly_base_row(driver,name,days)!=expected:
+        raise ValueError("儲存前資料已變動")
+    rt.fill_monthly_base_row(driver,name,edits,days)
+    expected.update(edits)
+    if rt.read_monthly_base_row(driver,name,days)!=expected:
+        raise ValueError("非預期欄位變動")
+    check()
+    rt.click_person_row_save(driver,name)
+    rows = inspect()
+    if rt.rest_row_counts(rows)!=+counts:
+        raise ValueError("假別儲存後休息明細不符")
+    for d,entry in insert.items():
+        check()
+        rt.fill_and_insert_entry(driver,entry)
+        counts.update([(entry,entry.hours,True)])
+        expected[d] = f"休{entry.hours}"
+        refresh()
+    rt.close_current_popup(driver,main)
+
+
 def run_team(auth, path, year, month, correction, approved, status, check, ledger, protected=None,
              verified=None, check_duty=None):
     """A preview never submits. A confirmed run can only perform the exact reviewed changes."""
     check()
     status("核對名冊與來源月份…")
+    if correction=="schedule" and not approved:
+        raise ValueError("須先確認勾選的班表差異")
     plans, lines = source(path, year, month, correction)
     if not plans:
         return {}, "\n".join(lines or ["沒有可確認的正式名冊"])
@@ -562,6 +679,20 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 rt.select_base_month(driver, year, month, acknowledge_alerts=True)
                 pairs = page_rows(driver, year, month)
             pair = pairs.get(name)
+            if correction=="schedule":
+                review = approved[no,name]
+                dates = "、".join(str(i["day"]) for i in review)
+                status(f"班表差異校正 {no} 番 {dates} 日")
+                try:
+                    save_schedule(driver,db,year,month,plan,review,pair,check)
+                except Exception as exc:
+                    lines.append(f"{no} 番 {dates} 日 · {type(exc).__name__} · 班表、勤務或回查未確認，已停止。請重查，勿重送。")
+                    break
+                if verified is not None:
+                    verified.extend([no,item["day"]] for item in review)
+                completed += 1
+                lines.append(f"{no} 番 {dates} 日　已回查班表差異與休息")
+                continue
             rows = []
             if pair:
                 rows = popup(driver, name, year, month)

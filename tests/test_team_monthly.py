@@ -282,6 +282,131 @@ class TestTeam(unittest.TestCase):
             self.assertEqual(saved,list(table))
             self.assertEqual([v[0].recorded_hours for v in entries.values()],[4]*5+[2]*20)
 
+    def test_schedule_scoped_write_and_readback(self):
+        from contextlib import ExitStack
+        from app_core import overtime_browser
+        from tempfile import TemporaryDirectory
+        from io import BytesIO
+        from openpyxl import Workbook
+        book = Workbook()
+        sheet = book.active
+        sheet.title = "輪休基準表"
+        sheet["D2"],sheet["E2"],sheet["G2"] = 115,12,31
+        sheet.append(["番號","姓名","班表欄位"])
+        sheet.append([28,"甲","隊員"])
+        for day in (26,27):
+            sheet = book.create_sheet(f"{day}號")
+            sheet["C5"] = "休息"
+            for i in range(24):
+                sheet.cell(10+i,2).value = f"{(8+i)%24}-{(9+i)%24}"
+                sheet.cell(10+i,3).value = "28" if day==26 and i in (4,5) else "9"
+        buf = BytesIO()
+        book.save(buf)
+        for case in ("swap","only26","only27","stale","conflict","excel","lost","wrong","other"):
+            with self.subTest(case=case), TemporaryDirectory() as tmp, ExitStack() as stack:
+                history = "年,月,日,星期,甲\n"+"\n".join(
+                    f"115,12,{d},二,"+("休" if d==27 and case!="stale" else "") for d in range(1,32))
+                def item(day,top,target,before,hours):
+                    return dict(no=28,name="甲",role="隊員",day=day,top=top,lower="",target=target,
+                                before=before,hours=hours,personId="a"*32)
+                review = [item(26,"○","","none",[12,13]),item(27,"休2","○",[8,9],[])]
+                if case=="excel":
+                    review[0]["hours"] = [8,9]
+                if case in ("only26","only27"):
+                    review = [i for i in review if str(i["day"]) in case]
+                cells = dict.fromkeys(range(1,32),"")
+                cells.update({20:"休2",26:"○",27:"休2"})
+                rests = {d:rt.build_entry(d,8,10,31) for d in (20,27)}
+                writes = []
+                def remove():
+                    writes.append(("delete",27))
+                    rests.pop(27)
+                    cells[27] = ""
+                    if case=="lost":
+                        raise rt.TimeoutException()
+                def rows(*_):
+                    return [rt.RestPopupRow(e,e.hours,Mock(click=Mock(side_effect=remove)) if d==27 else None)
+                            for d,e in rests.items()]
+                def raw(_):
+                    result = [["整日假","輪休",str(d),"08","20","8",""] for d,v in cells.items() if v=="○"]
+                    result += [["小時假","休息",str(d),f"{e.start_hour:02}",f"{e.end_hour:02}",str(e.hours),""]
+                               for d,e in rests.items()]
+                    if case=="conflict":
+                        result.append(["小時假","停休","27","10","12","2",""])
+                    return result
+                def fill(driver,name,values,days):
+                    writes.append(("fill",values))
+                    cells.update(values)
+                    if case=="other":
+                        cells[22] = "○"
+                def insert(driver,e):
+                    writes.append(("insert",e))
+                    if case!="wrong":
+                        rests[e.duty_day] = e
+                        cells[e.duty_day] = "休2"
+                def stub(module,name,**kw):
+                    return stack.enter_context(patch.object(module,name,**kw))
+                stub(rt,"download_monthly_base_csv",side_effect=["116年1月份\n,,28\n,,甲\n1,,休",history])
+                stub(team,"login")
+                stub(team,"background_driver",return_value=Mock(current_window_handle="main"))
+                stub(team,"page_rows",side_effect=lambda *_:{"甲":("隊員",list(cells.values()),[""]*31,15,30)})
+                stub(team,"popup",side_effect=rows)
+                stub(rt,"wait_for_rest_popup",side_effect=rows)
+                stub(overtime_browser,"table_rows",side_effect=raw)
+                for name in ("open_duty_base_table","select_base_month","close_current_popup","wait_for_alert_if_any"):
+                    stub(rt,name)
+                stub(rt,"read_monthly_base_row",side_effect=lambda *_:cells.copy())
+                stub(rt,"fill_monthly_base_row",side_effect=fill)
+                save = stub(rt,"click_person_row_save")
+                stub(rt,"fill_and_insert_entry",side_effect=insert)
+                verified = []
+                _,text = team.run_team(("",""),buf.getvalue(),115,12,"schedule",{(28,"甲"):review},
+                                       Mock(),lambda:None,Path(tmp)/"local.sqlite",verified=verified)
+                if case in ("stale","conflict","excel","lost","wrong","other"):
+                    self.assertEqual(verified,[])
+                    if case in ("stale","conflict","excel"):
+                        self.assertEqual(writes,[])
+                    if case in ("lost","other"):
+                        save.assert_not_called()
+                    self.assertLessEqual(len([w for w in writes if w[0]=="delete"]),1)
+                    self.assertLessEqual(len([w for w in writes if w[0]=="insert"]),1)
+                    self.assertIn("勿重送",text)
+                    continue
+                self.assertEqual(verified,[[28,i["day"]] for i in review],text)
+                self.assertEqual(cells[20],"休2")
+                self.assertEqual(cells[26],"○" if case=="only27" else "休2")
+                self.assertEqual(cells[27],"休2" if case=="only26" else "○")
+                save.assert_called_once()
+                self.assertIn(("fill",{i["day"]:i["target"] for i in review}),writes)
+                self.assertEqual(len(writes),3 if case=="swap" else 2)
+
+    def test_schedule_refresh(self):
+        from qt_app import overtime_dialog as q
+        from app_core import overtime_browser
+        old = q.Person("甲","隊員",["○","休2","休2"]+[""]*28,[""]*31,"28")
+        old.details = {1:[["輪休","08–20","8",""]],2:[["休息","08–10","2",""]]}
+        old.warnings = ["保留", "歷史紀錄區與勤務系統整日假別不同：1、2 日（班表：上班、輪休）"]
+        saved = dict(people=[q.snapshot(old,12,q.defaults(115))],queried="before",rule={},redDays=[3])
+        fresh = q.Person("甲","隊員",["休2","○","○"]+[""]*28,[""]*31,"28")
+        fresh.details = {1:[["休息","12–14","2",""]],2:[["輪休","08–20","8",""]]}
+        task = dict(action="query",leader="甲",teamDays=[[28,"甲",1],[28,"甲",2]],month="115-12",
+                    previous=saved,scheduleRefresh=True)
+        calendar = [["115年12月份"],["","",""],["","","甲"]]+[
+            [str(d),"","休" if d==2 else ""] for d in range(1,32)]
+        with patch.object(q,"collect",return_value=[fresh]), patch.object(
+                overtime_browser,"overtime_base_rows",return_value=(calendar,True)):
+            result = q.process(task,{"甲":("","")},None,lambda *_:b"x",lambda _:None,lambda:False)
+            self.assertEqual(result["people"][0]["top"][:3],["休2","○","休2"])
+            self.assertEqual(result["people"][0]["warnings"],["保留"])
+            self.assertEqual(result["redDays"],[3])
+            fresh.top[0] = ""
+            with self.assertRaises(ValueError):
+                q.process(task,{"甲":("","")},None,lambda *_:b"x",lambda _:None,lambda:False)
+            fresh.top[0] = "休2"
+            fresh.details[1].append(["停休","14–16","2",""])
+            with self.assertRaises(ValueError):
+                q.process(task,{"甲":("","")},None,lambda *_:b"x",lambda _:None,lambda:False)
+
     def test_selected_days_refresh_preserves_other_people_and_stops(self):
         from qt_app import overtime_dialog as q
         rule=q.defaults(115)
@@ -608,6 +733,29 @@ class TestTeam(unittest.TestCase):
             write.side_effect = TimeoutError
             self.assertIn("勿重送", run(preview)[1])
             write.assert_called_once()
+
+    def test_schedule_worker_requires_identity_and_confirmed_book(self):
+        import hashlib
+        from qt_app import overtime_dialog as q
+        item = dict(no=28,name="甲",day=26,role="隊員",personId="a"*32)
+        task = dict(action="confirm",mode="schedule",leader="乙",month="115-12",job="j",lease="a",
+                    nasBook=True,digest=hashlib.sha256(b"book").hexdigest(),review=[item])
+        for case in ("match","wrong","changed","preview"):
+            sent = []
+            def send(data):
+                sent.append(data)
+                return {"task":dict(task,action="preview" if case=="preview" else "confirm")}
+            directory = {"甲":("b" if case=="wrong" else "a")*32}
+            with patch.object(q,"receive_book",return_value=b"other" if case=="changed" else b"book"), \
+                    patch.object(team,"run_team",return_value=({},"已回查")) as run:
+                q.execute_one(send,{"乙":("","")},None,None,lambda:False,"independent",directory)
+                self.assertTrue(sent[0]["scheduleReview"])
+                self.assertEqual(sent[-1]["action"],"team_result")
+                if case=="match":
+                    run.assert_called_once()
+                    self.assertEqual(run.call_args.args[4:6],("schedule",{(28,"甲"):[item]}))
+                else:
+                    run.assert_not_called()
 
     def test_verified_correction_receipt(self):
         from qt_app import overtime_dialog as q

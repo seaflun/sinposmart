@@ -445,7 +445,19 @@ def process(task, auth, root, workbook, progress, cancelled):
                 if p.role!=current.role or p.lower[day-1]!=current.lower[day-1]:
                     raise ValueError("invalid")
                 other = lambda obj: sorted(tuple(x) for x in obj.details.get(day,[]) if x[0]!="休息")
-                if other(p)!=other(current):
+                if task.get("scheduleRefresh"):
+                    for person in (p,current):
+                        rows = person.details.get(day,[])
+                        cell = person.top[day-1]
+                        if len(rows)!=1 or len(rows[0])!=4 or rows[0][3].strip():
+                            raise ValueError("invalid")
+                        kind,span,hours,_ = rows[0]
+                        if cell=="○":
+                            if (kind,span,hours)!=("輪休","08–20","8"):
+                                raise ValueError("invalid")
+                        elif kind!="休息" or hours not in ("2","3","4") or cell!="休"+hours:
+                            raise ValueError("invalid")
+                elif other(p)!=other(current):
                     raise ValueError("invalid")
                 p.top[day-1] = current.top[day-1]
                 p.details[day] = current.details.get(day,[])
@@ -454,8 +466,16 @@ def process(task, auth, root, workbook, progress, cancelled):
                 p.workdays,p.rest_total = current.workdays,current.rest_total
                 p.duty_hours,p.overtime_hours = current.duty_hours,current.overtime_hours
                 p.basic_hours = current.basic_hours
+            if task.get("scheduleRefresh"):
+                from app_core.overtime_browser import check_history_leave
+                targets = [p for p in people if p.name in selected]
+                for p in targets:
+                    p.warnings = [w for w in p.warnings if not w.startswith("歷史紀錄區與勤務系統整日假別不同：")]
+                check_history_leave(targets,year,month)
+                if any(w.startswith(("歷史紀錄區未能","歷史紀錄區姓名")) for p in targets for w in p.warnings):
+                    raise ValueError("invalid")
             progress(("finish",0,0,""))
-            return dict(month=task["month"],queried=queried,rule=rule,
+            return dict(old,month=task["month"],queried=queried,rule=rule,
                         people=[snapshot(p,month,rule) for p in people])
         if task.get("syncStats") is True and not task.get("targets"):
             sync = {"state":"unavailable"}
@@ -706,7 +726,10 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
     ready = False
     extra = {}
     try:
-        direct = task["mode"] in ("rest","rotation")
+        direct = task["mode"] in ("rest","rotation","schedule")
+        if task["mode"]=="schedule" and (task["action"]!="confirm" or not task.get("_staff")
+                or any(not i.get("personId") or task["_staff"].get(i["name"])!=i["personId"] for i in task["review"])):
+            raise ValueError("identity")
         if direct:
             extra["verified"] = []
         if direct and (preview or not task.get("review") or not task.get("nasBook")):
@@ -733,6 +756,8 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
             read_changes(task["restSheet"],list(members.values()),year,month,task.get("restEdges"),task.get("rule"))
             for item in task["review"]:
                 p = members[item["name"]]
+                if task["mode"]=="schedule" and any(item["day"] in (r[0],r[3]) for r in p.rest_sheet):
+                    raise ValueError("restSheet")
                 if p.warnings or [r for r in p.rest_changes if r[0]==item["day"]]!=item.get("changes",[]):
                     raise ValueError("restSheet")
             progress("已核對 Excel 與休息異動表")
@@ -769,10 +794,10 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                         if token in ids:
                             chosen[person] = chosen.get(person,())+(c,)
                     approved = chosen
-                if task["mode"] not in ("initial","correct","manual","rest"):
+                if task["mode"] not in ("initial","correct","manual","rest","schedule"):
                     raise ValueError
                 changes, text = run_team(auth[task["leader"]], path, year, month,
-                                         "rest" if direct else "manual" if manual else task["mode"]=="correct",
+                                         task["mode"] if direct else "manual" if manual else task["mode"]=="correct",
                                          approved, progress, check, ledger, verified=extra.get("verified"),
                                          **({"check_duty":task["_check_duty"]} if "_check_duty" in task else {}),
                                          **({"protected":task["protected"]}
@@ -934,7 +959,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
         if directory is None and root:
             directory = staff_directory(root)
         claim.update(pid=os.getpid(), version=WORKER_VERSION, teamWriter=True, noticeOcr=True, noticeSearch=True,
-                     team=True, directReview=True, cleanup=True)
+                     team=True, directReview=True, cleanup=True, scheduleReview=True)
     if directory is not None:
         directory = dict(directory)
         claim["staffSupport"] = True
@@ -953,7 +978,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
     if not task:
         return
     team = task["action"] in ("preview","confirm")
-    if team and channel=="independent" and (task.get("mode") not in ("initial","rest","rotation")
+    if team and channel=="independent" and (task.get("mode") not in ("initial","rest","rotation","schedule")
                                             or task.get("leader") not in auth):
         return
     if (team and channel=="query") or (not team and channel=="desk"):
@@ -1067,7 +1092,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.21.0858"
+WORKER_VERSION = "2026.12.21.0959"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
