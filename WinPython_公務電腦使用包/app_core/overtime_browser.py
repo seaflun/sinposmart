@@ -247,6 +247,44 @@ def attach_stats(people, rows, year, month):
         p.stats = {d: v for (name, d), v in results.items() if name == p.name}
 
 
+def excel_rotation(content,year,month,workbook):
+    """Read literal day codes only. An uncached formula must never become a workday."""
+    from io import BytesIO
+    import openpyxl
+    import rest_time_automation as rt
+
+    days = calendar.monthrange(year+1911,month)[1]
+    book = openpyxl.load_workbook(BytesIO(content),read_only=True,data_only=False,keep_links=False)
+    try:
+        sheet, = [s for s in book if "輪休" in s.title]
+        # The title and dates are formulas in the duty workbook. Check their cached
+        # values against the requested month, but reject formulas in leave cells.
+        cached = workbook[sheet.title]
+        headers = list(cached.iter_rows(max_row=5+days,values_only=True))
+        dates = [r[2] for r in headers[2:] if len(r)>=3]
+        rows = list(sheet.iter_rows(max_row=5+days,values_only=True))
+    finally:
+        book.close()
+    if len(rows)!=5+days or len(dates)!=3+days or len(rows[2])<5:
+        return {}
+    title = re.search(r"(\d{2,3})年\s*(\d{1,2})月份",str(dates[0]))
+    if not title or tuple(map(int,title.groups()))!=(year,month):
+        return {}
+    if any(str(v).strip()!=str(d) for d,v in enumerate(dates[3:],1)):
+        return {}
+    end = next((i for i,v in enumerate(headers[4]) if v=="番號"),len(headers[4]))
+    names = ["".join(str(v or "").split()) for v in headers[4][4:end]]
+    numbers = [str(int(v)) if str(v).isdigit() else "" for v in headers[3][4:end]]
+    result = {}
+    for col,(no,name) in enumerate(zip(numbers,names),4):
+        if not no.isdigit() or not name or names.count(name)!=1 or numbers.count(no)!=1:
+            continue
+        codes = [str(row[col]).strip() if row[col] is not None else "" for row in rows[5:]]
+        if all(code in rt.MONTHLY_BASE_SYMBOLS for code in codes):
+            result[no,name] = {d:rt.MONTHLY_BASE_SYMBOLS[v] for d,v in enumerate(codes,1)}
+    return result
+
+
 def read_schedule(people, path, year, month):
     import openpyxl
     import rest_time_automation as rt
@@ -267,6 +305,7 @@ def read_schedule(people, path, year, month):
             raise ValueError("Excel 年月不符")
         roster = next(sheet for sheet in wb if "輪休" in sheet.title)
         numbers, names = list(roster.iter_rows(min_row=4, max_row=5, values_only=True))
+        rotation = excel_rotation(content,year,month,wb)
         index = {}
         for p in people:
             ids = [str(int(a)) for a, n in zip(numbers, names)
@@ -275,6 +314,7 @@ def read_schedule(people, path, year, month):
                 p.warnings.append("Excel 輪休表姓名或番號無法唯一對應")
                 continue
             index[ids[0]] = p
+            p._excel_leave = rotation.get((ids[0],p.name))
             # Transient source evidence, excluded from the serialized person snapshot.
             p._rest_slots = {}
         for day in range(1, len(people[0].top)+1):
@@ -1304,58 +1344,78 @@ def calendar_days(text, year, month):
     return days if len(days)>=4 else []
 
 
-def overtime_base_rows(year, month, *, history_only=False):
-    """全隊共用同一份假表。換月後直接按年月讀取歷史紀錄區。"""
+def history_rows(year,month):
     import io
     import rest_time_automation as rt
 
-    period = (year, month)
-    current = list(csv.reader(io.StringIO(rt.download_monthly_base_csv())))
-    active = rt.monthly_base_source_month(current)
-    if history_only and period >= active:
-        return None, False
-    if period == active:
-        return current, False
-    if period > active:
-        raise ValueError("Google 輪休基準表尚未排到指定月份")
-    history = csv.reader(io.StringIO(rt.download_monthly_base_csv(rt.HISTORY_BASE_GID)))
-    return rt.history_month_rows(period, list(history)), True
+    rows = csv.reader(io.StringIO(rt.download_monthly_base_csv(rt.HISTORY_BASE_GID)))
+    return rt.history_month_rows((year,month),list(rows))
 
 
 def check_history_leave(people, year, month):
-    """歷史假表只核對整日假別，不覆寫實際勤務或推算小時假。"""
+    """Use definite whole-day attendance first, Excel for rotations, history for comparison."""
+    from app_core.overtime import hourly_kind
     import rest_time_automation as rt
 
-    try:
-        rows, _ = overtime_base_rows(year, month, history_only=True)
-    except (OSError, RuntimeError, ValueError, csv.Error):
-        for p in people:
-            p.warnings.append("歷史紀錄區未能核對，請檢查假表月份及完整性")
-        return
-    if rows is None:
-        return
-    symbols = set(rt.MONTHLY_BASE_SYMBOLS.values())
+    def label(code):
+        return {"":"上班","○":"輪休","⊙":"月輪休","△":"請假","補":"補休","公":"公假","喪":"喪假"}.get(code,code)
+
+    leave = set(rt.MONTHLY_BASE_SYMBOLS.values()) - {"","○","⊙"}
+    valid = []
     for p in people:
+        excel = getattr(p,"_excel_leave",None)
+        if not excel or len(excel)!=len(p.top):
+            p.warnings.append("Excel輪休基準表月份、姓名或假別無法核對")
+            continue
+        valid.append(p)
+        changed, labels = [], []
+        for day,expected in excel.items():
+            top = "".join(p.top[day-1].split()).replace("\ufe0f","")
+            lower = "".join(p.lower[day-1].split()).replace("\ufe0f","")
+            actual = top.removeprefix("連")
+            if re.fullmatch(r"(?:休\d+)+",actual):
+                actual = ""
+            elif not actual or actual not in leave|{"○","⊙"}:
+                continue  # Blank, mixed and hourly records have separate checks.
+            if lower in leave:
+                if lower!=actual:
+                    p.warnings.append(f"{day}日勤務登打錯誤：差勤為{label(lower)}，勤務為{label(actual)}")
+                elif expected!=lower:
+                    p.warnings.append(f"{day}日臨時請假：Excel {label(expected)}，差勤與勤務均為{label(lower)}")
+                continue
+            if lower:
+                if not re.fullmatch(r"(?:停\d+)+",lower) and not hourly_kind(top,lower):
+                    p.warnings.append(f"{day}日差勤待確認：差勤為分段或未確認紀錄")
+                continue
+            if expected in leave or actual in leave:
+                p.warnings.append(f"{day}日差勤待確認：原排{label(expected)}，未見整日差勤紀錄")
+                continue
+            if actual!=expected:
+                changed.append(str(day))
+                labels.append(label(expected))
+        if changed:
+            p.warnings.append("Excel輪休基準表與勤務系統整日假別不同："+"、".join(changed)
+                              +" 日（班表："+"、".join(labels)+"）")
+    if not valid:
+        return
+    try:
+        rows = history_rows(year,month)
+    except (OSError,RuntimeError,ValueError,csv.Error):
+        for p in valid:
+            p.warnings.append("歷史紀錄區未能核對，仍以 Excel 為準")
+        return
+    for p in valid:
         try:
-            plan = rt.monthly_plan_from_rows(rows, "", p.name)
-            if not p.name.strip() or len(p.top) != plan.days or len(plan.day_symbols) != plan.days:
+            plan = rt.monthly_plan_from_rows(rows,"",p.name)
+            if set(plan.day_symbols)!=set(p._excel_leave):
                 raise ValueError
-        except (ValueError, RuntimeError):
+        except (ValueError,RuntimeError):
             p.warnings.append("歷史紀錄區姓名或假別無法核對")
             continue
-        changed, labels = [], []
-        for day, expected in sorted(plan.day_symbols.items()):
-            actual = "".join(p.top[day-1].split()).replace("\ufe0f", "")
-            if re.fullmatch(r"(?:休\d+)+", actual):
-                actual = ""
-            elif not actual or actual not in symbols:
-                continue
-            if actual != expected:
-                changed.append(str(day))
-                labels.append({"": "上班", "○": "輪休", "⊙": "月輪休"}.get(expected,expected))
-        if changed:
-            p.warnings.append("歷史紀錄區與勤務系統整日假別不同：" + "、".join(changed)
-                              + " 日（班表：" + "、".join(labels) + "）")
+        for day,expected in p._excel_leave.items():
+            other = plan.day_symbols[day]
+            if other!=expected:
+                p.warnings.append(f"{day}日班表來源差異：Excel {label(expected)}，GSheet {label(other)}")
 
 
 def read_red_days(year, month):

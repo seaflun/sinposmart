@@ -292,20 +292,26 @@ class TestTeam(unittest.TestCase):
         sheet = book.active
         sheet.title = "輪休基準表"
         sheet["D2"],sheet["E2"],sheet["G2"] = 115,12,31
-        sheet.append(["番號","姓名","班表欄位"])
-        sheet.append([28,"甲","隊員"])
+        for col,values in enumerate((("番號",28),("姓名","甲"),("班表欄位","隊員")),37):
+            for row,value in enumerate(values,5):
+                sheet.cell(row,col).value = value
         for day in (26,27):
             sheet = book.create_sheet(f"{day}號")
             sheet["C5"] = "休息"
             for i in range(24):
                 sheet.cell(10+i,2).value = f"{(8+i)%24}-{(9+i)%24}"
                 sheet.cell(10+i,3).value = "28" if day==26 and i in (4,5) else "9"
-        buf = BytesIO()
-        book.save(buf)
+        sheet = book.active
+        sheet["C3"] = "115年12月份輪休基準表"
+        sheet["E4"],sheet["E5"] = 28,"甲"
+        for d in range(1,32):
+            sheet.cell(5+d,3).value = d
+        sheet["E32"] = "休"
         for case in ("swap","only26","only27","stale","conflict","excel","lost","wrong","other"):
             with self.subTest(case=case), TemporaryDirectory() as tmp, ExitStack() as stack:
-                history = "年,月,日,星期,甲\n"+"\n".join(
-                    f"115,12,{d},二,"+("休" if d==27 and case!="stale" else "") for d in range(1,32))
+                sheet["E32"] = None if case=="stale" else "休"
+                buf = BytesIO()
+                book.save(buf)
                 def item(day,top,target,before,hours):
                     return dict(no=28,name="甲",role="隊員",day=day,top=top,lower="",target=target,
                                 before=before,hours=hours,personId="a"*32)
@@ -346,7 +352,7 @@ class TestTeam(unittest.TestCase):
                         cells[e.duty_day] = "休2"
                 def stub(module,name,**kw):
                     return stack.enter_context(patch.object(module,name,**kw))
-                stub(rt,"download_monthly_base_csv",side_effect=["116年1月份\n,,28\n,,甲\n1,,休",history])
+                stub(rt,"download_monthly_base_csv",side_effect=AssertionError("不可使用 Google 登打"))
                 stub(team,"login")
                 stub(team,"background_driver",return_value=Mock(current_window_handle="main"))
                 stub(team,"page_rows",side_effect=lambda *_:{"甲":("隊員",list(cells.values()),[""]*31,15,30)})
@@ -389,12 +395,13 @@ class TestTeam(unittest.TestCase):
         saved = dict(people=[q.snapshot(old,12,q.defaults(115))],queried="before",rule={},redDays=[3])
         fresh = q.Person("甲","隊員",["休2","○","○"]+[""]*28,[""]*31,"28")
         fresh.details = {1:[["休息","12–14","2",""]],2:[["輪休","08–20","8",""]]}
+        fresh._excel_leave = {d:"○" if d==2 else "" for d in range(1,32)}
         task = dict(action="query",leader="甲",teamDays=[[28,"甲",1],[28,"甲",2]],month="115-12",
                     previous=saved,scheduleRefresh=True)
         calendar = [["115年12月份"],["","",""],["","","甲"]]+[
             [str(d),"","休" if d==2 else ""] for d in range(1,32)]
         with patch.object(q,"collect",return_value=[fresh]), patch.object(
-                overtime_browser,"overtime_base_rows",return_value=(calendar,True)):
+                overtime_browser,"history_rows",return_value=calendar):
             result = q.process(task,{"甲":("","")},None,lambda *_:b"x",lambda _:None,lambda:False)
             self.assertEqual(result["people"][0]["top"][:3],["休2","○","休2"])
             self.assertEqual(result["people"][0]["warnings"],["保留"])
@@ -810,58 +817,42 @@ class TestTeam(unittest.TestCase):
             self.assertEqual(insert.call_count, 2)
             self.assertEqual(team.saved_entries(db, 115, 12, "甲", 1), {})
 
-    def test_google_all_people_and_intern(self):
-        from tempfile import TemporaryDirectory
-        from openpyxl import Workbook
-        book = Workbook()
-        sheet = book.active
-        sheet.title = "輪休基準表"
-        sheet["D2"], sheet["E2"], sheet["G2"] = 115, 11, 30
-        sheet.append(["番號","姓名","班表欄位"])
-        sheet.append([2,"甲","A班"])
-        sheet.append([7,"乙","實習生"])
-        sheet.append([8,"丙","B班"])
-        text = "115年11月份\n,,2,7\n,,甲,乙\n" + "\n".join(
-            f"{d},," + ("月" if d==1 else "") + "," for d in range(1,31))
-        with TemporaryDirectory() as folder, patch.object(rt, "download_monthly_base_csv", return_value=text):
-            path = Path(folder)/"test.xlsx"
-            book.save(path)
-            plans, skipped = team.source(path,115,11,False)
-        self.assertEqual(len(plans), 1)
-        self.assertEqual(len(skipped), 2)
-        self.assertEqual(plans[0][3][1],"⊙")
-        self.assertEqual(len(plans[0][4]),29)
-
-    def test_initial_after_year_change_uses_history(self):
+    def test_excel_initial(self):
         from io import BytesIO
         from openpyxl import Workbook
         book = Workbook()
         sheet = book.active
         sheet.title = "輪休基準表"
-        sheet["D2"], sheet["E2"], sheet["G2"] = 115, 12, 31
-        sheet.append(["番號", "姓名", "班表欄位"])
-        sheet.append([2, "甲", "A班"])
-        sheet.append([8, "乙", "隊員"])
-        buf = BytesIO()
-        book.save(buf)
-        active = "116年1月份\n,,2,8\n,,甲,乙\n1,,月,月"
-        history = "年,月,日,星期,8,2\n,,,,乙,甲\n116,1,1,五,月,月\n" + "\n".join(
-            f"115,12,{day},二,休,公" for day in range(1, 32))
-        with patch.object(rt, "download_monthly_base_csv", side_effect=[active, history]) as fetch:
-            plans, skipped = team.source(buf.getvalue(), 115, 12, False)
-            self.assertEqual(fetch.call_count, 2)
-            fetch.assert_called_with(rt.HISTORY_BASE_GID)
-        self.assertEqual(skipped, [])
-        self.assertEqual([p[3][1] for p in plans], ["公", "○"])
-        single = history.replace("星期,8,2\n,,,,乙,甲", "星期,乙,甲")
-        for data in (single, history.replace("星期,8,2","星期,02,2")):
-            with patch.object(rt, "download_monthly_base_csv", side_effect=[active, data]):
-                self.assertEqual(team.source(buf.getvalue(),115,12,False), (plans, []))
-        for bad in (history.rsplit("\n", 1)[0], history + "\n115,12,1,二,休,公",
-                    single.replace("星期,乙,甲","星期,乙, 乙")):
-            with patch.object(rt, "download_monthly_base_csv", side_effect=[active, bad]):
-                with self.assertRaisesRegex(RuntimeError, "歷史紀錄區"):
-                    team.source(buf.getvalue(), 115, 12, False)
+        sheet["D2"],sheet["E2"],sheet["G2"] = 115,12,31
+        sheet["C3"] = "115年12月份輪休基準表"
+        sheet["E4"],sheet["E5"] = 28,"甲"
+        for d in range(1,32):
+            sheet.cell(5+d,3).value = d
+        sheet["E32"] = "休"
+        for col,values in enumerate((("番號",28,7),("姓名","甲","乙"),("班表欄位","隊員","實習生")),37):
+            for row,value in enumerate(values,5):
+                sheet.cell(row,col).value = value
+        def content():
+            buf = BytesIO()
+            book.save(buf)
+            return buf.getvalue()
+        def load():
+            return team.source(content(),115,12,False)
+        with patch.object(rt,"download_monthly_base_csv",side_effect=AssertionError):
+            plans,skipped = load()
+            self.assertEqual((len(plans),len(skipped)),(1,1))
+            self.assertEqual((plans[0][3][26],plans[0][3][27]),("","○"))
+            self.assertNotIn(27,plans[0][4])
+            self.assertEqual(team.cleanup_members(content(),115,12)[28,"甲"][27],"○")
+            plan = (28,"甲","隊員",{27:"○"},{27:[rt.build_entry(27,10,12,31)]})
+            pair = ("隊員",["休2"]*31,[""]*31)
+            row = rt.RestPopupRow(rt.build_entry(27,8,10,31),2,Mock())
+            self.assertEqual(team.compare(plan,pair,[row],{},"rest")[0],())
+            for cell,value in (("E32","未知"),("E32","=A1"),("F5","甲"),("E4",29),("C6",2),("C3","115年11月份")):
+                original = sheet[cell].value
+                sheet[cell] = value
+                self.assertFalse(load()[0],cell)
+                sheet[cell] = original
 
     def test_only_web_review_can_authorize_once(self):
         from qt_app.overtime_dialog import execute_one

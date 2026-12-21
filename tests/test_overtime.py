@@ -162,35 +162,55 @@ class TestOvertime(unittest.TestCase):
             result=q.process(task,{"甲":("test","test")},None,lambda *_:"book",lambda *_:None,lambda:False)
             self.assertEqual(result["people"][0]["approvals"],old["approvals"])
 
+    def test_whole_leave(self):
+        from unittest.mock import patch
+        from app_core import overtime_browser as ob
+        p = Person("甲","隊員",["補","休2","休2","補","○","休2","補8休12","休2","連△","公","補"],
+                   ["補","補","","公","","","補8","待核","△","公",""])
+        from app_core.overtime import rest_days
+        p.plan[1] = [12,13]
+        self.assertNotIn(1,rest_days(p,{"member":2,"officer":2})[2])
+        p._excel_leave = dict(enumerate(["","","補","補","","○","","○","","公",""],1))
+        with patch.object(ob,"history_rows",side_effect=OSError):
+            ob.check_history_leave([p],115,12)
+        self.assertIn("1日臨時請假：Excel 上班，差勤與勤務均為補休",p.warnings)
+        self.assertIn("2日勤務登打錯誤：差勤為補休，勤務為上班",p.warnings)
+        self.assertIn("3日差勤待確認：原排補休，未見整日差勤紀錄",p.warnings)
+        self.assertIn("4日勤務登打錯誤：差勤為公假，勤務為補休",p.warnings)
+        self.assertIn("Excel輪休基準表與勤務系統整日假別不同：5、6 日（班表：上班、輪休）",p.warnings)
+        self.assertFalse(any(w.startswith(("7日","10日")) for w in p.warnings))
+        for d in (8,11):
+            self.assertTrue(any(w.startswith(f"{d}日差勤待確認") for w in p.warnings))
+        self.assertTrue(any(w.startswith("9日臨時請假") for w in p.warnings))
+
     def test_history_check_keeps_actual_overtime(self):
         from unittest.mock import patch
         from qt_app.overtime_dialog import process
         import rest_time_automation as rt
-        active = "116年1月份\n,,2\n,,甲\n1,,月"
         history = "年,月,日,星期,2\n,,,,甲\n" + "\n".join(
             f"115,12,{d},二," + ("休" if d <= 3 else "") for d in range(1,32))
         task = dict(month="115-12", action="query", leader="乙", readCalendar=True)
         top = ["○", "⊙", "○□4", "休2", "補"] + ["休2"]*26
         def query(data, no="02"):
             person = Person("甲", "隊員", top.copy(), [""]*31, number=no)
+            person._excel_leave = {d:"○" if d in (2,3) else "" for d in range(1,32)}
             with patch("qt_app.overtime_dialog.collect", return_value=[person]), \
                     patch("app_core.overtime_browser.read_red_days", return_value=[6]), \
-                    patch.object(rt, "download_monthly_base_csv", side_effect=[active, data]):
+                    patch.object(rt, "download_monthly_base_csv", side_effect=[data]):
                 return process(task, {"乙": ("x","y")}, None, lambda *_:None, lambda _:None, lambda:False)
         result = query(history)
         self.assertEqual(result["redDays"], [6])
-        active = active.replace("116年1月份", "115年12月份")
-        self.assertFalse(any("歷史紀錄區" in w for w in query(AssertionError())["people"][0]["warnings"]))
-        active = active.replace("115年12月份", "116年1月份")
         p = result["people"][0]
         self.assertEqual(p["top"], top)
-        self.assertIn("歷史紀錄區與勤務系統整日假別不同：2、5 日（班表：輪休、上班）", p["warnings"])
+        self.assertIn("Excel輪休基準表與勤務系統整日假別不同：1、2 日（班表：上班、輪休）",p["warnings"])
+        self.assertIn("1日班表來源差異：Excel 上班，GSheet 輪休",p["warnings"])
         single = history.replace("星期,2\n,,,,甲", "星期,甲")
         for data in (history, single, history.replace("星期,2", "星期,")):
             self.assertEqual(query(data, "03")["people"][0]["warnings"], p["warnings"])
         for item in (query(single.replace("星期,甲","星期,甲,甲")), query(single.replace("星期,甲","星期,乙")),
                      query(single.replace(",休",",未知")), query(history.rsplit("\n",1)[0]), query(OSError())):
             self.assertIn("歷史紀錄區", " ".join(item["people"][0]["warnings"]))
+            self.assertIn(p["warnings"][1],item["people"][0]["warnings"])
             self.assertEqual(item["people"][0]["top"], top)
 
     def test_red_calendar(self):

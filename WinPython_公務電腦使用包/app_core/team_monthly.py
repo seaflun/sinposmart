@@ -10,7 +10,7 @@ from pathlib import Path
 
 import openpyxl
 import rest_time_automation as rt
-from app_core.overtime_browser import background_driver, overtime_base_rows
+from app_core.overtime_browser import background_driver, excel_rotation
 from duty_rehearsal import login
 
 
@@ -83,9 +83,7 @@ def source(path, year, month, correction):
         if rt.workbook_date_info(book) != (year, month, n):
             raise ValueError("Excel 年月或天數不符")
         members = roster(book)
-        google = None
-        if not correction:
-            google, historical = overtime_base_rows(year, month)
+        rotation = excel_rotation(content,year,month,book)
         names = Counter(name for _, name, _ in members)
         numbers = Counter(no for no, _, _ in members)
         plans, skipped = [], []
@@ -93,8 +91,11 @@ def source(path, year, month, correction):
             if kind not in ("幹部", "A班", "B班", "隊員") or names[name] != 1 or numbers[no] != 1:
                 skipped.append(f"{no} 番　非正式人員或名冊重複")
                 continue
+            symbols = rotation.get((str(no),name))
+            if not symbols:
+                skipped.append(f"{no} 番　Excel 輪休基準表日期、姓名或假別不符")
+                continue
             if correction:
-                symbols = dict.fromkeys(range(1, n+1), "")
                 slots = {}
                 for d in symbols:
                     if f"{d}號" in book.sheetnames:
@@ -103,15 +104,6 @@ def source(path, year, month, correction):
                             slots[d] = hours
                 rests = rt.group_rest_entries(slots, n)
             else:
-                try:
-                    plan = rt.monthly_plan_from_rows(google, "" if historical else str(no), name)
-                    if plan.days != n or len(plan.day_symbols) != n or (not historical and int(plan.actor_no) != no):
-                        raise ValueError
-                except (ValueError, RuntimeError):
-                    reason = "歷史紀錄區姓名或假別不符" if historical else "Google 姓名、番號或假別不符"
-                    skipped.append(f"{no} 番　{reason}")
-                    continue
-                symbols = plan.day_symbols
                 rests = [provisional(year, kind, d) for d, s in symbols.items() if not s]
             by_day = defaultdict(list)
             for entry in rests:
@@ -200,6 +192,8 @@ def compare(plan, pair, actual, saved, correction, protected=()):
     changes, conflicts = [], []
     for d, symbol in symbols.items():
         top, lower = compact(pair[1][d-1]), compact(pair[2][d-1])
+        if correction and symbol:
+            continue
         entries = tuple(rests.get(d, ()))
         prior = tuple(r.key for r in actual if r.entry.duty_day == d)
         blocked = d in protected or any("休0" in compact(v) for v in pair[1][:d-1]) and sum(
@@ -535,19 +529,15 @@ def save_schedule(driver,db,year,month,plan,review,pair,check):
     no,name,_,symbols,by_day = plan
     days = len(symbols)
     main = driver.current_window_handle
-    history,historical = overtime_base_rows(year,month,history_only=True)
-    if not historical or not pair or not review:
-        raise ValueError("無法核對歷史班表或勤務列")
-    base = rt.monthly_plan_from_rows(history,"",name)
-    if (base.roc_year,base.month,base.days)!=(year,month,days) or len(base.day_symbols)!=days:
-        raise ValueError("班表月份或日期不符")
+    if not pair or not review or days!=calendar.monthrange(year+1911,month)[1]:
+        raise ValueError("無法核對 Excel 輪休基準表或勤務列")
     role,top,lower = pair[:3]
     expected = dict(enumerate(top,1))
     edits,remove,insert = {},{},{}
     for item in review:
         d,target = item["day"],item["target"]
         if (item["no"]!=no or item["name"]!=name or not item.get("personId") or item["role"]!=role
-                or d in edits or target not in ("","○") or base.day_symbols[d]!=target
+                or d in edits or target not in ("","○") or symbols[d]!=target
                 or expected[d]!=item["top"] or lower[d] or item["lower"] or d not in by_day):
             raise ValueError("身分、班表或勤務已變動")
         slots = item["before"] if target else item["hours"]
@@ -706,7 +696,7 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 changes = tuple(c for c in changes if c.day in chosen and not chosen[c.day].get("changes") and pair[0]==chosen[c.day]["role"]
                                 and matches_review(c,chosen[c.day]))
                 for item in reviewed:
-                    if item.get("changes"):
+                    if item.get("changes") and not symbols[item["day"]]:
                         candidate = calendar_change(plan,pair,rows,item)
                         if candidate:
                             changes += (candidate,)
@@ -786,18 +776,20 @@ def without_rest(top):
 
 
 def cleanup_members(path, year, month):
-    book = openpyxl.load_workbook(io.BytesIO(path if isinstance(path, bytes) else path.read_bytes()), read_only=True, data_only=True, keep_links=False)
+    content = path if isinstance(path,bytes) else path.read_bytes()
+    book = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True, keep_links=False)
     try:
         if rt.workbook_date_info(book) != (year, month, calendar.monthrange(year+1911, month)[1]):
             raise ValueError
         members = roster(book)
+        rotation = excel_rotation(content,year,month,book)
     finally:
         book.close()
     names = Counter(name for _, name, _ in members)
     numbers = Counter(no for no, _, _ in members)
-    return [(no, name) for no, name, kind in members
+    return {(no,name):rotation[str(no),name] for no,name,kind in members if (str(no),name) in rotation
             if kind in ("幹部", "隊員", "A班", "B班") and names[name] == numbers[no] == 1
-            and re.fullmatch(r"[\u3400-\u9fffA-Za-z·・]{1,20}", name)]
+            and re.fullmatch(r"[\u3400-\u9fffA-Za-z·・]{1,20}", name)}
 
 
 def protected_rows(driver, day):
@@ -810,7 +802,7 @@ def candidate(no, name, pair, day, rows, other):
     role, top, lower = pair[:3]
     value = compact(top[day-1])
     if (not re.fullmatch(r"連?[○⊙](?:停[0-9]+)*休[0-9]+(?:停[0-9]+)*", value)
-            or "實習" in role):
+            or not re.fullmatch(r"(?:停\d+)*",compact(lower[day-1])) or "實習" in role):
         return None
     stops = [r[5] for r in other if r[1] == "停休"]
     if any(not h.isdigit() for h in stops) or sum(map(int, stops)) != sum(map(int, re.findall(r"停(\d+)", value))):
@@ -881,7 +873,7 @@ def run_cleanup(auth, path, year, month, approved, status, check, verified=None)
                     lines.append(f"{no} 番　姓名無法唯一比對")
                     continue
                 days = [i for i, cell in enumerate(pair[1], 1)
-                        if re.search("[○⊙]", cell) and re.search(r"休\s*\d", cell)]
+                        if members[no,name].get(i) in ("○","⊙") and members[no,name][i] in cell and re.search(r"休\s*\d", cell)]
                 if not days:
                     continue
                 status(f"核對 {no} 番休息與停休明細")
@@ -897,6 +889,10 @@ def run_cleanup(auth, path, year, month, approved, status, check, verified=None)
         for index, item in enumerate(approved):
             if isinstance(item,dict):
                 no, name, day = item["no"],item["name"],item["day"]
+                symbol = members.get((no,name),{}).get(day)
+                if symbol not in ("○","⊙") or symbol not in item["top"]:
+                    lines.append(f"{no} 番 {day} 日　Excel 未確認輪休，跳過")
+                    continue
                 status(f"核對 {no} 番 {day} 日輪休明細")
                 rt.select_base_month(driver, year, month, acknowledge_alerts=True)
                 pair = page_rows(driver,year,month).get(name)

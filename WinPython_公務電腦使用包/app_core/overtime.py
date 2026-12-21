@@ -115,6 +115,9 @@ def rest_days(p, rule):
     duty = rule["member"] if p.role == "隊員" else rule["officer"]
     gaps, capacity, notes = {}, {}, {}
     for d, cell in enumerate(p.top, 1):
+        whole = cell.strip().removeprefix("連").replace("\ufe0f","")
+        if whole in ("補","△","公","消","喪","❤") and whole==p.lower[d-1].strip().replace("\ufe0f",""):
+            continue
         if rotation_rest_error(cell):
             notes[d] = "登打錯誤：輪休日不可登記休息，不列入遞補"
             continue

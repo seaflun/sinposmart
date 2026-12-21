@@ -403,6 +403,8 @@ def process(task, auth, root, workbook, progress, cancelled):
                 if day in before.notices and json.dumps(fresh.details.get(day))==json.dumps(before.details.get(day)):
                     fresh.notices[day] = before.notices[day]
         people = list(old["people"])
+        from app_core.overtime_browser import check_history_leave
+        check_history_leave([fresh],year,month)
         people[index] = snapshot(fresh,month,rule)
         if refresh:
             if cancelled() or not approved_refresh(task,before):
@@ -470,10 +472,12 @@ def process(task, auth, root, workbook, progress, cancelled):
                 from app_core.overtime_browser import check_history_leave
                 targets = [p for p in people if p.name in selected]
                 for p in targets:
-                    p.warnings = [w for w in p.warnings if not w.startswith("歷史紀錄區與勤務系統整日假別不同：")]
+                    p._excel_leave = getattr(fresh[str(p.number),p.name],"_excel_leave",None)
+                    if not p._excel_leave:
+                        raise ValueError("invalid")
+                    p.warnings = [w for w in p.warnings if not w.startswith(("歷史紀錄區","Excel輪休基準表"))
+                                  and not re.match(r"\d+日(?:班表來源差異|臨時請假|勤務登打錯誤|差勤待確認)：",w)]
                 check_history_leave(targets,year,month)
-                if any(w.startswith(("歷史紀錄區未能","歷史紀錄區姓名")) for p in targets for w in p.warnings):
-                    raise ValueError("invalid")
             progress(("finish",0,0,""))
             return dict(old,month=task["month"],queried=queried,rule=rule,
                         people=[snapshot(p,month,rule) for p in people])
@@ -1092,7 +1096,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.21.0959"
+WORKER_VERSION = "2026.12.21.1241"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
