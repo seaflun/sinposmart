@@ -184,7 +184,33 @@ def saved_entries(db, year, month, name, n):
     return saved
 
 
-def compare(plan, pair, actual, saved, correction, protected=()):
+def verified_zero_days(plan,pair,rows,item):
+    """Release only the exact prior zero days proved by the selected review and live rows."""
+    verified=set()
+    for proof in item.get("settled",[]):
+        missed,paid=proof["missed"],proof["paid"]
+        start,end=missed[0],paid[0]
+        if (not 1<=start<end<item["day"] or missed[2]!="missed" or paid[2]!="paid"
+                or not missed[5] or missed[3:]!=paid[3:] or len(missed[1])!=len(paid[1])):
+            continue
+        for d,hours,expected in ((start,[],sorted(missed[1])),(end,proof["hours"],proof["hours"])):
+            entries=plan[4].get(d,())
+            original=sorted(h for e in entries for h in range(rt.duty_relative_hour(e.start_hour),
+                            rt.duty_relative_hour(e.start_hour)+e.hours))
+            live=[r.key for r in rows if r.entry.duty_day==d]
+            slots=sorted(h for e,_,_ in live for h in range(rt.duty_relative_hour(e.start_hour),
+                         rt.duty_relative_hour(e.start_hour)+e.hours))
+            if (not expected or original!=expected or slots!=hours or not live or plan[3].get(d)
+                    or any(not valid or e.hours!=n for e,n,valid in live)
+                    or compact(pair[1][d-1])!=f"休{len(hours)}" or compact(pair[2][d-1])
+                    or not set(paid[1])<=set(proof["hours"])):
+                break
+        else:
+            verified.add(start)
+    return verified
+
+
+def compare(plan, pair, actual, saved, correction, protected=(), *, review=()):
     no, name, kind, symbols, rests = plan
     if not pair or (pair[0] not in ("分隊長","副分隊長","小隊長","副小隊長")
                     if kind == "幹部" else pair[0] != "隊員"):
@@ -196,11 +222,14 @@ def compare(plan, pair, actual, saved, correction, protected=()):
             continue
         entries = tuple(rests.get(d, ()))
         prior = tuple(r.key for r in actual if r.entry.duty_day == d)
-        blocked = d in protected or any("休0" in compact(v) for v in pair[1][:d-1]) and sum(
-            e.hours for e in entries)>2
+        zeros={i for i,v in enumerate(pair[1][:d-1],1) if "休0" in compact(v)}
+        if correction=="rest" and zeros:
+            item=next((r for r in review if r["day"]==d),{})
+            zeros-=verified_zero_days(plan,pair,actual,item)
+        blocked = d in protected or bool(zeros) and sum(e.hours for e in entries)>2
         if (correction=="rest" and top=="休4" and not lower and not blocked and len(entries)==1
                 and entries[0].hours==2 and len(prior)==1 and prior[0][1:]==(4,True)
-                and prior[0][0].hours==4 and not any("休0" in compact(v) for v in pair[1][:d-1])):
+                and prior[0][0].hours==4 and not zeros):
             action = "shorten"
         elif correction=="manual" or (correction=="rest" and not saved.get(d)):
             action = manual_action(top, lower, entries, prior, saved.get(d), blocked)
@@ -372,6 +401,10 @@ def save_person(driver, db, year, month, plan, changes, check, *, direct=False, 
         return
     check()
     current = page_rows(driver, year, month)[name]
+    if direct and review and any(i.get("byName") or i.get("settled") for i in review):
+        if not current or any(current[0]!=i["role"] or compact(current[1][i["day"]-1])!=i["top"]
+                              or compact(current[2][i["day"]-1])!=i["lower"] for i in review):
+            raise ValueError("送出前勤務或假別已變動")
     if any(c.action in ("shorten","calendar") for c in rest):
         if not direct or not review or not month_safe(review,current,year,month):
             raise ValueError("校正後月休息時數不足或已變更")
@@ -385,6 +418,12 @@ def save_person(driver, db, year, month, plan, changes, check, *, direct=False, 
     if any((compact(current[1][c.day-1]), compact(current[2][c.day-1])) != (c.top, c.lower) for c in rest):
         raise ValueError("休息來源變更")
     rows = popup(driver, name, year, month)
+    if direct and review:
+        for item in review:
+            if item.get("settled"):
+                prior={d for d,v in enumerate(current[1][:item["day"]-1],1) if "休0" in compact(v)}
+                if prior!=verified_zero_days(plan,current,rows,item):
+                    raise ValueError("補回紀錄已變動")
     expected = rt.rest_row_counts(rows)
     for c in rest:
         check()
@@ -485,6 +524,13 @@ def save_reviewed_rest(driver, db, year, month, plan, changes, check, review, ro
     name = plan[1]
 
     def verify_identity():
+        if any(i.get("byName") for i in review):
+            if not pair or any(not i.get("byName") or i.get("personId") or i["name"]!=name
+                               or i["no"]!=plan[0] or i["role"]!=pair[0] for i in review):
+                raise ValueError("勤務姓名、番號或職稱不符")
+            link=rt.find_person_link(driver,"",target_name=name,strict_target_name=True)
+            if compact(link.name)!=name or not re.fullmatch(r"[0-9]{1,32}",str(link.staff_no)):
+                raise ValueError("勤務人員連結無法核對")
         if check_duty and any(item.get("role")=="分隊長" for item in review):
             link = rt.find_person_link(driver,"",target_name=name,strict_target_name=True)
             if pair[0]!="分隊長" or not all(check_duty(item,link.staff_no) for item in review):
@@ -689,9 +735,9 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 rt.close_current_popup(driver, main)
             saved = saved_entries(db, year, month, name, len(symbols))
             blocked = (protected or {}).get(name,[])
-            changes, line = compare(plan, pair, rows, saved, correction, blocked)
+            reviewed=approved[no,name] if correction=="rest" and approved is not None else ()
+            changes, line = compare(plan, pair, rows, saved, correction, blocked, review=reviewed)
             if correction=="rest" and approved is not None:
-                reviewed = approved[no,name]
                 chosen = {item["day"]:item for item in reviewed}
                 changes = tuple(c for c in changes if c.day in chosen and not chosen[c.day].get("changes") and pair[0]==chosen[c.day]["role"]
                                 and matches_review(c,chosen[c.day]))

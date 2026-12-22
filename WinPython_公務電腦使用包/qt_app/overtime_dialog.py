@@ -248,6 +248,14 @@ def bind_task(task, directory):
         if not same_person(person,person["name"],person["number"],directory):
             raise ValueError("identity")
     for no,name,_ in task.get("teamDays",[]):
+        if (task.get("action")=="query" and not task.get("scheduleRefresh")
+                and name in task.get("restNames",[]) and not directory.get(name)):
+            candidates=[p for p in people if p["name"]==name]
+            if (len(candidates)!=1 or candidates[0].get("personId")!="" or str(candidates[0]["number"])!=str(no)
+                    or not candidates[0].get("historyCodes")
+                    or len(candidates[0]["historyCodes"])!=len(candidates[0]["top"])):
+                raise ValueError("identity")
+            continue
         matches = [p for p in people if p["name"]==name and p.get("personId")]
         if len(matches)!=1:
             raise ValueError("identity")
@@ -257,6 +265,11 @@ def bind_task(task, directory):
             raise ValueError("identity")
     for item in task.get("review",[]):
         known = directory.get(item["name"])
+        if item.get("byName"):
+            if (known or item.get("personId") or task["action"]!="confirm" or task.get("mode")!="rest"
+                    or not item["name"].strip() or item.get("role")=="分隊長"):
+                raise ValueError("identity")
+            continue
         if (not known and task["action"]=="confirm" and task.get("mode")=="rest"
                 and item.get("role")=="分隊長" and re.fullmatch("[a-p]{32}",item.get("personId") or "")):
             # The duty-only ID is verified against the live duty row before any edit.
@@ -463,7 +476,9 @@ def process(task, auth, root, workbook, progress, cancelled):
                      for raw,p in zip(old["people"],people)}
             fresh = {(str(p.number),p.name):p for p in refreshed}
             for no,name,day in task["teamDays"]:
-                key = (directory.get(name) if directory is not None else str(no)),name
+                key = (directory.get(name,"") if directory is not None else str(no)),name
+                if name in task.get("restNames",[]) and sum(p.name==name for p in refreshed)!=1:
+                    raise ValueError("identity")
                 if (str(no),name) not in fresh or key not in prior:
                     raise ValueError("invalid")
                 p, current = prior[key],fresh[str(no),name]
@@ -773,6 +788,9 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
             raise ValueError("book")
         if not direct and not preview and digest != prior[2]:
             raise ValueError("book")
+        if direct and any(i.get("settled") or i.get("byName") for i in task["review"]):
+            if task["mode"]!="rest" or not task.get("restSheet") or "_staff" not in task:
+                raise ValueError("identity")
         if direct and (task.get("restSheet") or any(i.get("changes") for i in task["review"])):
             from app_core.overtime_browser import read_changes, read_schedule
             progress("重新核對休息異動表")
@@ -788,6 +806,18 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                     raise ValueError("restSheet")
                 if p.warnings or [r for r in p.rest_changes if r[0]==item["day"]]!=item.get("changes",[]):
                     raise ValueError("restSheet")
+                for proof in item.get("settled",[]):
+                    missed,paid=proof["missed"],proof["paid"]
+                    if ([r for r in p.rest_changes if r[0]==missed[0]]!=[missed]
+                            or [r for r in p.rest_changes if r[0]==paid[0]]!=[paid]
+                            or not any(tuple(r)==(missed[0],len(missed[1]),missed[3],paid[0]) for r in p.rest_sheet)):
+                        raise ValueError("restSheet")
+            named={i["name"] for i in task["review"] if i.get("byName")}
+            if named:
+                from app_core.overtime_browser import check_history_leave
+                check_history_leave([members[name] for name in named],year,month)
+                if any(len(getattr(members[name],"_history",{}))!=days for name in named):
+                    raise ValueError("identity")
             progress("已核對 Excel 與休息異動表")
         if not path:
             text = "找不到當月 Excel 名冊，未執行。"
@@ -1120,7 +1150,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.21.2201"
+WORKER_VERSION = "2026.12.22.0836"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

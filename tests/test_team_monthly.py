@@ -10,6 +10,20 @@ import rest_time_automation as rt
 
 
 class TestTeam(unittest.TestCase):
+    def test_rest_preview_rechecks_paid(self):
+        missed=[1,[30,31],"missed","火警","2026-12-02","2026-12-09"]
+        paid=[9,[26,27],"paid","火警",*missed[4:]]
+        proof=[dict(missed=missed,paid=paid,hours=[24,25,26,27])]
+        plan=(4,"甲","幹部",{1:"",9:"",23:""},{1:[rt.RestEntry(1,2,6,2,8)],9:[rt.RestEntry(9,10,0,10,4)],23:[rt.RestEntry(23,23,11,23,15)]})
+        pair=("小隊長",["休0"]+["○"]*7+["休4"]+["○"]*13+["休2"],[""]*23)
+        rows=[rt.RestPopupRow(rt.RestEntry(1,2,6,2,6),0,None),rt.RestPopupRow(plan[4][9][0],4,None),
+              rt.RestPopupRow(rt.RestEntry(23,23,8,23,10),2,None)]
+        review=[dict(day=23,settled=proof)]
+        self.assertFalse(team.compare(plan,pair,rows,{},"rest")[0])
+        self.assertEqual([c.day for c in team.compare(plan,pair,rows,{},"rest",review=review)[0]],[23])
+        self.assertFalse(team.compare(plan,pair,rows[1:],{},"rest",review=review)[0])
+        self.assertFalse(team.compare(plan,pair,rows[::2],{},"rest",review=review)[0])
+
     def test_rest_timeout_confirms_full_popup_without_resubmission(self):
         from contextlib import ExitStack
         old = rt.RestPopupRow(rt.RestEntry(21,21,8,21,10),2,None)
@@ -32,6 +46,32 @@ class TestTeam(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         team.save_reviewed_rest(*args)
                 save.assert_called_once()
+
+    def test_rest_preview_name_is_not_login(self):
+        from qt_app import overtime_dialog as q
+        item=dict(day=25,name="乙",role="隊員",no=20,byName=True)
+        task=dict(action="confirm",mode="rest",review=[item])
+        q.bind_task(task,{})
+        for other,accounts in ((dict(task,mode="schedule"),{}),(task,{"乙":"a"*32})):
+            with self.assertRaises(ValueError):
+                q.bind_task(other,accounts)
+        member=dict(name="乙",personId="",number="20",historyCodes={str(i):"" for i in range(1,32)},top=[""]*31)
+        refresh=dict(action="query",restNames=["乙"],teamDays=[[20,"乙",25]],previous=dict(people=[member]))
+        q.bind_task(refresh,{})
+        for other in (dict(refresh,restNames=[]),dict(refresh,teamDays=[[21,"乙",25]]),
+                      dict(refresh,previous=dict(people=[member,member])),dict(action="verify",index=0,previous=refresh["previous"])):
+            with self.assertRaises(ValueError):
+                q.bind_task(other,{})
+        args=(Mock(),Mock(),115,12,(20,"乙","隊員",{},{}),(),lambda:None,[item],[],"main",("隊員",[],[]))
+        with patch.object(rt,"find_person_link") as lookup,patch.object(team,"save_person") as save:
+            for link in (rt.PersonLink("甲","123",0),rt.PersonLink("乙","",0)):
+                lookup.return_value=link
+                with self.assertRaises(ValueError):
+                    team.save_reviewed_rest(*args)
+            save.assert_not_called()
+            lookup.return_value=rt.PersonLink("乙","123",0)
+            self.assertFalse(team.save_reviewed_rest(*args))
+            save.assert_called_once()
 
     def test_duty_only_captain_requires_live_match_before_saving(self):
         from qt_app import overtime_dialog as q
