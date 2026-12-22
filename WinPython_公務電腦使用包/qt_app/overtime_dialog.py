@@ -47,13 +47,18 @@ def restore_person(raw):
 
 
 def stop_checks(p):
-    """A matching summary row alone cannot establish a personal approval."""
+    """Resolve uniform usage from statistics and matching duty detail before personal lookup."""
     days = pending_days(p)
     if p.role != "分隊長":
         for d,rows in p.stats.items():
             approved = p.approvals.get(d,[])
             paid = sum(a[0] for a in approved if a[1]=="超勤加班費")
-            if not approved or len(rows)!=1 or tuple(rows[0])!=(sum(a[0] for a in approved),paid):
+            detail = [str(h) for kind,_,h,_ in p.details.get(d,[]) if kind=="停休"]
+            if not approved:
+                # pending_days already checks the two rows, detail total and paid allocation.
+                if not detail or any(not h.isdigit() or int(h)<=0 for h in detail):
+                    days.add(d)
+            elif len(rows)!=1 or tuple(rows[0])!=(sum(a[0] for a in approved),paid):
                 days.add(d)
     return days
 
@@ -612,8 +617,19 @@ def process(task, auth, root, workbook, progress, cancelled):
             if automatic:
                 days = stops & stop_checks(p)
             else:
-                days = stops if force else pending_days(p) | {
+                days = stops if action=="verify" else stop_checks(p) | {
                     d for d in stops if d in p.approvals and attendance_due(p,"approvals",d,today)}
+            if days:
+                prior = next((raw for raw in old.get("people",[]) if raw.get("manualStops")
+                              and same_person(raw,p.name,p.number,directory) and raw["name"]==p.name),None)
+                if prior:
+                    before = restore_person(prior)
+                    for d in prior["manualStops"]:
+                        if (d in days and not p.stats.get(d) and not p.approvals.get(d)
+                                and before.top[d-1]==p.top[d-1] and before.lower[d-1]==p.lower[d-1]
+                                and [list(r[:3]) for r in before.details.get(d,[]) if r[0]=="停休"]==
+                                    [list(r[:3]) for r in p.details.get(d,[]) if r[0]=="停休"]):
+                            days.discard(d)
             leave = {d:row for d,row in enumerate(p.lower,1)
                      if "公" in row and (force or attendance_due(p,"public_leave",d,today))}
             for d,(top,low) in enumerate(zip(p.top,p.lower),1):
@@ -1150,7 +1166,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.22.0836"
+WORKER_VERSION = "2026.12.22.2135"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

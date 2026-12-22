@@ -1176,6 +1176,44 @@ class TestOvertime(unittest.TestCase):
         with self.assertRaises(ValueError):
             process(task,None,"",None,None,lambda:False)
 
+    def test_manual_stop_skips_personal_but_rechecks_changed_statistics(self):
+        from qt_app.overtime_dialog import process, snapshot
+        from unittest.mock import patch
+        import json
+        p=Person("甲","隊員",["○停1"],["停1"],"16",details={1:[("停休","08–09","1","出勤")]})
+        raw=dict(snapshot(p,11,defaults(115)),manualStops=[1],personId="a"*32)
+        task=dict(month="115-11",action="query",leader="乙",_staff={"甲":"a"*32},
+                  previous={"people":[json.loads(json.dumps(raw))]})
+        with patch("qt_app.overtime_dialog.collect",return_value=[p]), \
+                patch("qt_app.overtime_dialog.personal",return_value={}) as lookup:
+            def run():
+                return process(task,{"乙":("x","y")},None,lambda y,m:None,None,lambda:False)
+            run()
+            lookup.assert_not_called()
+            p.stats={1:[(1,1)]}
+            self.assertEqual(run()["people"][0]["pending"],[])
+            lookup.assert_not_called()
+            p.stats={}
+            p.details[1]=[("停休","09–10","1","出勤")]
+            run()
+            lookup.assert_called_once()
+
+    def test_stop_summary_precedes_personal_query(self):
+        from qt_app.overtime_dialog import process, stop_checks
+        from unittest.mock import patch
+        for number in ("9","13","16","27","28"):
+            p = Person("甲","隊員",["○停1"]*5,["停1"]*5,number,
+                       stats={1:[(1,1)],2:[(1,0)],4:[(1,1)],5:[(1,1),(1,0)]},
+                       details={d:[("停休","08–09","2" if d==4 else "1","出勤")] for d in range(1,6)})
+            self.assertEqual(stop_checks(p),{3,4,5})
+            task = dict(month="115-11",action="query",leader="乙")
+            with patch("qt_app.overtime_dialog.collect",return_value=[p]), \
+                    patch("qt_app.overtime_dialog.personal",return_value={}) as lookup:
+                process(task,{"乙":("x","y")},None,lambda y,m:None,None,lambda:False)
+                self.assertEqual(lookup.call_args.args[4],{3,4,5})
+            p.approvals[1]=[(1,"補休","08–09","出勤")]
+            self.assertIn(1,stop_checks(p))
+
     def test_query_checks_one_person_once_and_never_switches_leaders(self):
         from unittest.mock import patch
         from qt_app.overtime_dialog import process
@@ -1190,8 +1228,8 @@ class TestOvertime(unittest.TestCase):
                 process(task,{"丙":("x","y")},*args)
             fetch.assert_not_called()
             out=process(task,{"乙":("x","y")},*args)
-            self.assertEqual(lookup.call_args.args[4],{1,2,4})
-            # Day 3 has a consistent statistic but still lacks a personal approval.
+            self.assertEqual(lookup.call_args.args[4],{1,2,3,4})
+            # Day 3 has a statistic but lacks the matching duty detail.
             self.assertEqual(out["people"][0]["pending"],[2,3,4])
             person.warnings.append("統計查詢未確認")
             process(task,{"乙":("x","y")},*args)
