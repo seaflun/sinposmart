@@ -289,17 +289,6 @@ def attendance_today():
     return datetime.now(timezone(timedelta(hours=8))).date()
 
 
-def attendance_due(p,field,day,today):
-    if not getattr(p,field).get(day):
-        return True
-    try:
-        checked = date.fromisoformat(p.attendance_checked[f"{field}:{day}"])
-    except (KeyError,ValueError,TypeError):
-        return True
-    age = (today-checked).days
-    return age<0 or age>=7 or (age>0 and today.day in (1,calendar.monthrange(today.year,today.month)[1]))
-
-
 def reuse_attendance(before,fresh):
     """Keep only the same person's unchanged daily entries. Rest edits are independent."""
     def leave(p,d):
@@ -307,11 +296,18 @@ def reuse_attendance(before,fresh):
     def stop(p,d):
         detail = [tuple(row) for row in p.details.get(d,[]) if row and row[0]=="停休"]
         return (tuple(tuple(r) for r in p.stats.get(d,[])),detail)
+    def spans(p,d):
+        # Rest corrections and reason edits do not change the approved leave.
+        return sorted(tuple(map(str,r[:3])) for r in p.details.get(d,[])
+                      if r and r[0] not in ("休息","停休","輪休","月輪休"))
     for field in ("public_leave","hourly_leave","approvals"):
         for d,value in getattr(before,field).items():
             if not 1<=d<=min(len(fresh.top),len(before.top)) or leave(before,d)!=leave(fresh,d):
                 continue
-            if field=="approvals" and stop(before,d)!=stop(fresh,d):
+            if field=="approvals":
+                if stop(before,d)!=stop(fresh,d):
+                    continue
+            elif spans(before,d)!=spans(fresh,d):
                 continue
             getattr(fresh,field)[d]=value
             key=f"{field}:{d}"
@@ -594,7 +590,7 @@ def process(task, auth, root, workbook, progress, cancelled):
         statistics = []
         automatic = task["action"]=="missing" and not force
         for p in targets:
-            if p.role=="分隊長":
+            if task["action"]=="query" or p.role=="分隊長":
                 continue
             if directory is not None:
                 stored = next((x for x in old.get("people",[]) if x["name"]==p.name),None)
@@ -617,8 +613,7 @@ def process(task, auth, root, workbook, progress, cancelled):
             if automatic:
                 days = stops & stop_checks(p)
             else:
-                days = stops if action=="verify" else stop_checks(p) | {
-                    d for d in stops if d in p.approvals and attendance_due(p,"approvals",d,today)}
+                days = stops if action=="verify" else stop_checks(p)
             if days:
                 prior = next((raw for raw in old.get("people",[]) if raw.get("manualStops")
                               and same_person(raw,p.name,p.number,directory) and raw["name"]==p.name),None)
@@ -631,14 +626,11 @@ def process(task, auth, root, workbook, progress, cancelled):
                                     [list(r[:3]) for r in p.details.get(d,[]) if r[0]=="停休"]):
                             days.discard(d)
             leave = {d:row for d,row in enumerate(p.lower,1)
-                     if "公" in row and (force or attendance_due(p,"public_leave",d,today))}
+                     if "公" in row and (force or not p.public_leave.get(d))}
             for d,(top,low) in enumerate(zip(p.top,p.lower),1):
                 kind = hourly_kind(top,low)
-                if kind and "公" not in low and (force or attendance_due(p,"hourly_leave",d,today)):
+                if kind and "公" not in low and (force or not p.hourly_leave.get(d)):
                     leave[d] = kind
-            if days and task["action"] == "query" and any(w.startswith("統計查詢未確認") for w in p.warnings):
-                p.warnings.append("統計來源未確認，暫停自動補查，請重查全隊或手動補查")
-                days = set()
             if days or leave:
                 checks.append((p,days,leave))
         for index,(p,days,leave) in enumerate(checks):
@@ -649,10 +641,7 @@ def process(task, auth, root, workbook, progress, cancelled):
             p.warnings = [s for s in p.warnings if not s.startswith(("本人補查","沿用上次本人單","公假時段待核","公假核准區間","小時假未見"))]
             requested = [("approvals",d) for d in days]+[
                 ("hourly_leave" if kind in ("補","△") else "public_leave",d) for d,kind in leave.items()]
-            for field,d in requested:
-                p.attendance_checked.pop(f"{field}:{d}",None)
-                if not (automatic and field=="approvals"):
-                    getattr(p,field).pop(d,None)
+            # Do not invalidate a verified record before the portal actually responds.
             try:
                 # Include previously verified neighbours when checking a multi-day application.
                 periods = {}
@@ -671,32 +660,32 @@ def process(task, auth, root, workbook, progress, cancelled):
                 notice_reasons[p.name] = {day:title for day,title in options.get("reasons",{}).items()
                                           if day in leave and day in periods}
                 for field,d in requested:
+                    p.attendance_checked.pop(f"{field}:{d}",None)
+                    if not (automatic and field=="approvals"):
+                        getattr(p,field).pop(d,None)
                     value = (results if field=="approvals" else periods).get(d)
                     if value:
                         getattr(p,field)[d] = value
                         if field!="approvals" or d not in stop_checks(p):
                             p.attendance_checked[f"{field}:{d}"] = today.isoformat()
-                absent_hours = [str(d) for d,k in leave.items() if k in ("補","△") and d not in p.hourly_leave]
-                if absent_hours and not any(s.startswith("小時假未見") for s in sources):
-                    p.warnings.append("小時假未見相符核准時段："+"、".join(absent_hours)+" 日")
-                leave = {d:k for d,k in leave.items() if k not in ("補","△")}
-                absent = sorted(leave.keys() - p.public_leave.keys())
-                p.warnings.extend(s for s in sources if absent or "每日時數" in s or s.startswith("小時假未見"))
-                if absent:
-                    p.warnings.append("公假時段待核：" + "、".join(map(str,absent)) + " 日")
+                absent = any(k not in ("補","△") and d not in p.public_leave for d,k in leave.items())
+                p.warnings.extend(s for s in sources
+                                  if (absent or "每日時數" in s or s.startswith("小時假未見"))
+                                  and not s.endswith("（未見當日核准紀錄）"))
                 missing = days.difference(results)
                 if missing:
                     p.warnings.append("本人補查未見核准列 " + "、".join(map(str,sorted(missing))) + " 日")
             except InterruptedError:
                 raise
             except Exception as exc:
-                from app_core.overtime_browser import PortalError
-                if action=="verify":
-                    from app_core.overtime_browser import LoginFailure
+                from app_core.overtime_browser import LoginFailure, PortalError
+                retained = isinstance(exc,LoginFailure) and all(getattr(p,field).get(d) for field,d in requested)
+                if action=="verify" and not retained:
                     if isinstance(exc,LoginFailure):
                         raise
                     raise ValueError("attendance") from None
-                p.warnings.append("本人補查：" + (str(exc) if isinstance(exc, PortalError) else "背景查詢未完成"))
+                prefix = "本人補查未完成，沿用已查證紀錄：" if retained else "本人補查："
+                p.warnings.append(prefix + (str(exc) if isinstance(exc, PortalError) else "背景查詢未完成"))
     if cancelled():
         raise InterruptedError
     if action in ("missing","verify"):
@@ -1166,7 +1155,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.22.2135"
+WORKER_VERSION = "2026.12.23.1231"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

@@ -1886,8 +1886,12 @@ def check_notices(people, year, month, progress, cancelled, reasons=None):
         if not groups:
             # Travel may fall on the preceding duty date with no training entry of its own.
             next_reasons = {e[3].strip() for e in p.details.get(day+1,[]) if "公假" in e[0]}
-            if len(next_reasons)==1 and any(t.startswith("翌日 ") or t.endswith("-翌日 08")
-                                            for t in p.public_leave.get(day,[])):
+            periods=p.public_leave.get(day,[])
+            possible_travel=(not periods and re.fullmatch(r"公(?:[1-9]|1\d|2[0-3])",p.lower[day-1].strip())
+                             and not re.search("[公□●]",p.top[day-1])
+                             and not (reasons or {}).get(p.name,{}).get(day))
+            if len(next_reasons)==1 and (possible_travel or any(
+                    t.startswith("翌日 ") or t.endswith("-翌日 08") for t in periods)):
                 match = notice_match(rows,year,month,day+1,next_reasons.pop(),[])
                 if match.get("source"):
                     match["state"] = "路程待確認"

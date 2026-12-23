@@ -86,21 +86,20 @@ def departure(p, d):
     label = "補" if kind=="補" else "[△請]"
     if not re.fullmatch(fr"(?:{label}\d*\s*)+", lower.strip()):
         return "小時假假別待核"
-    if not p.hourly_leave.get(d):
-        return "小時假核准時段待核"
     amounts = [int(h) for h in re.findall(r"\d+",lower)]
     if amounts and sum(amounts)!=n:
         return "小時假差勤時數不符"
-    durations = []
-    cursor = start
-    for span in p.hourly_leave[d]:
-        pair = re.fullmatch(r"(\d\d)-(\d\d)",span)
-        if not pair or int(pair[1])!=cursor%24:
+    if p.hourly_leave.get(d):
+        durations = []
+        cursor = start
+        for span in p.hourly_leave[d]:
+            pair = re.fullmatch(r"(\d\d)-(\d\d)",span)
+            if not pair or int(pair[1])!=cursor%24:
+                return "小時假核准時段不符"
+            durations.append((int(pair[2])-cursor)%24)
+            cursor += durations[-1]
+        if cursor!=end or (len(amounts)>1 and sorted(amounts)!=sorted(durations)):
             return "小時假核准時段不符"
-        durations.append((int(pair[2])-cursor)%24)
-        cursor += durations[-1]
-    if cursor!=end or (len(amounts)>1 and sorted(amounts)!=sorted(durations)):
-        return "小時假核准時段不符"
     details = [(k,t.replace("–","-").replace(":00",""),str(h)) for k,t,h,*_ in p.details.get(d,[])]
     need = [("補休" if kind=="補" else "請休",f"{start%24:02}-{end%24:02}",str(n)),
             ("休息",f"{end%24:02}-08",str(rest))]

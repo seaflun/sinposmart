@@ -328,7 +328,7 @@ class TestOvertime(unittest.TestCase):
             p=Person("甲","隊員",[code+"8\n休12"],[low],number=no,
                      details={1:[(kind,"12–20","8",""),("休息","20–08","12","")]},
                      duty_slots={1:[8,9,10,11]})
-            self.assertIn("待核",departure(p,1))
+            self.assertEqual("",departure(p,1))
             spans=["12:00~17:00","17:00~20:00"] if no=="27" else ["12:00~20:00"]
             rows=[[str(i),"新坡分隊","甲",kind,"","2026-12-01 "+v,"核准",""] for i,v in enumerate(spans)]
             rows.append(["x","新坡分隊","乙",kind,"","2026-12-01 12:00~20:00","核准",""])
@@ -556,6 +556,17 @@ class TestOvertime(unittest.TestCase):
         self.assertNotIn(7,query(course,wanted | {8:"公11"}))
         self.assertNotIn(7,query(course,wanted | {6:"公2"}))
 
+    def test_travel_without_personal_time_keeps_notice_for_review(self):
+        from app_core import overtime_browser as browser
+        from unittest.mock import patch
+        p=Person("甲","隊員",["休14","公8"],["公14","公10"])
+        p.details[2]=[["公假","08–16","8","受訓"]]
+        with patch.object(browser,"notice_link",True),patch.object(browser,"notice_rows",return_value=[]), \
+                patch.object(browser,"notice_match",side_effect=lambda *args:dict(source="a",state="符合")):
+            browser.check_notices([p],115,12,lambda _:None,lambda:False)
+            self.assertEqual(p.notices[1][0]["state"],"路程待確認")
+            self.assertEqual(p.notices[2][0]["state"],"符合")
+
     def test_notice_corrected_and_missing(self):
         from app_core import overtime_browser as browser
         from unittest.mock import patch
@@ -769,7 +780,7 @@ class TestOvertime(unittest.TestCase):
             task=dict(action=action,index=0,month="115-12",leader="乙",previous=old)
             return json.loads(json.dumps(q.process(task,{"乙":("x","y")},None,lambda *_:"book",None,lambda:False)))
         with patch.object(q,"collect",side_effect=fetch),patch.object(q,"personal",side_effect=lookup) as login,                 patch.object(q,"attendance_today",return_value=date(2026,12,15)) as clock,                 patch("app_core.overtime_browser.check_notices"):
-            first=run()
+            first=run(run(),"verify")
             self.assertEqual(login.call_count,1)
             clock.return_value=date(2026,12,21)
             top[3]="休4"
@@ -781,28 +792,32 @@ class TestOvertime(unittest.TestCase):
             top[0]="補7休12"
             low[0]="補7"
             changed=run(again)
+            self.assertFalse(changed["people"][0]["hourly_leave"])
+            with patch.object(q,"refresh_stop_statistics"):
+                changed=run(changed,"missing")
             self.assertEqual(login.call_count,2)
             self.assertFalse(login.call_args.args[4])
             clock.return_value=date(2026,12,22)
             weekly=run(changed)
-            self.assertEqual(login.call_args.args[4],{3})
-            self.assertNotIn(1,login.call_args.args[7])
+            self.assertEqual(login.call_count,2)
+            self.assertEqual(weekly["people"][0]["approvals"],changed["people"][0]["approvals"])
             run(weekly,"verify")
-            self.assertEqual(login.call_count,4)
+            self.assertEqual(login.call_count,3)
             self.assertIn(1,login.call_args.args[7])
-            clock.return_value=date(2026,12,30)
-            recent=run(weekly)
             clock.return_value=date(2026,12,31)
-            end=run(recent)
-            run(end)
-            self.assertEqual(login.call_count,6)
+            end=run(weekly)
             clock.return_value=date(2027,1,1)
             login.side_effect=lambda *a,**k:{}
-            absent=run(end)
+            cached=run(end)
+            self.assertEqual(login.call_count,3)
+            self.assertEqual(cached["people"][0]["hourly_leave"],end["people"][0]["hourly_leave"])
+            absent=run(cached,"verify")
             self.assertFalse(absent["people"][0]["hourly_leave"])
+            self.assertFalse(any(w.startswith(("小時假未見","公假時段待核"))
+                                 for w in absent["people"][0]["warnings"]))
             self.assertFalse(absent["people"][0]["approvals"])
             run(absent)
-            self.assertEqual(login.call_count,8)
+            self.assertEqual(login.call_count,4)
 
     def test_excel_only_preserves_matching_history_for_future_changes(self):
         from unittest.mock import patch
@@ -873,6 +888,60 @@ class TestOvertime(unittest.TestCase):
             self.assertFalse(out["people"][0]["warnings"])
             login.assert_not_called()
             duty.assert_not_called()
+
+    def test_retained_verified_attendance(self):
+        from qt_app import overtime_dialog as q
+        from app_core.overtime_browser import LoginFailure
+        from unittest.mock import patch
+        from datetime import date
+        import json
+        def member():
+            return Person("甲","隊員",["公6","○"],["公9",""],"21")
+        old=member()
+        old.public_leave={1:["08-17"]}
+        old.attendance_checked={"public_leave:1":"2026-12-01"}
+        raw=json.loads(json.dumps(q.snapshot(old,12,defaults(115))))
+        task=dict(month="115-12",action="query",leader="乙",previous={"people":[raw]})
+        with patch.object(q,"attendance_today",return_value=date(2026,12,31)), \
+                patch.object(q,"personal",side_effect=LoginFailure("oa_password")) as login:
+            def run(fresh,**kwargs):
+                with patch.object(q,"collect",return_value=[fresh]):
+                    return q.process(dict(task,**kwargs),{"乙":("x","y")},None,lambda y,m:None,None,lambda:False)["people"][0]
+            self.assertEqual(run(member())["public_leave"],old.public_leave)
+            login.assert_not_called()
+            recheck=run(member(),action="missing",targets=[["21","甲"]])
+            self.assertEqual(recheck["public_leave"],old.public_leave)
+            self.assertEqual(recheck["attendance_checked"],old.attendance_checked)
+            self.assertTrue(any("沿用" in w and "密碼" in w for w in recheck["warnings"]))
+            single=run(member(),action="verify",index=0)
+            self.assertEqual(single["public_leave"],old.public_leave)
+            self.assertTrue(any("沿用" in w and "密碼" in w for w in single["warnings"]))
+            shifted=member()
+            shifted.details[1]=[("公假","09–18","9","訓練")]
+            self.assertFalse(run(shifted)["public_leave"])
+            changed=member()
+            changed.name="丙"
+            self.assertFalse(run(changed)["public_leave"])
+            newer=member()
+            newer.lower[0]="公8"
+            self.assertFalse(run(newer)["public_leave"])
+            mixed=member()
+            mixed.lower[1]="公3"
+            self.assertEqual(run(mixed)["public_leave"],old.public_leave)
+
+    def test_team_query_never_logs_in_personally(self):
+        from unittest.mock import patch
+        from qt_app.overtime_dialog import process
+        for scheduled in (True,False):
+            person=Person("甲","隊員",["公6","補8休12","○停1"],["公9","補8","停1"],"21")
+            task=dict(action="query",leader="乙",month="115-12",scheduled=scheduled)
+            with patch("qt_app.overtime_dialog.collect",return_value=[person]), \
+                    patch("app_core.overtime_browser.check_notices") as notices, \
+                    patch("qt_app.overtime_dialog.personal") as login:
+                result=process(task,{"乙":("x","y")},None,lambda *_:None,None,lambda:False)
+                login.assert_not_called()
+                notices.assert_called_once()
+                self.assertEqual(result["people"][0]["pending"],[3])
 
     def test_public_leave_missing_and_cached(self):
         from unittest.mock import patch
@@ -1149,8 +1218,7 @@ class TestOvertime(unittest.TestCase):
                 patch("qt_app.overtime_dialog.personal",return_value={}) as auto:
             execute_one(send, {"甲":("other","other"),"乙":("x","private-value")}, "mock", lambda y,m:None, lambda:False)
             self.assertEqual(fetch.call_args.args[2],("x","private-value"))
-            auto.assert_called_once()
-            self.assertEqual(auto.call_args.args[1:5],("甲",115,11,{4}))
+            auto.assert_not_called()
         self.assertEqual(sent[-1]["action"],"done")
         self.assertNotIn("private-value",json.dumps(sent))
         task.update(action="missing", previous=json.loads(json.dumps(sent[-1]["result"])))
@@ -1195,8 +1263,8 @@ class TestOvertime(unittest.TestCase):
             lookup.assert_not_called()
             p.stats={}
             p.details[1]=[("停休","09–10","1","出勤")]
-            run()
-            lookup.assert_called_once()
+            self.assertEqual(run()["people"][0]["pending"],[1])
+            lookup.assert_not_called()
 
     def test_stop_summary_precedes_personal_query(self):
         from qt_app.overtime_dialog import process, stop_checks
@@ -1209,7 +1277,11 @@ class TestOvertime(unittest.TestCase):
             task = dict(month="115-11",action="query",leader="乙")
             with patch("qt_app.overtime_dialog.collect",return_value=[p]), \
                     patch("qt_app.overtime_dialog.personal",return_value={}) as lookup:
-                process(task,{"乙":("x","y")},None,lambda y,m:None,None,lambda:False)
+                args=({"乙":("x","y")},None,lambda y,m:None,None,lambda:False)
+                result=process(task,*args)
+                lookup.assert_not_called()
+                with patch("qt_app.overtime_dialog.refresh_stop_statistics"):
+                    process(dict(task,action="missing",previous=result),*args)
                 self.assertEqual(lookup.call_args.args[4],{3,4,5})
             p.approvals[1]=[(1,"補休","08–09","出勤")]
             self.assertIn(1,stop_checks(p))
@@ -1228,6 +1300,9 @@ class TestOvertime(unittest.TestCase):
                 process(task,{"丙":("x","y")},*args)
             fetch.assert_not_called()
             out=process(task,{"乙":("x","y")},*args)
+            lookup.assert_not_called()
+            with patch("qt_app.overtime_dialog.refresh_stop_statistics"):
+                out=process(dict(task,action="missing",previous=out),{"乙":("x","y")},*args)
             self.assertEqual(lookup.call_args.args[4],{1,2,3,4})
             # Day 3 has a statistic but lacks the matching duty detail.
             self.assertEqual(out["people"][0]["pending"],[2,3,4])
