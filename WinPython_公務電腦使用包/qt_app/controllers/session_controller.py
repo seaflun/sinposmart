@@ -589,6 +589,7 @@ class SessionController(QObject):
             actor_name=str(result.actor_name or "").strip(),
             remember=remember,
             login_method=login_method,
+            login_evidence=getattr(result, "login_evidence", None),
         )
         if not self._state.complete_login(attempt_id, session):
             return

@@ -119,6 +119,19 @@ class DailyVehicleVerificationTests(unittest.TestCase):
         cls.module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.module)
 
+    def test_shadow_source_is_bound_to_launched_script(self):
+        service = package_module("app_core.daily_vehicle_service")
+        path = package_dir() / "daily_vehicle_legacy" / "automation" / "ppe_selenium_daily.py"
+        digest = service.ppe_source_sha(path)
+        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+        report = {"ppe_signals": {"maintenance_query": "delegated"}, "verified": True}
+        service.bind_ppe_source(report, path, "0"*64)
+        self.assertNotIn("ppe_source_sha", report)
+        service.bind_ppe_source(report, path, digest)
+        self.assertEqual(report["ppe_source_sha"], digest)
+        self.assertIsNone(service.ppe_source_sha(path.with_suffix(".absent")))
+        self.assertTrue(report["verified"])
+
     def test_passive_observation_is_allowlisted_and_does_not_change_result(self):
         service = package_module("app_core.daily_vehicle_service").DailyVehicleService
         button = mock.Mock()
@@ -6682,7 +6695,10 @@ try {
         with mock.patch.object(module, "WebDriverWait"), mock.patch.object(
             module, "detect_login_error", return_value=""
         ) as detect, mock.patch.object(module.time, "sleep"):
-            module.login(driver, "fixture-user", "fixture-secret")
+            driver.execute_script.return_value = "scripted"
+            signal = module.login(driver, "fixture-user", "fixture-secret")
+        self.assertEqual(signal["ppe_signals"], {"login": "scripted"})
+        self.assertRegex(signal["ppe_source_sha"], r"^[0-9a-f]{64}$")
         self.assertEqual(detect.call_count, 20)
         driver.execute_script.assert_called_once()
 

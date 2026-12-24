@@ -349,6 +349,7 @@ class LoginResult:
     user_id: str
     actor_name: str = ""
     warning: str = ""
+    login_evidence: dict | None = None
 
 
 def _bounded_timeout(name: str, default: int) -> int:
@@ -422,10 +423,10 @@ def create_login_webdriver(
     )
 
 
-def run_duty_login(driver: Any, user_id: str, password: str) -> None:
+def run_duty_login(driver: Any, user_id: str, password: str) -> dict:
     from duty_rehearsal import login
 
-    login(driver, user_id, password)
+    return login(driver, user_id, password)
 
 
 def oa_password_expiry_date(page_text: str) -> str:
@@ -773,7 +774,7 @@ class LoginVerifier:
         options_factory: Callable[[], Any] = build_background_chrome_options,
         driver_factory: Callable[[Any], Any] = create_login_webdriver,
         configure_driver: Callable[[Any], None] = configure_login_webdriver_timeouts,
-        login_function: Callable[[Any, str, str], None] = run_duty_login,
+        login_function: Callable[[Any, str, str], dict | None] = run_duty_login,
         actor_no_query: Callable[[Any, str], str] | None = None,
         allow_post_login_lookup_warning: bool = False,
         defer_actor_resolution: bool = False,
@@ -803,6 +804,7 @@ class LoginVerifier:
         driver = None
         failure_diagnostic = None
         login_response = None
+        login_evidence = None
         detected_actor_no, actor_name = "", ""
         identity_error = None
         try:
@@ -816,13 +818,17 @@ class LoginVerifier:
 
             def initialize_browser(candidate: Any) -> None:
                 nonlocal failure_diagnostic, login_response, detected_actor_no, actor_name, identity_error
+                nonlocal login_evidence
+                login_evidence = None
                 detected_actor_no, actor_name, identity_error = "", "", None
                 failure_stage = 'login'
                 configuring = True
                 try:
                     self.configure_driver(candidate)
                     configuring = False
-                    self.login_function(candidate, user_id, password)
+                    result = self.login_function(candidate, user_id, password)
+                    if self.login_function is run_duty_login and isinstance(result, dict):
+                        login_evidence = result
                     failure_stage = 'post_login'
                     response = capture_login_diagnostic(
                         candidate, '', user_id=user_id, password=password,
@@ -866,12 +872,14 @@ class LoginVerifier:
                 if not self.allow_post_login_lookup_warning:
                     raise identity_error
                 return LoginResult(
+                    login_evidence=login_evidence,
                     actor_no="",
                     user_id=user_id,
                     warning="登入成功，但無法辨識登入人員；勤務番號尚未取得。",
                 )
             if self.defer_actor_resolution:
                 return LoginResult(
+                    login_evidence=login_evidence,
                     actor_no="",
                     user_id=user_id,
                     actor_name=actor_name,
@@ -884,6 +892,7 @@ class LoginVerifier:
                     if not self.allow_post_login_lookup_warning:
                         raise LoginVerificationError("登入成功，但勤務番號查詢失敗。") from exc
                     return LoginResult(
+                        login_evidence=login_evidence,
                         actor_no="",
                         user_id=user_id,
                         actor_name=actor_name,
@@ -893,6 +902,7 @@ class LoginVerifier:
                     if not self.allow_post_login_lookup_warning:
                         raise LoginVerificationError("登入成功，但在當日勤務表查不到登入人員的番號。")
                     return LoginResult(
+                        login_evidence=login_evidence,
                         actor_no="",
                         user_id=user_id,
                         actor_name=actor_name,
@@ -905,7 +915,8 @@ class LoginVerifier:
                     detected_actor_no,
                     actor_no_from_user_id,
                 )
-            return LoginResult(actor_no=actor_no, user_id=user_id, actor_name=actor_name)
+            return LoginResult(actor_no=actor_no, user_id=user_id, actor_name=actor_name,
+                               login_evidence=login_evidence)
         except Exception as exc:
             if failure_diagnostic is None:
                 reason_code = _login_failure_code(exc)

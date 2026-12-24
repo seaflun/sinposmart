@@ -15669,6 +15669,25 @@ class CredentialSyncServiceTests(unittest.TestCase):
 
 
 class QtShellTests(unittest.TestCase):
+    def test_login_shadow_emits_only_allowed_control_evidence(self):
+        from unittest.mock import Mock
+        from app_core.session import LoginSession
+        from qt_app.controllers.app_controller import AppController
+
+        controller = Mock(_read_only_acceptance=False)
+        controller._session_controller.displayName = "fixture"
+        session = LoginSession("1", "test", "fixture", verified=True, login_method="manual")
+        controller._session_state.session = session
+        for method in ("scripted", "native", "unexpected"):
+            session.login_evidence = {"ppe_source_sha": "a"*64, "unrelated": "discard",
+                                      "ppe_signals": {"login": method, "other": "discard"}}
+            AppController._send_operational_event(controller, "login", status="ok")
+            snapshot = controller._start_operational_sync.call_args.kwargs["fields"]["snapshot"]
+            expected = {"login_method": "manual"}
+            if method != "unexpected":
+                expected.update(ppe_source_sha="a"*64, ppe_signals={"login": method})
+            self.assertEqual(snapshot, expected)
+
     def test_duty_browsers_split_available_screen_without_overlap(self):
         from qt_app.controllers.duty_sheet_controller import duty_browser_window_rectangles
 
@@ -22986,6 +23005,8 @@ if return_code != 0 or loaded:
                         def execute(self, request, **_kwargs):
                             requested.append(request.target_date)
                             self._completion_report = DailyVehicleServiceTests._verified_report()
+                            self._completion_report.update(ppe_source_sha="a"*64,
+                                                           ppe_signals={"equipment_query": "delegated"})
                             self._completion_report["assignments"] = [
                                 {"operation": item["operation"], "vehicle": item["vehicle"], "login_account": "crew-6"}
                                 for item in self._completion_report["items"]
@@ -23046,6 +23067,7 @@ if return_code != 0 or loaded:
                                          ["started", "pending" if fail == "sso" else "failed" if fail else "completed"])
                         expected = deepcopy(dict(service.completion_report, execution_mode=mode))
                         expected.pop("assignments")
+                        self.assertEqual(events[1]["snapshot"]["ppe_signals"], expected.pop("ppe_signals"))
                         if fail == "sso":
                             expected.pop("account_rejections_only")
                             expected["reason_code"] = "execution_unconfirmed"

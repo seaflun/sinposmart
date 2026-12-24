@@ -17,6 +17,7 @@ class LoginSession:
     actor_name: str = ""
     remember: bool = False
     login_method: str = "unknown"
+    login_evidence: dict | None = field(default=None, repr=False)
 
 
 class SessionState:

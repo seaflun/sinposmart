@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import queue
@@ -17,6 +18,18 @@ from datetime import date
 from pathlib import Path
 from typing import Callable, Mapping
 from app_core.duty_task_projection import parse_roc_date
+
+
+def ppe_source_sha(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def bind_ppe_source(report, path, started_sha):
+    if report.get("ppe_signals") and started_sha and started_sha == ppe_source_sha(path):
+        report["ppe_source_sha"] = started_sha
 
 
 AUTOMATION_SCRIPT = Path("automation") / "ppe_selenium_daily.py"
@@ -174,6 +187,7 @@ class DailyVehicleService:
         if project_dir is None:
             raise DailyVehicleExecutionError("找不到車輛保養清點自動化專案。")
         script_path = project_dir / AUTOMATION_SCRIPT
+        started_sha = ppe_source_sha(script_path)
         environment = dict(os.environ)
         environment.update(
             {
@@ -227,6 +241,7 @@ class DailyVehicleService:
                 self._completion_report = self._read_completion_report(
                     str(exc.output or ""), request.target_date, credentials, allowed_login_accounts
                 )
+                bind_ppe_source(self._completion_report, script_path, started_sha)
                 self._completion_report.update(verified=False, reason_code="execution_unconfirmed")
                 raise DailyVehicleExecutionError(
                     "車輛保養清點執行逾時。",
@@ -236,6 +251,7 @@ class DailyVehicleService:
             self._completion_report = self._read_completion_report(
                 output, request.target_date, credentials, allowed_login_accounts
             )
+            bind_ppe_source(self._completion_report, script_path, started_sha)
             completion_verified = (self._completion_report["verified"] is True
                                    and "[done] automation finished" in output.splitlines())
             if not completion_verified or (process_exited and process.returncode != 0):

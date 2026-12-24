@@ -3422,6 +3422,13 @@ class AppController(QObject):
                 **dict(event_fields.get("snapshot") or {}),
                 "login_method": session.login_method if session else "unknown",
             }
+            evidence = getattr(session, "login_evidence", None)
+            if isinstance(evidence, dict):
+                signals = evidence.get("ppe_signals")
+                digest = evidence.get("ppe_source_sha")
+                if (isinstance(signals, dict) and signals.get("login") in ("native", "scripted")
+                        and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
+                    event_fields["snapshot"].update(ppe_signals={"login": signals["login"]}, ppe_source_sha=digest)
         event_fields["display_name"] = self._operational_display_name(
             str(event_fields.get("actor_no") or ""),
             str(event_fields.get("display_name") or ""),

@@ -1800,7 +1800,7 @@ class DutyCredentialsRejectedError(RuntimeError):
         super().__init__("帳號或密碼錯誤，已停止登入。")
 
 
-def login(driver: webdriver.Chrome, user_id: str, password: str) -> None:
+def login(driver: webdriver.Chrome, user_id: str, password: str) -> dict:
     def require_authorized_login_page() -> None:
         try:
             current = urlsplit(str(driver.current_url or ""))
@@ -1827,15 +1827,17 @@ def login(driver: webdriver.Chrome, user_id: str, password: str) -> None:
     require_authorized_login_page()
     password_field.send_keys(password)
     require_authorized_login_page()
-    driver.execute_script(
+    method = driver.execute_script(
         """
         if (document.getElementById('hidFlag')) {
           document.getElementById('hidFlag').value = 'APPLICATION';
         }
         if (typeof Testlogin === 'function') {
           Testlogin();
+          return 'scripted';
         } else {
           document.getElementById('ndppc').submit();
+          return 'native';
         }
         """
     )
@@ -1853,6 +1855,14 @@ def login(driver: webdriver.Chrome, user_id: str, password: str) -> None:
         time.sleep(0.25)
     # The legacy app can keep login119 in the address bar after posting. The
     # real proof is whether authenticated AP pages load, so callers verify that.
+    if method in ("scripted", "native"):
+        import hashlib
+        try:
+            digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+            return {"ppe_signals": {"login": method}, "ppe_source_sha": digest}
+        except OSError:
+            pass
+    return {}
 
 
 def query_authenticated_person_name(driver: webdriver.Chrome, user_id: str) -> str:
