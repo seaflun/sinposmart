@@ -311,6 +311,35 @@ def navigate_vehicle_document(driver: webdriver.Chrome, wait: WebDriverWait, con
     wait.until(EC.staleness_of(previous_document))
 
 
+def _ppe_variant(button, handler):
+    """Classify the already selected button. Never return page text or attribute values."""
+    if button is None:
+        return "unconfirmed"
+    try:
+        variant = button.parent.execute_script("""
+            const [button, handler] = arguments;
+            const attr = key => (button.getAttribute(key) || '').trim().replace(/;$/, '');
+            const inline = attr('onclick'), delegated = attr('data-on-click');
+            if (inline === handler && !delegated) return 'inline';
+            if (delegated === handler && !inline) return 'delegated';
+            if (!inline && !delegated && button.classList.contains('btnSearch')) return 'class_only';
+            return 'unknown';
+        """, button, handler + "()")
+        if variant in ("inline", "delegated", "class_only", "unknown"):
+            return variant
+    except Exception:
+        pass  # Observation cannot interrupt the original action.
+    return "unconfirmed"
+
+
+def observe_ppe_button(button, component, handler):
+    variant = _ppe_variant(button, handler)
+    try:
+        print(f"[sinposmart-ppe] {component} {variant}", flush=True)
+    except OSError:
+        pass
+
+
 def query_grid_rows(driver: webdriver.Chrome, wait: WebDriverWait, context: str, *, allow_empty: bool = False) -> list:
     for attempt, timeout in enumerate((10, 20)):
         try:
@@ -337,9 +366,14 @@ def _query_grid_rows_once(driver: webdriver.Chrome, wait: WebDriverWait, context
     wait.until(lambda current_driver: current_driver.execute_script(
         GRID_PAGE_READY_SCRIPT, pathname, query_name, context == "maintain") is True)
     wait_for_spinner(wait)
-    search_button = wait.until(
-        EC.element_to_be_clickable((By.XPATH, f"//button[contains(normalize-space(.), '{TEXT_SEARCH}')]"))
-    )
+    try:
+        search_button = wait.until(
+            EC.element_to_be_clickable((By.XPATH, f"//button[contains(normalize-space(.), '{TEXT_SEARCH}')]"))
+        )
+    except TimeoutException:
+        observe_ppe_button(None, phase + "_query", query_name)
+        raise
+    observe_ppe_button(search_button, phase + "_query", query_name)
     token = uuid4().hex
     try:
         print(f"[sinposmart-stage] {phase}_query_start", flush=True)
@@ -646,6 +680,20 @@ def wait_equipment_state(wait, condition, report: dict, vehicle: str, diagnostic
         fail_verification(report, "equipment", reason, vehicle)
 
 
+def maintenance_save_button(driver):
+    # PPE moved inline handlers to data-on-click. Never guess from a generic save label.
+    selector = (
+        "//button[normalize-space(@data-on-click)='SaveProc()' or "
+        "normalize-space(@data-on-click)='SaveProc();' or "
+        "normalize-space(@onclick)='SaveProc()' or normalize-space(@onclick)='SaveProc();']"
+    )
+    try:
+        visible = [button for button in driver.find_elements(By.XPATH, selector) if button.is_displayed()]
+        return visible[0] if len(visible) == 1 and visible[0].is_enabled() else False
+    except StaleElementReferenceException:
+        return False
+
+
 def process_maintain_checks(driver: webdriver.Chrome, wait: WebDriverWait, today_strings: list[str],
                             today: dt.datetime, report: dict | None = None, *,
                             assigned: set[str] | None = None, expected: set[str] | None = None,
@@ -707,12 +755,22 @@ def process_maintain_checks(driver: webdriver.Chrome, wait: WebDriverWait, today
             readback_retried = False
             ensure_requested_date()
             driver.execute_script("arguments[0].click();", target_event)
-            wait.until(EC.visibility_of_element_located((By.ID, "maintainList")))
-            submit = wait.until(EC.element_to_be_clickable((By.XPATH, "//button[@onclick='SaveProc()']")))
-            ensure_requested_date()
-            driver.execute_script("arguments[0].click();", submit)
-            wait.until(EC.presence_of_element_located((By.XPATH,
-                "//div[contains(@class, 'swal') or contains(@class, 'sweet')]")))
+            diagnostic = "maintenance_detail_unavailable"
+            try:
+                wait.until(EC.visibility_of_element_located((By.ID, "maintainList")))
+                diagnostic = "maintenance_save_unavailable"
+                submit = wait.until(maintenance_save_button)
+                observe_ppe_button(submit, "maintenance_save", "SaveProc")
+                ensure_requested_date()
+                diagnostic = "maintenance_confirmation_unconfirmed"
+                driver.execute_script("arguments[0].click();", submit)
+                wait.until(EC.presence_of_element_located((By.XPATH,
+                    "//div[contains(@class, 'swal') or contains(@class, 'sweet')]")))
+            except WebDriverException:
+                if diagnostic == "maintenance_save_unavailable":
+                    observe_ppe_button(None, "maintenance_save", "SaveProc")
+                print(f"[sinposmart-vehicle-diagnostic] {diagnostic}", flush=True)
+                fail_verification(report, "maintenance", "state_unconfirmed", vehicle)
             saved = True
             navigate_vehicle_document(driver, wait, "maintain", refresh=True)
         else:

@@ -3032,7 +3032,9 @@ class AppController(QObject):
         snapshot.update(run_context)
         run_id = active_run[2] if active_run is not None else ""
         if vehicle_report is not None:
-            snapshot["daily_vehicle_report"] = {key: value for key, value in vehicle_report.items() if key != "assignments"}
+            if vehicle_report.get("ppe_signals"):
+                snapshot["ppe_signals"] = vehicle_report["ppe_signals"]
+            snapshot["daily_vehicle_report"] = {key: value for key, value in vehicle_report.items() if key not in {"assignments", "ppe_signals"}}
         if run_id:
             snapshot["run_id"] = run_id
             if tool_name == "duty_sheet":
@@ -3103,8 +3105,10 @@ class AppController(QObject):
         snapshot.update(run_context)
         run_id = active_run[2] if active_run is not None else ""
         if vehicle_report is not None:
+            if vehicle_report.get("ppe_signals"):
+                snapshot["ppe_signals"] = vehicle_report["ppe_signals"]
             snapshot["daily_vehicle_report"] = {
-                key: value for key, value in vehicle_report.items() if key not in {"assignments", "account_rejections_only"}
+                key: value for key, value in vehicle_report.items() if key not in {"assignments", "account_rejections_only", "ppe_signals"}
             }
             if credentials_pending:
                 snapshot["daily_vehicle_report"]["reason_code"] = "execution_unconfirmed"

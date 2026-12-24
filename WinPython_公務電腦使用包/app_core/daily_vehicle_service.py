@@ -285,6 +285,14 @@ class DailyVehicleService:
     def _read_completion_report(cls, output: str, target_date: str, credentials: tuple[str, ...],
                                 allowed_login_accounts: frozenset[str] = frozenset()) -> dict:
         report = cls._unconfirmed_report(target_date)
+        signals = {}
+        for component, variant in re.findall(
+            r"^\[sinposmart-ppe\] (maintenance_query|equipment_query|maintenance_save) "
+            r"(inline|delegated|class_only|unknown|unconfirmed)\r?$", output, re.MULTILINE
+        ):
+            signals[component] = variant if signals.get(component, variant) == variant else "ambiguous"
+        if signals:
+            report["ppe_signals"] = signals
         lines = [line[len(VEHICLE_REPORT_PREFIX):] for line in output.splitlines()
                  if line.startswith(VEHICLE_REPORT_PREFIX)]
         if not lines:
@@ -417,6 +425,9 @@ class DailyVehicleService:
             "query_observer_state_invalid": "清點查詢的監測狀態無法確認，請重新查詢。",
             "query_observer_source_failed": "清點查詢發生請求錯誤或資料來源變動，請重新查詢。",
             "query_current_response_timeout": "清點查詢重試後仍未完成本次資料載入，請稍後重試。",
+            "maintenance_detail_unavailable": "車輛保養明細未能載入，已停止後續操作。",
+            "maintenance_save_unavailable": "車輛保養明細無法確認唯一可用的儲存按鈕，本項未送出。",
+            "maintenance_confirmation_unconfirmed": "車輛保養儲存結果未確認，請先回查，勿重複送出。",
             "equipment_end_time_missing": "器材清點尚未結束，無法核對原始紀錄，請至公務網站檢查。",
             "equipment_detail_unconfirmed": "器材清點明細尚未完整載入或紀錄不符，已停止送出。",
             "equipment_continue_unavailable": "器材清點頁面未提供可用的「繼續清點」，已停止後續操作。",

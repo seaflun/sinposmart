@@ -119,6 +119,23 @@ class DailyVehicleVerificationTests(unittest.TestCase):
         cls.module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.module)
 
+    def test_passive_observation_is_allowlisted_and_does_not_change_result(self):
+        service = package_module("app_core.daily_vehicle_service").DailyVehicleService
+        button = mock.Mock()
+        button.parent.execute_script.return_value = "delegated"
+        with mock.patch("builtins.print") as output:
+            self.module.observe_ppe_button(button, "maintenance_query", "QueryData")
+            line = output.call_args.args[0]
+        button.click.assert_not_called()
+        button.parent.execute_script.side_effect = RuntimeError("SECRET")
+        with mock.patch("builtins.print") as output:
+            self.module.observe_ppe_button(button, "maintenance_save", "SaveProc")
+            self.assertNotIn("SECRET", str(output.call_args))
+        raw = line + "\n[sinposmart-ppe] maintenance_save SECRET"
+        report = service._read_completion_report(raw, "2026-12-24", ())
+        self.assertEqual(report["ppe_signals"], {"maintenance_query": "delegated"})
+        self.assertFalse(report["verified"])
+
     def test_empty_grid_is_unconfirmed_instead_of_success(self) -> None:
         driver, wait, _old, _new, actions = self._query_fixture([{"ready": True, "failed": False}])
         driver.find_elements.side_effect = lambda *_args: []
@@ -543,8 +560,10 @@ print(json.dumps({'rows': rows, 'error': error, 'readiness_polls': driver.readin
                 with mock.patch("builtins.print") as output, self.assertRaises(module.VehicleVerificationError):
                     module.query_grid_rows(driver, wait, context)
                 self.assertEqual([call.args[0] for call in output.call_args_list],
-                                 [f"[sinposmart-stage] {operation}_{step}"
-                                  for step in ("page_ready", "query_start", "query_wait")]
+                                 [f"[sinposmart-stage] {operation}_page_ready",
+                                  f"[sinposmart-ppe] {operation}_query unconfirmed",
+                                  f"[sinposmart-stage] {operation}_query_start",
+                                  f"[sinposmart-stage] {operation}_query_wait"]
                                  + ["[sinposmart-vehicle-diagnostic] query_observer_source_failed"])
 
     def test_same_path_navigation_waits_for_old_document_to_become_stale_before_query(self) -> None:
@@ -977,7 +996,10 @@ JSON.stringify({replacement,rebuilt,initial,staleRender,rendered,changedRejected
                 if "tbody/tr[" in selector:
                     return Row()
                 if "SaveProc" in selector:
-                    return Element("save")
+                    candidates = self.find_elements(by, selector)
+                    if candidates:
+                        return candidates[0]
+                    raise NoSuchElementException("fixture save control absent")
                 if "btnCancel" in selector:
                     return Element("return")
                 if "完成清點" in selector:
@@ -996,6 +1018,11 @@ JSON.stringify({replacement,rebuilt,initial,staleRender,rendered,changedRejected
                 if "繼續清點" in selector:
                     control = self.continue_control()
                     return [control] if control is not None else []
+                if "SaveProc" in selector:
+                    attribute = state.get("save_attribute", "onclick")
+                    if attribute not in selector:
+                        return []
+                    return [Element("save") for _ in range(state.get("save_count", 1))]
                 if selector == "#scheduler .k-event":
                     return ([Element("event", event_class=value) for value in state["event_classes"]]
                             if state["event_classes"] is not None else [Element("event")])
@@ -1111,6 +1138,47 @@ JSON.stringify({replacement,rebuilt,initial,staleRender,rendered,changedRejected
     def test_calendar_without_today_is_unconfirmed(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "today_not_found"):
             self._run_operation("maintenance", missing_today=True)
+
+    def test_maintenance_save_accepts_csp_and_legacy_once(self) -> None:
+        for attribute in ("data-on-click", "onclick"):
+            with self.subTest(attribute=attribute):
+                report, state = self._run_operation("maintenance", save_attribute=attribute)
+                self.assertEqual(state["saved"], 1)
+                self.assertEqual(report["items"][0]["reason_code"], "saved_verified")
+
+    def test_maintenance_save_missing_or_ambiguous_never_clicks(self) -> None:
+        module = self.module
+        for count in (0, 2):
+            driver, wait, state, query = self._fixture(save_count=count)
+            today = datetime(2026, 10, 17)
+            report = module.new_vehicle_report(today.date().isoformat())
+            with mock.patch.object(module, "query_grid_rows", side_effect=query), mock.patch.object(
+                module, "ensure_requested_date"
+            ), self.assertRaisesRegex(RuntimeError, "state_unconfirmed"):
+                module.process_maintain_checks(driver, wait, module.build_today_strings(today), today, report)
+            self.assertEqual(state["saved"], 0)
+            self.assertEqual(report["items"][0]["status"], "unconfirmed")
+
+    def test_maintenance_save_timeout_after_click_stops_without_resending(self) -> None:
+        module = self.module
+        driver, wait, state, query = self._fixture(save_attribute="data-on-click")
+        original = driver.find_element
+
+        def without_confirmation(by, selector):
+            if "swal" in selector:
+                raise module.NoSuchElementException("fixture dialog absent")
+            return original(by, selector)
+
+        driver.find_element = without_confirmation
+        today = datetime(2026, 10, 17)
+        report = module.new_vehicle_report(today.date().isoformat())
+        with mock.patch.object(module, "query_grid_rows", side_effect=query), mock.patch.object(
+            module, "ensure_requested_date"
+        ), mock.patch("builtins.print") as output, self.assertRaisesRegex(RuntimeError, "state_unconfirmed"):
+            module.process_maintain_checks(driver, wait, module.build_today_strings(today), today, report)
+        self.assertEqual(state["saved"], 1)
+        output.assert_any_call("[sinposmart-vehicle-diagnostic] maintenance_confirmation_unconfirmed", flush=True)
+        self.assertFalse(report["verified"])
 
     def test_unchecked_is_submitted_and_verified_after_save(self) -> None:
         report, state = self._run_operation("maintenance")
