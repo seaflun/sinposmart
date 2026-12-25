@@ -39,6 +39,8 @@ class TestOvertime(unittest.TestCase):
         self.assertEqual(test(html),"confirmed")
         self.assertEqual(driver.execute_script("return [start.value,end.value,n]"),["1151201","1151214",1])
         self.assertEqual(len(driver.window_handles),1)
+        self.assertEqual(test(html.replace("同步完成","")),"submitted")
+        self.assertEqual(driver.execute_script("return n"),1)
         self.assertEqual(test(html.replace("同步完成","處理中")),"submitted")
         self.assertEqual(driver.execute_script("return n"),1)
         self.assertEqual(test(html.replace("12/14","12/13")),"mismatch")
@@ -73,6 +75,16 @@ class TestOvertime(unittest.TestCase):
             app.query_statistics(driver,[p],115,12)
             submit.assert_called_once()
             self.assertEqual(query.click.call_count,3)
+            submit.side_effect=None
+            submit.return_value="submitted"
+            sync={}
+            app.query_statistics(driver,[p],115,12,sync=sync,cancelled=lambda:False)
+            self.assertEqual(sync["state"],"reread")
+            rows[1][0]="115/11/14"
+            with self.assertRaisesRegex(ValueError,"統計範圍錯誤"):
+                app.query_statistics(driver,[p],115,12,sync=sync,cancelled=lambda:False)
+            self.assertEqual(sync["state"],"submitted")
+            self.assertEqual(submit.call_count,3)
 
     def test_captain_duty_identity_is_not_an_attendance_login(self):
         from unittest.mock import patch

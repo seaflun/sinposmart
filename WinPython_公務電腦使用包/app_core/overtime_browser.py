@@ -500,6 +500,8 @@ def query_statistics(driver, people, year, month, *, only_selected=False, sync=N
         names = {p.name for p in people}
         data = [r for r in data if len(r)==6 and "".join(r[3].split()) in names]
     attach_stats(people, data, year, month)
+    if not only_selected and sync is not None and sync.get("state")=="submitted":
+        sync["state"] = "reread"
 
 
 def rest_edit_button(row):
