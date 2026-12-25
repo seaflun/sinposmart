@@ -9,6 +9,7 @@ the actions that would be created. It never clicks save/submit.
 from __future__ import annotations
 
 
+from app_core import site_observation as _site
 import argparse
 import base64
 import ctypes
@@ -332,6 +333,7 @@ def open_ap(driver: webdriver.Chrome, ap_name: str) -> None:
         f"&pushButton=load&nextAPname={ap_name}&_txtFirstEntry=TRUE"
     )
     driver.get(url)
+    _site.probe(driver, "duty_rehearsal.open_ap.open.1")
     if is_duty_session_expired(str(getattr(driver, "title", "") or "")):
         raise DutySessionExpiredError()
 
@@ -345,6 +347,7 @@ def ensure_ap(driver: webdriver.Chrome, ap_name: str) -> bool:
 
 
 def js_click(driver: webdriver.Chrome, element_id: str) -> bool:
+    _site.probe(driver, "duty_rehearsal.js_click.1")
     return bool(
         driver.execute_script(
             """
@@ -365,6 +368,7 @@ def js_set(
     *,
     dispatch_change: bool = True,
 ) -> bool:
+    _site.probe(driver, "duty_rehearsal.js_set.1")
     return bool(
         driver.execute_script(
             """
@@ -385,6 +389,7 @@ def native_click(driver: webdriver.Chrome, element_id: str) -> bool:
     """Click with a genuine browser event for legacy pages that read window.event."""
 
     try:
+        _site.probe(driver, "duty_rehearsal.native_click.1")
         driver.find_element(By.ID, element_id).click()
     except (AttributeError, NoSuchElementException, WebDriverException):
         return False
@@ -411,6 +416,7 @@ def detect_login_error(driver: webdriver.Chrome) -> str:
             return text
     except Exception:
         pass
+    _site.probe(driver, "duty_rehearsal.detect_login_error.1")
     return driver.execute_script(
         """
         const text = document.body ? document.body.innerText : '';
@@ -435,6 +441,7 @@ def set_people_direct(driver: webdriver.Chrome, people: list[Any]) -> dict[str, 
     ``people`` can contain names or objects like ``{"id": "...", "name": "..."}``.
     """
 
+    _site.probe(driver, "duty_rehearsal.set_people_direct.1", ('_areMan', '_hidManId', '_selMan', '_selManData', '_selTitle', '_txtMan', '_txtPcnt', '_txtTitle'))
     return driver.execute_script(
         """
         const targets = arguments[0].map(item => {
@@ -543,10 +550,13 @@ def select_people_via_popup(driver: webdriver.Chrome, people: list[Any]) -> dict
 
     main_window = driver.current_window_handle
     before_handles = set(driver.window_handles)
+    _site.probe(driver, "duty_rehearsal.select_people_via_popup.1")
     WebDriverWait(driver, 10).until(EC.element_to_be_clickable((By.ID, "_btnOpenWin"))).click()
+    _site.probe(driver, "duty_rehearsal.select_people_via_popup.2")
     WebDriverWait(driver, 10).until(lambda d: len(set(d.window_handles) - before_handles) == 1)
     popup_window = (set(driver.window_handles) - before_handles).pop()
     driver.switch_to.window(popup_window)
+    _site.probe(driver, "duty_rehearsal.select_people_via_popup.3", ('_chkUser',))
     result = driver.execute_script(
         """
         const targets = arguments[0].map(item => {
@@ -604,10 +614,12 @@ def select_people_via_popup(driver: webdriver.Chrome, people: list[Any]) -> dict
         people,
     )
     if result.get("ok"):
+        _site.probe(driver, "duty_rehearsal.select_people_via_popup.4")
         WebDriverWait(driver, 10).until(EC.element_to_be_clickable((By.ID, "_btnSure"))).click()
     driver.switch_to.window(main_window)
 
     try:
+        _site.probe(driver, "duty_rehearsal.select_people_via_popup.5", ('_areMan', '_hidManId', '_txtMan'))
         WebDriverWait(driver, 5).until(
             lambda d: d.execute_script(
                 """
@@ -621,6 +633,7 @@ def select_people_via_popup(driver: webdriver.Chrome, people: list[Any]) -> dict
         )
     except TimeoutException:
         pass
+    _site.probe(driver, "duty_rehearsal.select_people_via_popup.6", ('_areMan', '_hidManId', '_txtMan', '_txtPcnt', '_txtTitle'))
     verify = driver.execute_script(
         """
         return {
@@ -679,6 +692,7 @@ def set_work_people(driver: webdriver.Chrome, people: list[Any], fallback_popup:
 # Form controls and submit helpers
 
 def control_snapshot(driver: webdriver.Chrome) -> list[dict[str, Any]]:
+    _site.probe(driver, "duty_rehearsal.control_snapshot.1")
     return driver.execute_script(
         """
         return Array.from(document.querySelectorAll('input, select, textarea, button')).map(el => ({
@@ -708,6 +722,7 @@ def wait_for_form_controls(
         return True
 
     def controls_ready(current_driver: webdriver.Chrome) -> bool:
+        _site.probe(current_driver, "duty_rehearsal.controls_ready.1")
         return bool(
             current_driver.execute_script(
                 """
@@ -718,6 +733,7 @@ def wait_for_form_controls(
         )
 
     try:
+        _site.probe(driver, "duty_rehearsal.wait_for_form_controls.1")
         return bool(WebDriverWait(driver, timeout, poll_frequency=0.1).until(controls_ready))
     except (TimeoutException, WebDriverException):
         return False
@@ -736,6 +752,7 @@ def wait_for_any_form_control(
         return False
 
     def control_ready(current_driver: webdriver.Chrome) -> bool:
+        _site.probe(current_driver, "duty_rehearsal.control_ready.1")
         return bool(
             current_driver.execute_script(
                 "return arguments[0].some(id => Boolean(document.getElementById(id)));",
@@ -744,12 +761,14 @@ def wait_for_any_form_control(
         )
 
     try:
+        _site.probe(driver, "duty_rehearsal.wait_for_any_form_control.1")
         return bool(WebDriverWait(driver, timeout, poll_frequency=0.1).until(control_ready))
     except (TimeoutException, WebDriverException):
         return False
 
 
 def click_insert_control(driver: webdriver.Chrome) -> dict[str, Any]:
+    _site.probe(driver, "duty_rehearsal.click_insert_control.1")
     return driver.execute_script(
         """
         const controls = Array.from(document.querySelectorAll('input, button, a'));
@@ -774,6 +793,7 @@ def click_insert_control(driver: webdriver.Chrome) -> dict[str, Any]:
 
 
 def click_save_control(driver: webdriver.Chrome) -> dict[str, Any]:
+    _site.probe(driver, "duty_rehearsal.click_save_control.1")
     return driver.execute_script(
         """
         const controls = Array.from(document.querySelectorAll('input, button, a'));
@@ -796,6 +816,7 @@ def click_save_control(driver: webdriver.Chrome) -> dict[str, Any]:
 
 
 def click_entry_insert_control(driver: webdriver.Chrome) -> dict[str, Any]:
+    _site.probe(driver, "duty_rehearsal.click_entry_insert_control.1", ('_btnInsert',))
     return driver.execute_script(
         """
         const target = document.getElementById('_btnInsert');
@@ -892,6 +913,7 @@ def retain_browser_for_seconds(
 
 
 def set_work_log_content_fields(driver: webdriver.Chrome, fields: dict[str, Any]) -> dict[str, Any]:
+    _site.probe(driver, "duty_rehearsal.set_work_log_content_fields.1")
     return driver.execute_script(
         """
         const values = arguments[0];
@@ -934,6 +956,7 @@ def set_work_log_reason_field(driver: webdriver.Chrome, fields: dict[str, Any]) 
     reason = fields.get("事由", "")
     if not reason:
         return {"set": [], "missing": [], "skipped": True}
+    _site.probe(driver, "duty_rehearsal.set_work_log_reason_field.1")
     return driver.execute_script(
         """
         const values = arguments[0];
@@ -1016,6 +1039,7 @@ def verify_work_log_reason_field(
 ) -> dict[str, Any]:
     """Read the selected reason again after the rest of the form was filled."""
 
+    _site.probe(driver, "duty_rehearsal.verify_work_log_reason_field.1")
     return driver.execute_script(
         """
         const targets = arguments[0] || [];
@@ -1045,6 +1069,7 @@ class WorkLogFormValidationError(RuntimeError):
         self.field_codes = field_codes
 
 
+@_site.observed("duty_rehearsal.fill_work_log_form_for_test")
 def fill_work_log_form_for_test(
     driver: webdriver.Chrome,
     action: dict[str, Any],
@@ -1070,11 +1095,13 @@ def fill_work_log_form_for_test(
     if navigated:
         wait_for_form_controls(driver, ("_txtDATE", "_selTIMEH", "_areDescription"), timeout=1)
     before_controls = control_snapshot(driver)
+    _site.probe(driver, "duty_rehearsal.fill_work_log_form_for_test.1", ('_areDescription', '_selTIMEH', '_txtDATE'))
     form_ready = driver.execute_script("return Boolean(document.getElementById('_txtDATE') && document.getElementById('_selTIMEH') && document.getElementById('_areDescription'));")
     insert_result = {"ok": True, "skipped": True, "reason": "work form already open"} if form_ready else click_insert_control(driver)
     if not form_ready and insert_result.get("ok"):
         wait_for_form_controls(driver, ("_txtDATE", "_selTIMEH", "_areDescription"), timeout=2)
 
+    _site.probe(driver, "duty_rehearsal.fill_work_log_form_for_test.2")
     fill_result = driver.execute_script(
         """
         const values = arguments[0];
@@ -1169,6 +1196,7 @@ def fill_work_log_form_for_test(
             return selected if selected.get("set") and not selected.get("missing") else False
 
         try:
+            _site.probe(driver, "duty_rehearsal.fill_work_log_form_for_test.3")
             reason_result = WebDriverWait(driver, 5, poll_frequency=0.2).until(reason_ready)
         except TimeoutException as exc:
             raise WorkLogFormValidationError("工作表單事由未填妥，已停止送出。", field_codes=("reason",)) from exc
@@ -1269,6 +1297,7 @@ class EntryLogFormValidationError(RuntimeError):
         )
 
 
+@_site.observed("duty_rehearsal.fill_entry_log_form_for_test")
 def fill_entry_log_form_for_test(
     driver: webdriver.Chrome,
     action: dict[str, Any],
@@ -1296,11 +1325,13 @@ def fill_entry_log_form_for_test(
     if navigated:
         wait_for_form_controls(driver, ("_txtDATE", "_selTIMEH"), timeout=1)
     before_controls = control_snapshot(driver)
+    _site.probe(driver, "duty_rehearsal.fill_entry_log_form_for_test.1", ('_selTIMEH', '_txtDATE'))
     form_ready = driver.execute_script("return Boolean(document.getElementById('_txtDATE') && document.getElementById('_selTIMEH'));")
     insert_result = {"ok": True, "skipped": True, "reason": "entry form already open"} if form_ready else click_insert_control(driver)
     if not form_ready and insert_result.get("ok"):
         wait_for_form_controls(driver, ("_txtDATE", "_selTIMEH"), timeout=2)
 
+    _site.probe(driver, "duty_rehearsal.fill_entry_log_form_for_test.2")
     fill_result = driver.execute_script(
         """
         const values = arguments[0];
@@ -1390,6 +1421,7 @@ def fill_entry_log_form_for_test(
     selected_person = selected_people[0] or {} if selected_people else {}
     selected_value = str(selected_person.get("value", ""))
     selected_user_id = str(selected_person.get("id", "")).strip() or selected_value.split(",", 1)[0].strip() or people_result.get("hidManId", "")
+    _site.probe(driver, "duty_rehearsal.fill_entry_log_form_for_test.3")
     outin_result = driver.execute_script(
         """
         const values = arguments[0];
@@ -1540,6 +1572,7 @@ def fill_entry_log_form_for_test(
         },
     )
     time.sleep(1)
+    _site.probe(driver, "duty_rehearsal.fill_entry_log_form_for_test.4")
     reason_result = driver.execute_script(
         """
         const values = arguments[0];
@@ -1605,6 +1638,7 @@ def fill_entry_log_form_for_test(
             "direction": isinstance(outin_result, dict) and isinstance(outin_result.get("outin"), dict)
                          and outin_result["outin"].get("confirmed") is True,
             "radio": "radio" not in missing, "returned": "returned" not in missing})
+    _site.probe(driver, "duty_rehearsal.fill_entry_log_form_for_test.5")
     outin_confirmation = driver.execute_script(
         ENTRY_FORM_CONFIRM_SCRIPT,
         {
@@ -1656,6 +1690,7 @@ def open_entry_log_form_for_manual(driver: webdriver.Chrome) -> dict[str, Any]:
     open_ap(driver, ENTRY_LOG_AP)
     time.sleep(1)
     before_controls = control_snapshot(driver)
+    _site.probe(driver, "duty_rehearsal.open_entry_log_form_for_manual.1", ('_selTIMEH', '_txtDATE'))
     form_ready = driver.execute_script("return Boolean(document.getElementById('_txtDATE') && document.getElementById('_selTIMEH'));")
     insert_result = {"ok": True, "skipped": True, "reason": "entry form already open"} if form_ready else click_insert_control(driver)
     time.sleep(2)
@@ -1669,6 +1704,7 @@ def open_entry_log_form_for_manual(driver: webdriver.Chrome) -> dict[str, Any]:
     }
 
 
+@_site.observed("duty_rehearsal.inspect_entry_log_format", completed=True)
 def inspect_entry_log_format(
     driver: webdriver.Chrome,
     action: dict[str, Any],
@@ -1690,10 +1726,12 @@ def inspect_entry_log_format(
     open_ap(driver, ENTRY_LOG_AP)
     time.sleep(1)
     before_controls = control_snapshot(driver)
+    _site.probe(driver, "duty_rehearsal.inspect_entry_log_format.1", ('_selTIMEH', '_txtDATE'))
     form_ready = driver.execute_script("return Boolean(document.getElementById('_txtDATE') && document.getElementById('_selTIMEH'));")
     insert_result = {"ok": True, "skipped": True, "reason": "entry form already open"} if form_ready else click_insert_control(driver)
     time.sleep(2)
     main_before_popup = control_snapshot(driver)
+    _site.probe(driver, "duty_rehearsal.inspect_entry_log_format.2")
     fill_result = driver.execute_script(
         """
         const values = arguments[0];
@@ -1732,11 +1770,14 @@ def inspect_entry_log_format(
         },
     )
     handles_before = set(driver.window_handles)
+    _site.probe(driver, "duty_rehearsal.inspect_entry_log_format.3")
     WebDriverWait(driver, 10).until(EC.element_to_be_clickable((By.ID, "_btnOpenWin"))).click()
+    _site.probe(driver, "duty_rehearsal.inspect_entry_log_format.4")
     WebDriverWait(driver, 10).until(lambda d: len(set(d.window_handles) - handles_before) == 1)
     popup_window = (set(driver.window_handles) - handles_before).pop()
     driver.switch_to.window(popup_window)
     popup_controls = control_snapshot(driver)
+    _site.probe(driver, "duty_rehearsal.inspect_entry_log_format.5", ('_chkUser',))
     popup_summary = driver.execute_script(
         """
         return {
@@ -1800,6 +1841,7 @@ class DutyCredentialsRejectedError(RuntimeError):
         super().__init__("帳號或密碼錯誤，已停止登入。")
 
 
+@_site.observed("duty_rehearsal.login", completed=True)
 def login(driver: webdriver.Chrome, user_id: str, password: str) -> dict:
     def require_authorized_login_page() -> None:
         try:
@@ -1819,14 +1861,18 @@ def login(driver: webdriver.Chrome, user_id: str, password: str) -> dict:
 
     wait = WebDriverWait(driver, 20)
     driver.get(f"{BASE_URL}/login119")
+    _site.probe(driver, "duty_rehearsal.login.open.1")
     require_authorized_login_page()
+    _site.probe(wait, "duty_rehearsal.login.1")
     username_field = wait.until(EC.presence_of_element_located((By.ID, "_txtUsername")))
     require_authorized_login_page()
     username_field.send_keys(user_id)
+    _site.probe(driver, "duty_rehearsal.login.2", ('_txtPassword',))
     password_field = driver.find_element(By.ID, "_txtPassword")
     require_authorized_login_page()
     password_field.send_keys(password)
     require_authorized_login_page()
+    _site.probe(driver, "duty_rehearsal.login.3", ('_txtUsername', 'hidFlag', 'ndppc'))
     method = driver.execute_script(
         """
         function structure(node) {
@@ -1893,6 +1939,7 @@ def login(driver: webdriver.Chrome, user_id: str, password: str) -> dict:
     return {}
 
 
+@_site.observed("duty_rehearsal.query_authenticated_person_name", completed=True)
 def query_authenticated_person_name(driver: webdriver.Chrome, user_id: str) -> str:
     """Read the logged-in person's name from the work-log form without saving."""
 
@@ -1901,6 +1948,7 @@ def query_authenticated_person_name(driver: webdriver.Chrome, user_id: str) -> s
         return ""
 
     def read_matching_names() -> list[str]:
+        _site.probe(driver, "duty_rehearsal.read_matching_names.1", ('_chkUser',))
         values = driver.execute_script(
             """
             const normalize = value => String(value || '').trim().toLowerCase();
@@ -1957,6 +2005,7 @@ def query_authenticated_person_name(driver: webdriver.Chrome, user_id: str) -> s
     if len(names) == 1:
         return names[0]
 
+    _site.probe(driver, "duty_rehearsal.query_authenticated_person_name.1", ('_areDescription', '_txtDATE'))
     form_ready = driver.execute_script(
         "return Boolean(document.getElementById('_txtDATE') && document.getElementById('_areDescription'));"
     )
@@ -1969,9 +2018,11 @@ def query_authenticated_person_name(driver: webdriver.Chrome, user_id: str) -> s
     return names[0] if len(names) == 1 else ""
 
 
+@_site.observed("duty_rehearsal.query_duty_sheet", completed=True)
 def query_duty_sheet(driver: webdriver.Chrome, target_roc_date: str) -> DutySheet:
     open_ap(driver, DUTY_TABLE_AP)
     try:
+        _site.probe(driver, "duty_rehearsal.query_duty_sheet.1", ('_btnQuery', '_btnSearch', '_txtTaskDate'))
         WebDriverWait(driver, 15, poll_frequency=0.25).until(
             lambda current_driver: bool(
                 current_driver.execute_script(
@@ -1993,6 +2044,7 @@ def query_duty_sheet(driver: webdriver.Chrome, target_roc_date: str) -> DutyShee
     if not js_click(driver, "_btnQuery") and not js_click(driver, "_btnSearch"):
         raise RuntimeError("勤務表查詢失敗：找不到查詢按鈕。")
     try:
+        _site.probe(driver, "duty_rehearsal.query_duty_sheet.2", ('_txtTaskDate',))
         WebDriverWait(driver, 15, poll_frequency=0.25).until(
             lambda current_driver: bool(
                 current_driver.execute_script(
@@ -2022,6 +2074,7 @@ def query_duty_sheet(driver: webdriver.Chrome, target_roc_date: str) -> DutyShee
         raise RuntimeError("勤務表讀取逾時：等待查詢結果超過 15 秒。") from exc
 
     def read_result():
+        _site.probe(driver, "duty_rehearsal.read_result.1", ('_txtTaskDate',))
         return driver.execute_script(
             """
         function cellText(cell) {
@@ -2197,6 +2250,7 @@ def query_duty_sheet(driver: webdriver.Chrome, target_roc_date: str) -> DutyShee
     if "captured_date" in data and data["captured_date"] != target_roc_date:
         raise RuntimeError("勤務表讀取失敗：查詢結果日期與要求日期不一致，已停止讀取。")
     if not data.get("rows"):
+        _site.probe(driver, "duty_rehearsal.query_duty_sheet.3")
         page_text = driver.execute_script(
             """
             const body = document.body ? document.body.innerText : '';
@@ -2242,6 +2296,7 @@ def query_duty_sheet(driver: webdriver.Chrome, target_roc_date: str) -> DutyShee
 def arm_query_completion_tracking(driver: webdriver.Chrome) -> float | None:
     """Track fresh query responses so an old completion message cannot be reused."""
 
+    _site.probe(driver, "duty_rehearsal.arm_query_completion_tracking.1")
     state = driver.execute_script(
         r"""
         const completionPattern = /QUY-000\s*[:：]\s*查詢完成|QUY-500\s*[:：]\s*查無資料/;
@@ -2349,6 +2404,7 @@ def wait_for_query_completion(
     expected_page = str(expected_page or "")
 
     def query_completed(current_driver: webdriver.Chrome) -> bool:
+        _site.probe(current_driver, "duty_rehearsal.query_completed.1", ('pageSelect',))
         state = current_driver.execute_script(
             r"""
             const text = document.body?.innerText || '';
@@ -2391,6 +2447,7 @@ def wait_for_query_completion(
             )
         return bool(state.get("completed")) and (bool(state.get("freshCompletion")) or navigated)
 
+    _site.probe(driver, "duty_rehearsal.wait_for_query_completion.1")
     WebDriverWait(driver, 8, poll_frequency=0.25).until(query_completed)
 
 
@@ -2603,6 +2660,7 @@ def query_visible_table(
 
     def capture_visible_page() -> list[list[str]]:
         if ap_name == WORK_LOG_AP:
+            _site.probe(driver, "duty_rehearsal.capture_visible_page.1")
             raw_rows = driver.execute_script(
                 r"""
                 const rows = Array.from(document.querySelectorAll('tr'));
@@ -2627,6 +2685,7 @@ def query_visible_table(
             return [row for row in raw_rows if len(row) >= 8 and row_in_query_range(row)]
 
         def entry_page_ready(current_driver):
+            _site.probe(current_driver, "duty_rehearsal.entry_page_ready.1")
             snapshot = current_driver.execute_script(ENTRY_QUERY_ROWS_SCRIPT)
             # Older callers' synthetic row lists carry no DOM continuation proof.
             snapshot = {"rows": snapshot} if isinstance(snapshot, list) else snapshot
@@ -2644,6 +2703,7 @@ def query_visible_table(
             return {"rows": raw}
 
         try:
+            _site.probe(driver, "duty_rehearsal.capture_visible_page.2")
             raw_rows = WebDriverWait(driver, 8, poll_frequency=0.25).until(entry_page_ready)["rows"]
         except TimeoutException as error:
             raise TimeoutException("出入查詢資料列尚未就緒，且沒有明確查無資料結果，已停止比對。") from error
@@ -2677,6 +2737,7 @@ def query_visible_table(
 
 
 def case_query_pages(driver: webdriver.Chrome) -> list[str]:
+    _site.probe(driver, "duty_rehearsal.case_query_pages.1", ('pageSelect',))
     pages = driver.execute_script(
         """
         const pageSelect = document.querySelector("select[name='pageSelect']");
@@ -2691,6 +2752,7 @@ def case_query_pages(driver: webdriver.Chrome) -> list[str]:
 
 def select_case_query_page(driver: webdriver.Chrome, page: str) -> None:
     try:
+        _site.probe(driver, "duty_rehearsal.select_case_query_page.1", ('pageSelect',))
         page_select = driver.find_element(By.CSS_SELECTOR, "select[name='pageSelect']")
         option = page_select.find_element(By.CSS_SELECTOR, f"option[value='{page}']")
         option.click()
@@ -2699,7 +2761,9 @@ def select_case_query_page(driver: webdriver.Chrome, page: str) -> None:
         raise RuntimeError(f"案件查詢無法以原生事件切換至第 {page} 頁。") from exc
 
 
+@_site.observed("duty_rehearsal.capture_case_query_table", completed=True)
 def capture_case_query_table(driver: webdriver.Chrome) -> dict[str, Any]:
+    _site.probe(driver, "duty_rehearsal.capture_case_query_table.1")
     captured_table = driver.execute_script(
         r"""
         const text = (element) => (element.innerText || element.textContent || element.value || '').trim();
@@ -2767,6 +2831,7 @@ def capture_case_query_table(driver: webdriver.Chrome) -> dict[str, Any]:
     return captured_table if isinstance(captured_table, dict) else {"headers": [], "rows": []}
 
 
+@_site.observed("duty_rehearsal.query_cases", completed=True)
 def query_cases(driver: webdriver.Chrome, target_roc_date: str) -> list[CaseRecord]:
     open_ap(driver, CASE_QUERY_AP)
     if not wait_for_form_controls(driver, ("_btnQuery",), timeout=5):

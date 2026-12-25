@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from app_core import site_observation as _site
 import threading
 from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from urllib.parse import urlsplit
@@ -112,6 +113,7 @@ class BrigadeFormWorker(QObject):
         self.stateChanged.emit(self.record_id, status, message)
 
     @Slot()
+    @_site.observed("duty_sheet_worker.run")
     def run(self) -> None:
         driver = None
         quit_browser = None
@@ -133,15 +135,18 @@ class BrigadeFormWorker(QObject):
             if self.stop_requested.is_set():
                 return
             driver.get(BRIGADE_FORM_URL)
+            _site.probe(driver, "duty_sheet_worker.run.open.1")
             if self.stop_requested.is_set():
                 return
             address = urlsplit(driver.current_url)
             if address.scheme != "https" or address.hostname != "docs.google.com" or "/forms/" not in address.path:
                 raise ValueError("無法開啟 Google 表單，請檢查網路或登入狀態。")
+            _site.probe(driver, "duty_sheet_worker.run.1")
             WebDriverWait(driver, 25).until(lambda candidate: candidate.find_elements(By.CSS_SELECTOR, "[role=listitem]"))
             if self.stop_requested.is_set():
                 return
             if future is not None:
+                _site.probe(driver, "duty_sheet_worker.run.2", ('e8f0fe',))
                 driver.execute_script("""
                     const form = document.querySelector('form');
                     if (!form) throw new Error('form unavailable');
@@ -163,6 +168,7 @@ class BrigadeFormWorker(QObject):
                             raise ValueError("大隊表單視窗已關閉，請在勤務完成後重新開啟。")
                 if self.stop_requested.is_set():
                     return
+                _site.probe(driver, "duty_sheet_worker.run.3", ('sinposmart-duty-waiting',))
                 driver.execute_script("""
                     const form = document.querySelector('form');
                     if (form) form.inert = false;
@@ -183,6 +189,7 @@ class BrigadeFormWorker(QObject):
                 for item in self.draft.get("comparisons", [])
             )
             banner_lines.extend(f"請確認：{warning}" for warning in self.draft.get("warnings", []))
+            _site.probe(driver, "duty_sheet_worker.run.4", ('e8f0fe',))
             driver.execute_script("""
                 const banner = document.createElement('div');
                 banner.textContent = arguments[0];
@@ -196,8 +203,10 @@ class BrigadeFormWorker(QObject):
                     address = urlsplit(driver.current_url)
                     if address.scheme != "https" or address.hostname != "docs.google.com" or "/forms/" not in address.path:
                         break
+                    _site.probe(driver, "duty_sheet_worker.run.5")
                     questions = driver.find_elements(By.CSS_SELECTOR, "[role=listitem]")
                     if not questions:
+                        _site.probe(driver, "duty_sheet_worker.run.6")
                         text = driver.find_element(By.TAG_NAME, "body").text
                         if any(phrase in text for phrase in ("已記錄你的回覆", "已記錄您的回覆", "您的回覆已記錄")):
                             self._record("submitted", "已確認 Google 表單回覆送出。")

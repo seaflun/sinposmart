@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from app_core import site_observation as _site
 import importlib
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -137,6 +138,7 @@ class ScheduleCaptureService:
             str(request.actor_name or "").strip(),
         )
 
+    @_site.observed("schedule_capture_service.capture", completed=True)
     def capture(
         self,
         request: ScheduleCaptureRequest,
@@ -144,14 +146,16 @@ class ScheduleCaptureService:
         status_callback: Callable[[str], None] | None = None,
     ) -> ScheduleSnapshot:
         request = self.validate(request)
+        from app_core import site_observation
+
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="sinposmart-live") as executor:
             schedule_future = executor.submit(
-                self.capture_schedule,
+                site_observation.bind(self.capture_schedule),
                 request,
                 status_callback=status_callback,
             )
             comparison_future = executor.submit(
-                self.capture_comparisons,
+                site_observation.bind(self.capture_comparisons),
                 request,
                 status_callback=status_callback,
             )

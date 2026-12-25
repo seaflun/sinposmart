@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from app_core import site_observation as _site
 import importlib
 import json
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
@@ -182,6 +183,7 @@ class DutySubmissionService:
             background=bool(request.background),
         )
 
+    @_site.observed("duty_submission_service.execute")
     def execute(
         self,
         request: DutySubmissionRequest,
@@ -738,6 +740,7 @@ class DutySubmissionService:
             if details and details.get("unreturned_entry_at"):
                 session.known_open_departures[str(action["target"])] = details["unreturned_entry_at"]
 
+    @_site.observed("duty_submission_service.execute_with_browser_session")
     def execute_with_browser_session(
         self,
         request: DutySubmissionRequest,

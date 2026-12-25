@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from app_core import site_observation as _site
 import json
 import csv
 import io
@@ -357,6 +358,7 @@ def readback_with_recovery(driver, verify, reopen, failure_message):
         raise DutyBaseReadbackUnavailable(failure_message) from exc
 
 
+@_site.observed("rest_time_automation.submit_rest_entries")
 def submit_rest_entries(
     user_id: str,
     password: str,
@@ -459,6 +461,7 @@ def submit_rest_entries(
             close_duty_base_browser(driver)
 
 
+@_site.observed("rest_time_automation.submit_monthly_base_entries")
 def submit_monthly_base_entries(
     user_id: str,
     password: str,
@@ -848,7 +851,7 @@ def download_monthly_base_csv(gid=MONTHLY_BASE_SHEET_GID) -> str:
     url = MONTHLY_BASE_EXPORT_URL.format(sheet_id=MONTHLY_BASE_SHEET_ID, query=query)
     try:
         with urlopen(url, timeout=20) as response:
-            return response.read().decode("utf-8-sig")
+            return _site.download("rest.sheet", response.read()).decode("utf-8-sig")
     except HTTPError as exc:
         if exc.code == 401:
             raise RuntimeError("固定 Google 試算表目前不允許程式直接讀取（401 Unauthorized）。請先改成可直接檢視/匯出，或改提供本機同步來源。") from exc
@@ -867,6 +870,7 @@ def translate_monthly_base_code(code: str, day: int, person_name: str) -> str:
 def select_base_month(driver, roc_year: int, month: int, *, acknowledge_alerts: bool = False) -> None:
     def select_and_query(script, *args):
         try:
+            _site.probe(driver, "rest_time_automation.select_and_query.1")
             return driver.execute_script(script, *args)
         except UnexpectedAlertPresentException as exc:
             if not acknowledge_alerts:
@@ -937,6 +941,7 @@ def select_base_month(driver, roc_year: int, month: int, *, acknowledge_alerts: 
         return actual is not None
 
     try:
+        _site.probe(driver, "rest_time_automation.select_base_month.1")
         WebDriverWait(driver, 20).until(month_ready)
     except TimeoutException as exc:
         if acknowledge_alerts:
@@ -1008,6 +1013,7 @@ const row = rows.length === 1 ? rows[0] : null;
 
 def fill_monthly_base_row(driver, person_name: str, day_symbols: dict[int, str], days: int) -> int:
     payload = {str(day): symbol for day, symbol in day_symbols.items()}
+    _site.probe(driver, "rest_time_automation.fill_monthly_base_row.1")
     result = driver.execute_script(
         MONTHLY_BASE_ROW_SCRIPT + """
         if (!row) return null;
@@ -1035,6 +1041,7 @@ def fill_monthly_base_row(driver, person_name: str, day_symbols: dict[int, str],
 
 
 def read_monthly_base_row(driver, person_name: str, days: int) -> dict[int, str]:
+    _site.probe(driver, "rest_time_automation.read_monthly_base_row.1")
     result = driver.execute_script(
         MONTHLY_BASE_ROW_SCRIPT + """
         if (!row) return null;
@@ -1059,6 +1066,7 @@ def monthly_day_symbols(values: dict[int, str]) -> dict[int, str]:
 
 
 def wait_for_person_name_row(driver, person_name: str, *, previous_marker: str = "") -> None:
+    _site.probe(driver, "rest_time_automation.wait_for_person_name_row.1")
     WebDriverWait(driver, 20).until(
         lambda d: d.execute_script(
             MONTHLY_BASE_ROW_SCRIPT + """
@@ -1071,6 +1079,7 @@ def wait_for_person_name_row(driver, person_name: str, *, previous_marker: str =
 
 def mark_monthly_base_row(driver, person_name: str) -> str:
     marker = uuid4().hex
+    _site.probe(driver, "rest_time_automation.mark_monthly_base_row.1")
     marked = driver.execute_script(
         MONTHLY_BASE_ROW_SCRIPT + """
         if (!row) return false;
@@ -1087,6 +1096,7 @@ def click_person_row_save(driver, person_name: str) -> None:
     if not row_marker:
         raise RuntimeError(f"無法確認 {person_name} 的個人儲存列。")
     try:
+        _site.probe(driver, "rest_time_automation.click_person_row_save.1")
         clicked = driver.execute_script(
             MONTHLY_BASE_ROW_SCRIPT + """
             if (!row) return false;
@@ -1154,6 +1164,7 @@ def wait_for_main_table(driver, *, acknowledge_alerts: bool = False) -> None:
         if acknowledge_alerts and acknowledge_base_page_alert(candidate):
             return False
         try:
+            _site.probe(candidate, "rest_time_automation.page_ready.1")
             return candidate.execute_script("return document.body && document.body.innerText.includes('勤務基準表');")
         except UnexpectedAlertPresentException as exc:
             if not acknowledge_alerts:
@@ -1161,11 +1172,13 @@ def wait_for_main_table(driver, *, acknowledge_alerts: bool = False) -> None:
             acknowledge_base_page_alert(candidate, exc)
             return False
 
+    _site.probe(driver, "rest_time_automation.wait_for_main_table.1")
     WebDriverWait(driver, 20).until(page_ready)
 
 
 def current_page_text(driver) -> str:
     try:
+        _site.probe(driver, "rest_time_automation.current_page_text.1")
         return driver.execute_script(
             """
             const body = document.body ? document.body.innerText : '';
@@ -1203,6 +1216,7 @@ def find_person_link(
     *,
     strict_target_name: bool = False,
 ) -> PersonLink:
+    _site.probe(driver, "rest_time_automation.find_person_link.1")
     links = driver.execute_script(
         """
         return Array.from(document.querySelectorAll('a._name')).map((a, index) => ({
@@ -1272,6 +1286,7 @@ def find_person_link(
 
 def open_person_popup(driver, person: PersonLink) -> None:
     before = set(driver.window_handles)
+    _site.probe(driver, "rest_time_automation.open_person_popup.1")
     clicked = driver.execute_script(
         """
         const links = Array.from(document.querySelectorAll('a._name'));
@@ -1289,15 +1304,18 @@ def open_person_popup(driver, person: PersonLink) -> None:
     )
     if not clicked:
         raise RuntimeError(f"無法確認 {person.name} 的個人連結。")
+    _site.probe(driver, "rest_time_automation.open_person_popup.2")
     windows = WebDriverWait(driver, 20).until(lambda d: set(d.window_handles) - before)
     if len(windows) != 1:
         raise RuntimeError("無法唯一辨識本人的休息時間視窗。")
     driver.switch_to.window(windows.pop())
+    _site.probe(driver, "rest_time_automation.open_person_popup.3")
     WebDriverWait(driver, 20).until(EC.presence_of_element_located((By.ID, "_selOFFTYPE")))
 
 
 def read_rest_popup(driver, roc_year: int, month: int) -> list[RestPopupRow] | None:
     from app_core.overtime import rest_time_fields
+    _site.probe(driver, "rest_time_automation.read_rest_popup.1", ('_btnInsert', '_selLEAVETYPE', '_selOFFTYPE', '_selTASKDATE'))
     result = driver.execute_script(
         r"""
         if (!document.getElementById('_selOFFTYPE') || !document.getElementById('_btnInsert')) return null;
@@ -1414,6 +1432,7 @@ def wait_for_rest_popup(driver, roc_year: int, month: int, expected: Counter | N
         return False
 
     try:
+        _site.probe(driver, "rest_time_automation.wait_for_rest_popup.1")
         return WebDriverWait(driver, 20).until(read_confirmed)[0]
     except TimeoutException as exc:
         raise DutyBaseReadbackUnavailable("無法確認網站休息時間清單的內容，已停止登打。") from exc
@@ -1463,6 +1482,7 @@ def reconcile_rest_popup(driver, roc_year, month, entries, *, confirmed_days, st
         interrupted = False
         try:
             try:
+                _site.probe(driver, "rest_time_automation.reconcile_rest_popup.1")
                 button.click()
             except UnexpectedAlertPresentException:
                 pass
@@ -1496,6 +1516,7 @@ def reconcile_rest_popup(driver, roc_year, month, entries, *, confirmed_days, st
     return len(pending), len(entries) - len(pending), len(deleted), expected
 
 
+@_site.observed("rest_time_automation.synchronize_person_rest")
 def synchronize_person_rest(driver, person, roc_year, month, entries, *, confirmed_days=None, status, report_stage,
                             reopen=None):
     parent_window = driver.current_window_handle
@@ -1552,6 +1573,7 @@ def fill_and_insert_entry(driver, entry: RestEntry) -> None:
     confirmed = wait_for_alert_if_any(driver)
     if not clicked and not confirmed:
         raise RuntimeError("找不到新增按鈕。")
+    _site.probe(driver, "rest_time_automation.fill_and_insert_entry.1")
     WebDriverWait(driver, 20).until(EC.presence_of_element_located((By.ID, "_selOFFTYPE")))
 
 
@@ -1575,6 +1597,7 @@ function selectOption(id, value) {
 
 
 def set_form_values(driver, entry: RestEntry) -> None:
+    _site.probe(driver, "rest_time_automation.set_form_values.1", ('_selTASKDATE',))
     result = driver.execute_script(
         REST_FORM_OPTION_SCRIPT + """
         function setByOptionText(id, text) {
@@ -1608,6 +1631,7 @@ def set_form_values(driver, entry: RestEntry) -> None:
         f"{entry.start_day:02d}", f"{entry.start_hour:02d}",
         f"{entry.end_day:02d}", f"{entry.end_hour:02d}",
     )
+    _site.probe(driver, "rest_time_automation.set_form_values.2")
     WebDriverWait(driver, 10).until(
         lambda d: d.execute_script(
             REST_FORM_OPTION_SCRIPT + """
@@ -1623,6 +1647,7 @@ def set_form_values(driver, entry: RestEntry) -> None:
         )
     )
 
+    _site.probe(driver, "rest_time_automation.set_form_values.3", ('_txtSumHour',))
     result = driver.execute_script(
         REST_FORM_OPTION_SCRIPT + """
         const fields = [

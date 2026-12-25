@@ -28,6 +28,7 @@ PACKAGE_DIR = Path(__file__).resolve().parents[1]
 if str(PACKAGE_DIR) not in sys.path:
     sys.path.insert(0, str(PACKAGE_DIR))
 
+from app_core import site_observation as _site
 from app_core.diagnostics_service import sanitize_diagnostic_value
 from app_core.duty_sheet_service import daily_commander_from_role_summary
 from app_core.scheduled_folder_service import DAILY_SCREENSHOT_DIR, NIGHT_SCREENSHOT_DIR
@@ -1080,6 +1081,7 @@ def read_rotation_cells(driver, target_date):
             rt.select_base_month(driver, year, month, acknowledge_alerts=True)
         if rt.extract_base_month_from_text(rt.current_page_text(driver)) != (year, month):
             raise RuntimeError("勤務基準表月份無法確認，已停止登打。")
+        _site.probe(driver, "sinposmart_1.read_rotation_cells.1")
         rows = driver.execute_script("""
             return Array.from(document.querySelectorAll('tr'))
               .filter(r => r.offsetWidth && !r.querySelector('table') && r.querySelector('textarea'))
@@ -1377,6 +1379,7 @@ def super_js_execute(driver, element_id, action="click", value=""):
     }
     return deepScan(window.top);
     """
+    _site.probe(driver, "sinposmart_1.super_js_execute.1")
     return driver.execute_script(js_code, element_id, action, value)
 
 def accept_pending_alerts(driver, timeout=2):
@@ -1415,6 +1418,7 @@ def wait_for_popup_close_and_return_to_main(driver, wait, main_window, popup_win
             return False
 
     try:
+        _site.probe(wait, "sinposmart_1.wait_for_popup_close_and_return_to_main.1")
         wait.until(main_window_restored)
     except TimeoutException as error:
         raise RuntimeError(
@@ -1434,7 +1438,9 @@ def step_login(driver, uid, pwd):
 
 def step_navigate_menu(driver, wait):
     log_status("➡️ 正在開啟勤務分配表維護(外勤)...")
+    _site.probe(wait, "sinposmart_1.step_navigate_menu.1")
     wait.until(EC.frame_to_be_available_and_switch_to_it("ehrFrame"))
+    _site.probe(driver, "sinposmart_1.step_navigate_menu.2")
     driver.execute_script("""
         function bClick(w){
             var i=w.document.getElementsByName('nodeIcon1');
@@ -1454,12 +1460,14 @@ def step_navigate_to_task_table(driver, wait, target_date=""):
     state = {"navigation_phase": "menu_frame", "rejection_code": "frame_unavailable"}
     try:
         driver.switch_to.default_content()
+        _site.probe(wait, "sinposmart_1.step_navigate_to_task_table.1")
         wait.until(EC.frame_to_be_available_and_switch_to_it("ehrFrame"))
     except Exception:
         raise _mission_failure("navigation", target_date, state, stage="vehicle_form_open") from None
 
     state = {"navigation_phase": "menu_click", "rejection_code": "menu_item_unconfirmed"}
     try:
+        _site.probe(driver, "sinposmart_1.step_navigate_to_task_table.2")
         clicked = driver.execute_script("""
         const url = new URL(window.top.location.href);
         if (url.origin !== 'https://dutymgt.tyfd.gov.tw' || !url.pathname.startsWith('/tyfd119/')) return false;
@@ -1491,13 +1499,16 @@ def step_navigate_to_task_table(driver, wait, target_date=""):
         def query_ready(candidate):
             nonlocal state
             driver.switch_to.default_content()
+            _site.probe(driver, "sinposmart_1.query_ready.1")
             observed = driver.execute_script(_MISSION_FORM_JS, target_date, [], "query_ready", "", {})
             state = observed if isinstance(observed, dict) else {}
             return state.get("ready") is True
+        _site.probe(wait, "sinposmart_1.step_navigate_to_task_table.3")
         wait.until(query_ready)
         phase = "initial_query_start"
         token = str(time.monotonic_ns())
         try:
+            _site.probe(driver, "sinposmart_1.step_navigate_to_task_table.4")
             started = driver.execute_script(_MISSION_FORM_JS, target_date, [], "prepare_query", token, {})
         except UnexpectedAlertPresentException:
             started = None
@@ -1508,10 +1519,12 @@ def step_navigate_to_task_table(driver, wait, target_date=""):
         def query_finished(candidate):
             nonlocal state
             driver.switch_to.default_content()
+            _site.probe(driver, "sinposmart_1.query_finished.1")
             observed = driver.execute_script(_MISSION_FORM_JS, target_date, [], "read", token, {})
             if isinstance(observed, dict):
                 state = observed
             return isinstance(observed, dict) and isinstance(observed.get("values"), dict)
+        _site.probe(wait, "sinposmart_1.step_navigate_to_task_table.5")
         wait.until(query_finished)
     except Exception:
         raise _mission_failure("navigation", target_date, {**state, "navigation_phase": phase}, stage="vehicle_form_open") from None
@@ -1524,6 +1537,7 @@ def step_open_mission_vehicle_settings(driver, target_date):
         if not re.fullmatch(r"\d{7}", str(target_date)):
             raise ValueError("invalid mission date")
         driver.switch_to.default_content()
+        _site.probe(driver, "sinposmart_1.step_open_mission_vehicle_settings.1")
         observed = driver.execute_script(_MISSION_FORM_JS, target_date, [], "open_vehicles", "", {})
         if isinstance(observed, dict):
             state.update(observed)
@@ -1536,9 +1550,11 @@ def step_open_mission_vehicle_settings(driver, target_date):
 def step_prepare_content(driver, wait):
     log_status("➡️ 等待勤務基準表載入...")
     driver.switch_to.default_content()
+    _site.probe(wait, "sinposmart_1.step_prepare_content.1")
     wait.until(EC.frame_to_be_available_and_switch_to_it("ehrFrame"))
     for i in range(5):
         try:
+            _site.probe(wait, "sinposmart_1.step_prepare_content.2")
             wait.until(EC.frame_to_be_available_and_switch_to_it("contentFrame"))
             return True
         except TimeoutException:
@@ -1550,6 +1566,7 @@ def click_duty_query_button_when_ready(driver, wait, target_date, *, prewrite=Fa
     log_status("⏳ 等待勤務基準表日期與查詢按鈕就緒...")
 
     def click_query(candidate):
+        _site.probe(candidate, "sinposmart_1.click_query.1", ('_btnQuery', '_txtTaskDate'))
         return candidate.execute_script(r"""
             const expectedDate = String(arguments[0]).trim();
             function isVisibleAndEnabled(element) {
@@ -1587,6 +1604,7 @@ def click_duty_query_button_when_ready(driver, wait, target_date, *, prewrite=Fa
         """, target_date) is True
 
     try:
+        _site.probe(wait, "sinposmart_1.click_duty_query_button_when_ready.1")
         wait.until(click_query)
     except TimeoutException as error:
         message = "勤務基準表日期或查詢按鈕逾時，未執行登打。"
@@ -1608,6 +1626,7 @@ def wait_for_duty_query_completion(driver, wait, *, prewrite=False, expected_mod
     log_status("⏳ 等待勤務表查詢完成...")
 
     def query_completed(candidate):
+        _site.probe(candidate, "sinposmart_1.query_completed.1", ('_pln_8_1',))
         mode = candidate.execute_script(_DUTY_POSTBACK_FORM_JS + r"""
             const expected = String(arguments[0] || '').trim();
             if (!current || current.doc.readyState !== 'complete' || current.doc.__sinposmartQueryPending ||
@@ -1628,6 +1647,7 @@ def wait_for_duty_query_completion(driver, wait, *, prewrite=False, expected_mod
         return mode if not expected_mode or mode == expected_mode else False
 
     try:
+        _site.probe(wait, "sinposmart_1.wait_for_duty_query_completion.1")
         return wait.until(query_completed)
     except TimeoutException as error:
         message = (
@@ -1645,6 +1665,7 @@ def click_duty_existing_delete_and_accept_alert(driver):
     log_status("⏳ 刪除既有勤務表，等待網站提醒...")
 
     try:
+        _site.probe(driver, "sinposmart_1.click_duty_existing_delete_and_accept_alert.1", ('_areMEMO', '_btnDelete', '_pln_8_1'))
         clicked = driver.execute_script(_DUTY_POSTBACK_FORM_JS + r"""
             if (!current || current.doc.readyState !== 'complete') return false;
             const {doc, form, date} = current;
@@ -1668,6 +1689,7 @@ def click_duty_existing_delete_and_accept_alert(driver):
         # Chrome may return null while a synchronous confirm is still open.
         # A null result does not prove that no click was sent; never retry it.
         try:
+            _site.probe(driver, "sinposmart_1.click_duty_existing_delete_and_accept_alert.2")
             WebDriverWait(driver, 3).until(EC.alert_is_present())
         except TimeoutException as error:
             raise RuntimeError(
@@ -1690,6 +1712,7 @@ def ensure_existing_duty_delete(driver):
 def wait_for_duty_result_grid(driver, wait, *, expected_columns=1):
     log_status("⏳ 等待勤務設定後的表格載入...")
     try:
+        _site.probe(wait, "sinposmart_1.wait_for_duty_result_grid.1")
         wait.until(lambda candidate: (
             all(super_js_execute(candidate, f"_pln_8_{index}", "editable")
                 for index in range(1, expected_columns + 1))
@@ -1706,6 +1729,7 @@ def click_duty_external_setup_button_when_ready(driver, wait):
     log_status("⏳ 等待設定勤務項目按鈕就緒...")
 
     def click_button(candidate):
+        _site.probe(candidate, "sinposmart_1.click_button.1")
         return candidate.execute_script(r"""
             function findById(win, targetId) {
                 let element = null;
@@ -1738,6 +1762,7 @@ def click_duty_external_setup_button_when_ready(driver, wait):
         """) is True
 
     try:
+        _site.probe(wait, "sinposmart_1.click_duty_external_setup_button_when_ready.1")
         wait.until(click_button)
     except TimeoutException as error:
         raise RuntimeError(
@@ -1747,6 +1772,7 @@ def click_duty_external_setup_button_when_ready(driver, wait):
 
 
 def read_duty_number_leave_rows(driver):
+    _site.probe(driver, "sinposmart_1.read_duty_number_leave_rows.1")
     return driver.execute_script(r"""
         function cellText(cell) {
             return cell ? (cell.innerText || cell.textContent || '').trim() : '';
@@ -1787,6 +1813,7 @@ class DutyNumberPopupOpenError(RuntimeError):
 
 
 def _click_duty_number_popup_button(driver):
+    _site.probe(driver, "sinposmart_1._click_duty_number_popup_button.1")
     return driver.execute_script(r"""
         const targetId = arguments[0];
         function findById(win) {
@@ -1846,6 +1873,7 @@ def open_duty_number_popup(driver, wait):
         raise DutyNumberPopupOpenError(diagnostic)
 
     try:
+        _site.probe(wait, "sinposmart_1.open_duty_number_popup.1")
         popup_handles = wait.until(
             lambda candidate: [
                 handle for handle in candidate.window_handles if handle not in before_handles
@@ -1863,6 +1891,7 @@ def open_duty_number_popup(driver, wait):
     popup_handle = popup_handles[0]
     try:
         driver.switch_to.window(popup_handle)
+        _site.probe(driver, "sinposmart_1.open_duty_number_popup.2")
         WebDriverWait(driver, 10).until(EC.presence_of_element_located((By.ID, "_btnSave")))
     except Exception as error:
         diagnostic["window_count_after"] = _duty_number_popup_window_count(
@@ -1974,8 +2003,10 @@ def save_duty_number_popup(driver, wait, daily_commander, main_window):
         return true;
     }})();
     """
+    _site.probe(driver, "sinposmart_1.save_duty_number_popup.1")
     driver.execute_script(js_select_v2)
     time.sleep(0.5)
+    _site.probe(driver, "sinposmart_1.save_duty_number_popup.2", ('_btnSave',))
     driver.find_element(By.ID, "_btnSave").click()
     accept_pending_alerts(driver, timeout=3)
     wait_for_popup_close_and_return_to_main(
@@ -2001,6 +2032,7 @@ def step_config_popups(driver, wait, out_duty_names, daily_commander, main_windo
     before = set(driver.window_handles)
     click_duty_external_setup_button_when_ready(driver, wait)
     try:
+        _site.probe(wait, "sinposmart_1.step_config_popups.1")
         opened = wait.until(lambda d: set(d.window_handles) - before)
     except TimeoutException as error:
         raise RuntimeError("外勤設定視窗未開啟，已停止登打。") from error
@@ -2012,6 +2044,7 @@ def step_config_popups(driver, wait, out_duty_names, daily_commander, main_windo
         driver.switch_to.window(h)
         stage = "等待外勤欄位"
         time.sleep(1.5)
+        _site.probe(wait, "sinposmart_1.step_config_popups.2")
         item_inputs = {
             i: wait.until(EC.presence_of_element_located((By.ID, f"_txtNAME{i}")))
             for i in range(2, 9)
@@ -2033,6 +2066,7 @@ def step_config_popups(driver, wait, out_duty_names, daily_commander, main_windo
 
         time.sleep(0.5)
         stage = "等待儲存按鈕"
+        _site.probe(wait, "sinposmart_1.step_config_popups.3")
         save = wait.until(EC.element_to_be_clickable((By.ID, "_btnSave")))
         stage = "按下儲存，結果待核對"
         save.click()
@@ -2060,6 +2094,7 @@ def step_select_vehicles_popup(driver, wait, main_window, cars_dict, *, target_d
         return handles[0] if len(handles) == 1 else False
 
     try:
+        _site.probe(wait, "sinposmart_1.step_select_vehicles_popup.1")
         popup = wait.until(find_popup)
     except TimeoutException:
         raise RuntimeError("救災任務編組表車輛設定視窗未確認，已停止後續登打。") from None
@@ -2117,6 +2152,7 @@ def step_select_vehicles_popup(driver, wait, main_window, cars_dict, *, target_d
 
     def fill(candidate):
         nonlocal state
+        _site.probe(candidate, "sinposmart_1.fill.1")
         result = candidate.execute_script(vehicle_form, "fill", values)
         state = result if isinstance(result, dict) else {}
         return result is True
@@ -2124,6 +2160,7 @@ def step_select_vehicles_popup(driver, wait, main_window, cars_dict, *, target_d
     try:
         driver.switch_to.window(popup)
         try:
+            _site.probe(wait, "sinposmart_1.step_select_vehicles_popup.2")
             wait.until(fill)
         except TimeoutException:
             if not target_date or state.get("rejection_code") == "unauthorized_origin":
@@ -2132,9 +2169,11 @@ def step_select_vehicles_popup(driver, wait, main_window, cars_dict, *, target_d
             driver.close()
             driver.switch_to.window(main_window)
             step_open_mission_vehicle_settings(driver, target_date)
+            _site.probe(wait, "sinposmart_1.step_select_vehicles_popup.3")
             popup = wait.until(find_popup)
             driver.switch_to.window(popup)
             try:
+                _site.probe(wait, "sinposmart_1.step_select_vehicles_popup.4")
                 wait.until(fill)
             except TimeoutException:
                 raise _mission_failure("vehicle_options_unconfirmed", target_date, state, stage="vehicle_form_open") from None
@@ -2148,6 +2187,7 @@ def step_select_vehicles_popup(driver, wait, main_window, cars_dict, *, target_d
             def submit(candidate):
                 nonlocal dispatched, click_confirmed
                 dispatched = True
+                _site.probe(candidate, "sinposmart_1.submit.1")
                 result = candidate.execute_script(vehicle_form, "save", values)
                 click_confirmed = result is True
                 if result is False:
@@ -2155,6 +2195,7 @@ def step_select_vehicles_popup(driver, wait, main_window, cars_dict, *, target_d
                 return result is not False
 
             try:
+                _site.probe(wait, "sinposmart_1.step_select_vehicles_popup.5")
                 wait.until(submit)
             except UnexpectedAlertPresentException as error:
                 if error.alert_text:
@@ -2178,6 +2219,7 @@ def step_select_vehicles_popup(driver, wait, main_window, cars_dict, *, target_d
             if attempt < 2 and (click_confirmed or rejected) and popup in driver.window_handles:
                 driver.switch_to.window(popup)
                 try:
+                    _site.probe(wait, "sinposmart_1.step_select_vehicles_popup.6")
                     wait.until(fill)
                 except TimeoutException:
                     raise _mission_failure(
@@ -2255,6 +2297,7 @@ def resolve_duty_annotation_field(driver, *, target_date="", prewrite=False, set
 
     def check(candidate):
         nonlocal reason
+        _site.probe(candidate, "sinposmart_1.check.1")
         metadata = candidate.execute_script(script, target_date, not (prewrite and setup))
         if isinstance(metadata, dict):
             if metadata.get("field_id") == "_areMEMO" and isinstance(metadata.get("frame_path"), list):
@@ -2266,6 +2309,7 @@ def resolve_duty_annotation_field(driver, *, target_date="", prewrite=False, set
         raise RuntimeError(f"勤務表附記（{stage}）{detail}，未執行登打。")
 
     try:
+        _site.probe(driver, "sinposmart_1.resolve_duty_annotation_field.1")
         return WebDriverWait(driver, timeout, poll_frequency=0.4).until(check)
     except TimeoutException as error:
         failure = DutyQueryPrewriteTimeout if prewrite else RuntimeError
@@ -2316,6 +2360,7 @@ def step_batch_fill_duty(driver, duty_map):
     return {filled_ids: filled};
     """
     try:
+        _site.probe(driver, "sinposmart_1.step_batch_fill_duty.1")
         result = driver.execute_script(js_fill, duty_map)
     except Exception as error:
         raise RuntimeError("勤務基準表欄位填寫失敗，未執行儲存。") from error
@@ -2359,6 +2404,7 @@ def start_duty_postback(driver, target_date, button_id):
         raise ValueError("不支援的勤務表動作。")
     token = str(time.monotonic_ns())
     driver.switch_to.default_content()
+    _site.probe(driver, "sinposmart_1.start_duty_postback.1")
     prepared = driver.execute_script(_DUTY_POSTBACK_FORM_JS + r"""
         const [expectedDate, token, buttonId] = arguments;
         if (!current || current.doc.readyState !== 'complete') return false;
@@ -2372,6 +2418,7 @@ def start_duty_postback(driver, target_date, button_id):
     if prepared is not True:
         raise RuntimeError(f"勤務基準表{action}欄位尚未就緒，{action}未啟動。")
     try:
+        _site.probe(driver, "sinposmart_1.start_duty_postback.2")
         clicked = driver.execute_script(_DUTY_POSTBACK_FORM_JS + r"""
             const [expectedDate, token, buttonId] = arguments;
             if (!current || current.doc.__sinposmartDutyPostbackToken !== token ||
@@ -2392,6 +2439,7 @@ def wait_for_duty_postback(driver, wait, target_date, token, *, field_ids=(), re
     """只接受標記文件被替換後，同一勤務表文件的欄位讀值。"""
     def read_fresh(candidate):
         candidate.switch_to.default_content()
+        _site.probe(candidate, "sinposmart_1.read_fresh.1", ('_btnDelete', '_pln_8_1'))
         return candidate.execute_script(_DUTY_POSTBACK_FORM_JS + r"""
             const [expectedDate, token, fieldIds, requireExisting] = arguments;
             if (!current || current.doc.__sinposmartDutyPostbackToken === token ||
@@ -2408,6 +2456,7 @@ def wait_for_duty_postback(driver, wait, target_date, token, *, field_ids=(), re
             return {values};
         """, target_date, token, list(field_ids), require_existing)
     try:
+        _site.probe(wait, "sinposmart_1.wait_for_duty_postback.1")
         result = wait.until(read_fresh)
     except TimeoutException as error:
         raise RuntimeError("勤務基準表已嘗試儲存，但重新載入或讀回逾時，尚未確認完成。") from error
@@ -2700,6 +2749,7 @@ def step_fill_mission_cells(driver, mission_map, target_date="", *, wait=None, s
         state = {"operation": mode}
         try:
             driver.switch_to.default_content()
+            _site.probe(driver, "sinposmart_1.script.1")
             observed = driver.execute_script(_MISSION_FORM_JS, target_date, fields, mode, token, mission_map)
         except UnexpectedAlertPresentException as exc:
             state.update(rejection_code="browser_script_error", exception_type=type(exc).__name__)
@@ -2724,11 +2774,13 @@ def step_fill_mission_cells(driver, mission_map, target_date="", *, wait=None, s
             script("read", token)
             values = state.get("values")
             return values if isinstance(values, dict) else False
+        _site.probe(wait, "sinposmart_1.fresh.1")
         return wait.until(read)
 
     def execute():
         nonlocal stage, reason, save_attempted
         for attempt in range(2):
+            _site.probe(wait, "sinposmart_1.execute.1")
             wait.until(ready)
             reason = "fill_failed"
             token = str(time.monotonic_ns())
@@ -2783,6 +2835,7 @@ def step_fill_mission_cells(driver, mission_map, target_date="", *, wait=None, s
     return {"status": "saved", "verified": True, "found_ids": fields, "save_found": True}
 
 def read_mission_cells(driver, mission_map):
+    _site.probe(driver, "sinposmart_1.read_mission_cells.1")
     values = driver.execute_script(
         """
         const data = arguments[0] || {};
@@ -2831,6 +2884,7 @@ def should_close_duty_driver(close_driver, keep_browser_open_on_success, submiss
     return close_driver and not (keep_browser_open_on_success and submission_verified)
 
 
+@_site.observed("sinposmart_1.start_automation")
 def start_automation(
     user_id,
     user_pwd,

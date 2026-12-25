@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from app_core import site_observation as _site
 import os
 import re
 import time
@@ -109,6 +110,7 @@ class NoticeBrowser:
 
     def _snapshot(self) -> dict:
         try:
+            _site.probe(self._driver, "notice_collection_browser._snapshot.1")
             result = self._driver.execute_script(_SCRIPT, "snapshot", None)
         except (InvalidSessionIdException, NoSuchWindowException):
             self.close()
@@ -173,9 +175,11 @@ class NoticeBrowser:
                 or parsed.path not in {"/login.php", "/login_main.php"}):
             raise NoticeCollectionError("登入頁來源或路徑不符，未填入任何帳號密碼。", code="login_target_mismatch")
 
+    @_site.observed("notice_collection_browser.scan_unread", completed=True)
     def scan_unread(self, password: str, cancel=None) -> list[dict]:
         return self._scan_with_login(password, cancel)
 
+    @_site.observed("notice_collection_browser.scan_recent", completed=True)
     def scan_recent(self, password: str, start_date, end_date, cancel=None) -> list[dict]:
         if start_date > end_date or (end_date - start_date).days > 7:
             raise NoticeCollectionError("通報補查日期範圍無法確認。", code="publication_invalid")
@@ -200,6 +204,7 @@ class NoticeBrowser:
             if self._is_session_exceeded_page():
                 try:
                     self._driver.get(OA_LOGIN_URL)
+                    _site.probe(self._driver, "notice_collection_browser._scan_with_login.open.1")
                 except Exception:
                     raise NoticeCollectionError("通報登入頁重新整理失敗，請確認連線。", code="login_page_failed") from None
             self._assert_login_target()
@@ -296,10 +301,12 @@ class NoticeBrowser:
         navigation_step = "get"
         try:
             self._driver.get(url)
+            _site.probe(self._driver, "notice_collection_browser._scan_pages.open.1")
             # The fragment route can retain an earlier document, including an
             # empty unread list. Reload before accepting metadata or readback.
             navigation_step = "refresh"
             self._driver.refresh()
+            _site.probe(self._driver, "notice_collection_browser._scan_pages.open.2")
         except (InvalidSessionIdException, NoSuchWindowException):
             self.close()
             raise NoticeCollectionError("通報專用視窗已關閉，下輪將重新開啟。", code="browser_window_closed") from None
@@ -336,6 +343,7 @@ class NoticeBrowser:
                 rows.append(dict(row, isUnread=True if read_filter == 0 else row["isUnread"]))
             if page < pages:
                 previous_keys = tuple(str(row["key"]) for row in state["records"])
+                _site.probe(self._driver, "notice_collection_browser._scan_pages.1")
                 links = self._driver.find_elements(By.CSS_SELECTOR, "a[title='下一頁']")
                 if len(links) != 1:
                     raise NoticeCollectionError("無法唯一確認通報下一頁按鈕。", code="next_page_ambiguous")
@@ -345,6 +353,7 @@ class NoticeBrowser:
             raise NoticeCollectionError("未讀通報筆數與網站總數不一致，已停止本輪收取。", code="count_mismatch")
         return rows
 
+    @_site.observed("notice_collection_browser.read_publication", completed=True)
     def read_publication(self, record: dict, cancel=None) -> str:
         self._validated_content_url(record)
         if record.get("isUnread") is not False:
@@ -384,6 +393,7 @@ class NoticeBrowser:
         self._check_cancel(cancel)
         self._assert_identity(self._snapshot())
         try:
+            _site.probe(self._driver, "notice_collection_browser._fetch.1")
             result = self._driver.execute_async_script(_SCRIPT, operation, url)
         except (InvalidSessionIdException, NoSuchWindowException):
             self.close()
@@ -396,8 +406,10 @@ class NoticeBrowser:
         if result.get("login"):
             raise NoticeLoginRequired("通報登入已過期，下輪將在背景重新登入。")
         self._assert_identity(self._snapshot())
+        _site.notice(operation, result)
         return result
 
+    @_site.observed("notice_collection_browser.read_content", completed=True)
     def read_content(self, record: dict, cancel=None) -> str | dict:
         url = self._validated_content_url(record)
         if self._driver is None:
@@ -438,6 +450,7 @@ class NoticeBrowser:
             return {"content": f"【圖片內文：{len(validated)} 張】", "images": validated}
         return content
 
+    @_site.observed("notice_collection_browser.mark_read", completed=True)
     def mark_read(self, records: list[dict], cancel=None) -> list[str]:
         if not records:
             return []

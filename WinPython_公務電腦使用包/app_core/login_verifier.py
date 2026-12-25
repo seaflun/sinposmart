@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from app_core import site_observation as _site
 import base64
 import os
 import re
@@ -209,6 +210,7 @@ def _password_change_required(text: str, password_fields: int = 0) -> bool:
 
 def _login_page_probe(driver: Any) -> dict:
     try:
+        _site.probe(driver, "login_verifier._login_page_probe.1")
         result = driver.execute_script(LOGIN_DIAGNOSTIC_PROBE_SCRIPT)
         return result if isinstance(result, dict) else {}
     except Exception:
@@ -423,6 +425,7 @@ def create_login_webdriver(
     )
 
 
+@_site.observed("login_verifier.run_duty_login", completed=True)
 def run_duty_login(driver: Any, user_id: str, password: str) -> dict:
     from duty_rehearsal import login
 
@@ -447,6 +450,7 @@ def oa_password_expiry_date(page_text: str) -> str:
     return values.pop() if len(values) == 1 else ""
 
 
+@_site.observed("login_verifier.run_oa_login", completed=True)
 def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = None,
                  *, attempts: int = 3, submit_limit: int | None = None,
                  before_submit=None, password_expiry_callback=None) -> None:
@@ -473,6 +477,7 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
 
     def set_input(wait, selector: str, value: str) -> None:
         assert_login_target()
+        _site.probe(wait, "login_verifier.set_input.1")
         field = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, selector)))
         assert_login_target()
         field.clear()
@@ -486,6 +491,7 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
             raise LoginVerificationError("入口網登入後來源不符，已停止操作。")
         if target.path == "/sess_exceed.php":
             raise OASessionExpiredError("入口網作業逾時，請重新登入。")
+        _site.probe(current, "login_verifier.logged_in.1")
         rejection = current.execute_script("""
             const text = Array.from(document.querySelectorAll('.swal2-popup,.sweet-alert,.alert,[role="alert"]'))
               .map(node => node.innerText || '').join(' ');
@@ -509,6 +515,7 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
         if re.search(r"密碼.*即將.*(?:到期|過期)", re.sub(r"\s+", "", page_text)):
             last_code = "oa_password_warning_blocked"
             if not warning_dismissed:
+                _site.probe(current, "login_verifier.logged_in.2")
                 buttons = current.find_elements(By.XPATH,
                     "//button[normalize-space(.)='暫不變更'] | "
                     "//input[(@type='button' or @type='submit') and normalize-space(@value)='暫不變更'] | "
@@ -521,6 +528,7 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
                     warning_dismissed = True
                     visible[0].click()
             return False
+        _site.probe(current, "login_verifier.logged_in.3", ('loginBtn', 'login_name', 'verify_code'))
         return (target.path not in {"/login.php", "/login_main.php"}
                 and not current.find_elements(By.CSS_SELECTOR, "#login_name, #verify_code, #loginBtn"))
 
@@ -532,14 +540,18 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
         try:
             last_code = "oa_login_page_failed"
             driver.get("https://oa.tyfd.gov.tw/login.php")
+            _site.probe(driver, "login_verifier.run_oa_login.open.1")
             assert_login_target()
             wait = WebDriverWait(driver, 15)
             last_code = "oa_login_form_timeout"
             set_input(wait, "#login_name", user_id)
             set_input(wait, "#password", password)
             last_code = "oa_captcha_not_ready"
+            _site.probe(wait, "login_verifier.run_oa_login.1")
             captcha = wait.until(EC.visibility_of_element_located((By.ID, "checkcodeImg")))
+            _site.probe(wait, "login_verifier.run_oa_login.2")
             wait.until(lambda current: captcha.get_attribute("src") and captcha.size.get("width", 0) > 0)
+            _site.probe(wait, "login_verifier.run_oa_login.3")
             wait.until(lambda current: current.execute_script(
                 "return arguments[0].complete === true && arguments[0].naturalWidth > 0 && arguments[0].naturalHeight > 0;",
                 captcha) is True)
@@ -552,6 +564,7 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
                 continue
             last_code = "oa_login_form_timeout"
             set_input(wait, "#verify_code", text)
+            _site.probe(wait, "login_verifier.run_oa_login.4", ('loginBtn',))
             button = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "#loginBtn")))
             assert_login_target()
             last_code = "oa_login_verification_timeout"
@@ -559,6 +572,7 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
                 before_submit()
             submissions += 1
             button.click()
+            _site.probe(wait, "login_verifier.run_oa_login.5")
             wait.until(logged_in)
             return
         except LoginVerificationError as exc:
@@ -585,6 +599,7 @@ return Boolean(
 """
 
 
+@_site.observed("login_verifier.verify_duty_authentication", completed=True)
 def verify_duty_authentication(driver: Any) -> None:
     """Require a server-protected page before trusting saved identity or lookup warnings."""
     from selenium.common.exceptions import TimeoutException
@@ -594,6 +609,7 @@ def verify_duty_authentication(driver: Any) -> None:
     open_ap(driver, DUTY_TABLE_AP)
 
     def authenticated(current: Any) -> bool:
+        _site.probe(current, "login_verifier.authenticated.1")
         if current.execute_script(AUTHENTICATED_DUTY_PAGE_SCRIPT) is True:
             return True
         if is_duty_session_expired(_login_page_probe(current).get('page_text', '')):
@@ -601,6 +617,7 @@ def verify_duty_authentication(driver: Any) -> None:
         return False
 
     try:
+        _site.probe(driver, "login_verifier.verify_duty_authentication.1")
         WebDriverWait(driver, 15, poll_frequency=0.25).until(
             authenticated
         )
@@ -637,6 +654,7 @@ def close_login_webdriver(driver: Any) -> None:
 
 
 def page_identity_text(driver: Any) -> str:
+    _site.probe(driver, "login_verifier.page_identity_text.1")
     return driver.execute_script(
         """
         const body = document.body ? document.body.innerText : '';
@@ -652,6 +670,7 @@ def page_identity_text(driver: Any) -> str:
 def page_identity_hint_text(driver: Any) -> str:
     """Read non-table identity hints without cookies, secrets or page logging."""
 
+    _site.probe(driver, "login_verifier.page_identity_hint_text.1")
     return driver.execute_script(
         """
         const hints = [];
@@ -691,6 +710,7 @@ def identify_logged_in_actor(
 ) -> tuple[str, str]:
     texts = [page_identity_text(driver)]
     hint_texts = [page_identity_hint_text(driver)]
+    _site.probe(driver, "login_verifier.identify_logged_in_actor.1")
     frames = driver.find_elements("tag name", "frame") + driver.find_elements("tag name", "iframe")
     for frame in frames:
         try:
@@ -791,6 +811,7 @@ class LoginVerifier:
         self.driver_cleanup = driver_cleanup
         self.session_open_diagnostics = bool(session_open_diagnostics)
 
+    @_site.observed("login_verifier.verify", completed=True)
     def verify(
         self,
         *,

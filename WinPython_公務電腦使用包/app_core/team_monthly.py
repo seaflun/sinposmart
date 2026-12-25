@@ -1,4 +1,5 @@
 """Two-stage duty desk entry. Only confirmed provisional entries may be replaced."""
+from app_core import site_observation as _site
 import calendar
 import csv
 import hashlib
@@ -145,6 +146,7 @@ class Change:
 def page_rows(driver, year, month):
     if rt.extract_base_month_from_text(rt.current_page_text(driver)) != (year, month):
         raise ValueError("月份不符")
+    _site.probe(driver, "team_monthly.page_rows.1")
     rows = driver.execute_script("""
         return Array.from(document.querySelectorAll('tr')).filter(r=>r.offsetWidth &&
           !r.querySelector('table') && r.querySelectorAll('textarea').length>=28).map(r=>[
@@ -172,6 +174,7 @@ def page_rows(driver, year, month):
 def popup(driver, name, year, month):
     person = rt.find_person_link(driver, "", target_name=name, strict_target_name=True)
     rt.open_person_popup(driver, person)
+    _site.probe(driver, "team_monthly.popup.1")
     header = compact(driver.find_element("tag name", "body").text)
     if not re.search(r"姓名[:：]?" + re.escape(name) + rf"月份[:：]?{year}{month:02}(?!\d)", header):
         raise ValueError("姓名月份未確認")
@@ -318,6 +321,7 @@ def edit_single_rest(driver, old, entry, check):
         raise ValueError("修改按鈕不唯一")
     buttons[0].click()
     def values():
+        _site.probe(driver, "team_monthly.values.1")
         return driver.execute_script("""
             const ids = ['_selOFFTYPE','_selLEAVETYPE','_selTASKDATE','_selDATES','_selTASKHOURS',
                          '_selDATEE','_selTASKHOURE','_txtSumHour','_txtNoqkMemo','_btnUpdate'];
@@ -330,6 +334,7 @@ def edit_single_rest(driver, old, entry, check):
     def expected(e):
         return ["小時假","休息",*(f"{n:02}" for n in
                 (e.duty_day,e.start_day,e.start_hour,e.end_day,e.end_hour)),str(e.hours),"","確定"]
+    _site.probe(driver, "team_monthly.edit_single_rest.1")
     rt.WebDriverWait(driver,10).until(lambda _: values()==expected(old.entry))
     rt.set_form_values(driver,entry)
     if values()!=expected(entry):
@@ -407,6 +412,7 @@ def save_person(driver, db, year, month, plan, changes, check, *, direct=False, 
                     expected.update([(entry,entry.hours,True)])
                 else:
                     try:
+                        _site.probe(driver, "team_monthly.save_person.1")
                         old.delete_button.click()
                     except rt.UnexpectedAlertPresentException:
                         pass
@@ -445,6 +451,7 @@ def save_person(driver, db, year, month, plan, changes, check, *, direct=False, 
                 rows = rt.wait_for_rest_popup(driver,year,month,+expected)
                 continue
             try:
+                _site.probe(driver, "team_monthly.save_person.2")
                 old.delete_button.click()
             except rt.UnexpectedAlertPresentException:
                 pass
@@ -469,6 +476,7 @@ def save_person(driver, db, year, month, plan, changes, check, *, direct=False, 
     db.commit()
 
 
+@_site.observed("team_monthly.run_team")
 def run_team(auth, path, year, month, correction, approved, status, check, ledger, protected=None, verified=None):
     """A preview never submits. A confirmed run can only perform the exact reviewed changes."""
     check()
@@ -642,6 +650,7 @@ def remove_one(driver, main, year, month, item, status, check):
     status(f"逐筆核對中　{item.no} 番 {item.day} 日")
     check()
     try:
+        _site.probe(driver, "team_monthly.remove_one.1")
         target.delete_button.click()
     except Exception:
         # A lost response can still mean a committed change. Never click twice.
@@ -656,6 +665,7 @@ def remove_one(driver, main, year, month, item, status, check):
     return True
 
 
+@_site.observed("team_monthly.run_cleanup")
 def run_cleanup(auth, path, year, month, approved, status, check, verified=None):
     import secrets
     members = cleanup_members(path, year, month)

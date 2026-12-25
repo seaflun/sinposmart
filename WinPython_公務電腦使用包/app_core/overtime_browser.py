@@ -1,4 +1,5 @@
 """Duty and attendance queries with explicit team-only stop-hours synchronization."""
+from app_core import site_observation as _site
 import calendar
 import ctypes
 from ctypes import wintypes
@@ -325,6 +326,7 @@ def read_schedule(people, path, year, month):
 
 
 def table_rows(driver):
+    _site.probe(driver, "overtime_browser.table_rows.1", ('_btnInsert',))
     return driver.execute_script("""
         return Array.from(document.querySelectorAll('tr')).filter(r => r.offsetWidth &&
           !r.querySelector('table') && !r.querySelector('#_btnInsert')).map(r => Array.from(r.cells, c => {
@@ -346,12 +348,14 @@ def stats_range(year, month, today=None):
     return f"{year:03}{month:02}01",f"{year:03}{month:02}{end.day:02}"
 
 
+@_site.observed("overtime_browser.sync_statistics")
 def sync_statistics(driver, dates, cancelled):
     """Submit once. A matching period prompt alone is not proof of success."""
     from selenium.common.exceptions import NoAlertPresentException, TimeoutException
     if cancelled():
         raise InterruptedError
     # Never click a calendar field. Locate the two visible inputs beside the sync control.
+    _site.probe(driver, "overtime_browser.sync_statistics.1")
     button = driver.execute_script(r"""
         const visible=e=>e.getClientRects().length && !e.disabled && getComputedStyle(e).visibility!=='hidden';
         const buttons=Array.from(document.querySelectorAll('input[type=button],input[type=submit],button,a'))
@@ -385,10 +389,12 @@ def sync_statistics(driver, dates, cancelled):
         except NoAlertPresentException:
             return False
     success = r"return /(^|\n)\s*(資料)?同步(成功|完成)[!！。]?\s*($|\n)/.test(document.body.innerText)"
+    _site.probe(driver, "overtime_browser.sync_statistics.2")
     already_shown = driver.execute_script(success)
     accepted = False
     try:
         button.click()
+        _site.probe(driver, "overtime_browser.sync_statistics.3")
         alert = WebDriverWait(driver,8,0.2).until(reply)
         message = re.sub(r"\s+","",alert.text).replace("：",":").replace("～","~")
         if message!=period or cancelled():
@@ -407,16 +413,20 @@ def sync_statistics(driver, dates, cancelled):
                     return "confirmed"
                 result.dismiss()
                 return "unknown"
+            _site.probe(browser, "overtime_browser.finished.1")
             return "confirmed" if not already_shown and browser.execute_script(success) else False
+        _site.probe(driver, "overtime_browser.sync_statistics.4")
         return WebDriverWait(driver,5,0.25).until(finished)
     except TimeoutException:
         return "submitted" if accepted else "unknown"
 
 
+@_site.observed("overtime_browser.query_statistics", completed=True)
 def query_statistics(driver, people, year, month, *, only_selected=False, sync=None, cancelled=None):
     from duty_rehearsal import open_ap
     open_ap(driver, "wap119.RPS105102")
     wait = WebDriverWait(driver, 20)
+    _site.probe(wait, "overtime_browser.query_statistics.1")
     wait.until(lambda b: "人員停休統計表" in b.find_element(By.TAG_NAME, "body").text)
     if sync is not None and not only_selected:
         dates = stats_range(year,month)
@@ -435,18 +445,22 @@ def query_statistics(driver, people, year, month, *, only_selected=False, sync=N
                 raise InterruptedError
             # A fresh GET avoids resubmitting a POST or reading a stale table.
             open_ap(driver,"wap119.RPS105102")
+            _site.probe(wait, "overtime_browser.query_statistics.2")
             wait.until(lambda b: "人員停休統計表" in b.find_element(By.TAG_NAME,"body").text)
     if cancelled and cancelled():
         raise InterruptedError
     for wanted in (str(year), f"{month:02}"):
+        _site.probe(driver, "overtime_browser.query_statistics.3")
         choices = [Select(e) for e in driver.find_elements(By.TAG_NAME, "select") if e.is_displayed()]
         matches = [s for s in choices if wanted in [o.text.strip() for o in s.options]]
         if len(matches) != 1:
             raise ValueError("統計年月選單不明")
         matches[0].select_by_visible_text(wanted)
+    _site.probe(driver, "overtime_browser.query_statistics.4", ('_btnQuery',))
     query, = [e for e in driver.find_elements(By.CSS_SELECTOR, 'input[value="查詢"],input[name="_btnQuery"]')
               if e.is_displayed() and e.get_attribute("value").strip() == "查詢"]
     query.click()
+    _site.probe(wait, "overtime_browser.query_statistics.5")
     wait.until(lambda b: "查詢完成" in b.find_element(By.TAG_NAME, "body").text)
     rows = table_rows(driver)
     header = ["申請日期","單位","職稱","姓名","停休時數","報支時數"]
@@ -468,6 +482,7 @@ def rest_check(driver, year, month, person=None):
 
     class Inspect:
         def execute_script(self, script):
+            _site.probe(driver, "overtime_browser.execute_script.1")
             rows = driver.execute_script(script)
             # An older desk can still be waiting for its handoff update.
             for row in rows or []:
@@ -503,6 +518,7 @@ def base_failure(driver, selected, stage):
     if not selected or len(selected)!=1:
         return BaseReadError(stage)
     try:
+        _site.probe(driver, "overtime_browser.base_failure.1")
         shape = driver.execute_script(r"""
             const all=Array.from(document.querySelectorAll("tr")).filter(r=>r.offsetWidth && !r.querySelector("table"));
             const rows=all.filter(r=>r.querySelectorAll("textarea").length>=28);
@@ -520,6 +536,7 @@ def base_failure(driver, selected, stage):
     return BaseReadError(stage)
 
 
+@_site.observed("overtime_browser.collect", completed=True)
 def collect(year, month, credentials, path, progress, cancelled, selected=None, *, include_stats=False, sync=None):
     import rest_time_automation as rt
     from duty_rehearsal import login
@@ -556,6 +573,7 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None, 
             days = calendar.monthrange(year+1911, month)[1]
             stage = "table"
             target = next(iter(selected)) if include_stats else None
+            _site.probe(driver, "overtime_browser.collect.1")
             rows = driver.execute_script(BASE_ROWS_SCRIPT,target)
             stage = "pairs"
             people = parse_base(rows, days)
@@ -588,6 +606,7 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None, 
             for p in people:
                 p.warnings.append("找不到當月 Excel 勤務表，請確認固定目錄與讀取權限")
         main = driver.current_window_handle
+        _site.probe(driver, "overtime_browser.collect.2")
         links = ["".join(e.text.split()) for e in driver.find_elements(By.CSS_SELECTOR, "a._name")]
         for index,p in enumerate(people):
             if cancelled():
@@ -602,6 +621,7 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None, 
             try:
                 link = rt.find_person_link(driver, "", target_name=p.name, strict_target_name=True)
                 rt.open_person_popup(driver, link)
+                _site.probe(driver, "overtime_browser.collect.3")
                 text = re.sub(r"\s+", "", driver.find_element(By.TAG_NAME, "body").text)
                 if (not re.search(r"姓名[:：]?" + re.escape(p.name) + r"月份", text)
                         or f"{year}{month:02}" not in text):
@@ -715,9 +735,11 @@ def combined_rows(body, rows, name, doc, period):
 
 
 def documents(driver, name, prefix, wanted, form="加班(停休)"):
+    _site.probe(driver, "overtime_browser.documents.1")
     rows = driver.find_elements(By.CSS_SELECTOR, "tr")
     found = {}
     for row in rows:
+        _site.probe(row, "overtime_browser.documents.2")
         cells = row.find_elements(By.XPATH, "./td")
         if len(cells) != 8 and not (form=="綜合假單" and len(cells)==7):
             continue
@@ -734,14 +756,17 @@ def documents(driver, name, prefix, wanted, form="加班(停休)"):
 
 
 def open_menu(browser, label, allowed, depth=0):
+    _site.probe(browser, "overtime_browser.open_menu.1")
     if depth > 4 or not allowed(browser.execute_script("return location.href")):
         return False
+    _site.probe(browser, "overtime_browser.open_menu.2")
     controls = browser.find_elements(By.CSS_SELECTOR, "a,button,[onclick],input[type=button]")
     matches = [e for e in controls if e.is_displayed() and e.is_enabled() and
                label in (e.text.strip(), e.get_attribute("title"), e.get_attribute("value"))]
     if len(matches) == 1:
         matches[0].click()
         return True
+    _site.probe(browser, "overtime_browser.open_menu.3")
     for frame in browser.find_elements(By.CSS_SELECTOR, "frame,iframe"):
         browser.switch_to.frame(frame)
         if open_menu(browser, label, allowed, depth+1):
@@ -937,19 +962,23 @@ def public_periods(rows, name, year, month, wanted, warnings=None, reasons=None)
     return result
 
 
+@_site.observed("overtime_browser.completed_records", completed=True)
 def completed_records(driver, name, year, month, wanted, check, leave=None, public_leave=None, warnings=None, reasons=None):
     from selenium.common.exceptions import StaleElementReferenceException, NoSuchFrameException
     wait = WebDriverWait(driver, 30, ignored_exceptions=(StaleElementReferenceException, NoSuchFrameException))
 
     def unique(selector):
+        _site.probe(driver, "overtime_browser.unique.1")
         visible = [e for e in driver.find_elements(By.CSS_SELECTOR, selector) if e.is_displayed() and e.is_enabled()]
         return visible[0] if len(visible) == 1 else None
 
     def frame(selector):
+        _site.probe(driver, "overtime_browser.frame.1")
         frames = driver.find_elements(By.CSS_SELECTOR, selector)
         if len(frames) != 1:
             return False
         driver.switch_to.frame(frames[0])
+        _site.probe(driver, "overtime_browser.frame.2")
         return is_flow(driver.execute_script("return location.href"))
 
     def scope(level):
@@ -957,6 +986,7 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
         driver.switch_to.default_content()
         if not is_flow(driver.current_url) or not frame("frame[name=ap_frame]"):
             return False
+        _site.probe(driver, "overtime_browser.scope.1")
         text = driver.find_element(By.TAG_NAME, "body").text
         if not header_matches(text, name):
             if re.search(r"\d{4}-\d\d-\d\d", text):
@@ -968,9 +998,11 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
         return frame("frame[name=subap_frame]") and (level == "menu" or frame("iframe#main"))
 
     def lookup(level, read):
+        _site.probe(wait, "overtime_browser.lookup.1")
         return wait.until(lambda _: scope(level) and read())
 
     def menu(label):
+        _site.probe(driver, "overtime_browser.menu.1")
         matches = driver.find_elements(By.XPATH, "//*[normalize-space(translate(text(),' ',' '))='"+label+"']")
         visible = [e for e in matches if e.is_displayed()]
         return visible[0] if len(visible) == 1 else None
@@ -986,6 +1018,7 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
             if is_flow(driver.current_url):
                 return True
             if not opened and url.scheme == "https" and url.netloc == "oa.tyfd.gov.tw":
+                _site.probe(driver, "overtime_browser.dashboard.1", ('login_name',))
                 if driver.find_elements(By.ID, "login_name"):
                     continue
                 if open_menu(driver, "差勤管理作業", lambda u: urlsplit(u).scheme == "https"
@@ -996,6 +1029,7 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
 
     stage = "入口網差勤管理作業"
     try:
+        _site.probe(wait, "overtime_browser.completed_records.1")
         wait.until(dashboard)
         stage = "右上角單位與姓名核對"
         lookup("header", lambda: True)
@@ -1026,6 +1060,7 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
         leave_rows = []
 
         def listing():
+            _site.probe(driver, "overtime_browser.listing.1")
             body = driver.find_element(By.TAG_NAME, "body").text
             if "已結案文件列表" not in body:
                 return False
@@ -1048,9 +1083,11 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
                         period, view = lookup("main", lambda: combined().get(doc))
                         view.click()
                         def detail_leave():
+                            _site.probe(driver, "overtime_browser.detail_leave.1")
                             text = driver.find_element(By.TAG_NAME, "body").text
                             return "綜合請假單" in text and unique("input[value='回列表頁']")
                         back = lookup("main", detail_leave)
+                        _site.probe(driver, "overtime_browser.completed_records.2")
                         body = driver.find_element(By.TAG_NAME, "body").text
                         leave_rows.extend(combined_rows(body, table_rows(driver), name, doc, period))
                         seen.add(doc)
@@ -1066,6 +1103,7 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
                 view.click()
                 stage = "本人用途別與時數"
                 def detail():
+                    _site.probe(driver, "overtime_browser.detail.1")
                     text = driver.find_element(By.TAG_NAME, "body").text
                     return "加班(停休)申請單" in text and "用途別" in text and unique("input[value='回列表頁']")
                 back = lookup("main", detail)
@@ -1078,6 +1116,7 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
                 back.click()
                 lookup("main", listing)
             stage = "文件翻頁"
+            _site.probe(driver, "overtime_browser.completed_records.3")
             links = driver.find_elements(By.CSS_SELECTOR, "a[href*='Page$'],a[href*='Page%24']")
             more = [e for e in links if e.is_displayed() and e.text.strip() == str(page+1)]
             if not more:
@@ -1089,6 +1128,7 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
             next_link, = more
             next_link.click()
             from selenium.webdriver.support.expected_conditions import staleness_of
+            _site.probe(wait, "overtime_browser.completed_records.4")
             wait.until(staleness_of(next_link))
         raise PortalError("文件頁數超出上限")
     except (InterruptedError, PortalError):
@@ -1097,6 +1137,7 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
         raise PortalError(stage+"未完成") from exc
 
 
+@_site.observed("overtime_browser.personal", completed=True)
 def personal(root, name, year, month, wanted, progress, cancelled, leave=None, public_leave=None, warnings=None, *, check_account=None, reasons=None):
     from app_core.login_verifier import run_oa_login
 
@@ -1140,7 +1181,7 @@ def export_book(url):
     with urllib.request.urlopen(url[:-4]+"export?format=xlsx",timeout=20) as response:
         if not response.geturl().startswith("https://"):
             raise ValueError
-        raw = response.read(8388609)
+        raw = _site.download("overtime.xlsx", response.read(8388609))
     if len(raw)>8388608:
         raise ValueError
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
@@ -1178,7 +1219,7 @@ def read_red_days(year, month):
     url = (f"https://docs.google.com/spreadsheets/d/{MONTHLY_BASE_SHEET_ID}/gviz/tq?"
            "tqx=out:csv&gid=2105620352&range=BM1:BM500&headers=0")
     with urlopen(url,timeout=10) as response:
-        return calendar_days(response.read(131072).decode("utf-8-sig"),year,month)
+        return calendar_days(_site.download("overtime.calendar", response.read(131072)).decode("utf-8-sig"),year,month)
 
 
 def calendar_span(date, period):
@@ -1530,6 +1571,7 @@ const [id,title,done]=arguments;
 """
 
 
+@_site.observed("overtime_browser.supplement_signed_hours")
 def supplement_signed_hours(work,year,month,cancelled):
     import base64
     from app_core.credential_repository import create_default_credential_repository
@@ -1566,10 +1608,11 @@ def supplement_signed_hours(work,year,month,cancelled):
                 browser._validated_content_url(row)
                 browser._assert_identity(browser._snapshot())
                 browser._check_cancel(cancelled)
+                _site.probe(browser._driver, "overtime_browser.supplement_signed_hours.1")
                 payload = browser._driver.execute_async_script(_SIGNED_DOCUMENT,row["noticeId"],ref["title"])
                 browser._assert_identity(browser._snapshot())
                 if payload:
-                    cache[key]=signed_pdf_pages(base64.b64decode(payload,validate=True))
+                    cache[key]=signed_pdf_pages(_site.download("overtime.pdf", base64.b64decode(payload,validate=True)))
             approved = signed_schedule(cache[key],entries[0][3],year,month,day)
             if not approved:
                 continue

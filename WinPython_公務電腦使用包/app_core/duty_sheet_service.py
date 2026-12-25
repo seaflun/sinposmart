@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from app_core import site_observation as _site
 import importlib.util
 import json
 import os
@@ -48,6 +49,7 @@ def brigade_prior_submission_warning(history: list[dict], target_date: str, reco
     return ""
 
 
+@_site.observed("duty_sheet_service.fill_brigade_google_form")
 def fill_brigade_google_form(driver, values: dict) -> None:
     """Fill the inspected Google form; the user alone chooses whether to submit."""
     from selenium.webdriver.common.by import By
@@ -67,6 +69,7 @@ def fill_brigade_google_form(driver, values: dict) -> None:
         ("特殊連休或備註事項", "notes", "text"),
         ("在隊幹部低於兩人原因", "shortage", "text"),
     )
+    _site.probe(driver, "duty_sheet_service.fill_brigade_google_form.1")
     items = driver.find_elements(By.CSS_SELECTOR, "[role=listitem]")
     matches = {}
     for item in items:
@@ -97,6 +100,7 @@ def fill_brigade_google_form(driver, values: dict) -> None:
                 raise ValueError("Google 表單選項已變更，請手動確認。")
             radios[0].click()
             try:
+                _site.probe(driver, "duty_sheet_service.fill_brigade_google_form.2")
                 WebDriverWait(driver, 5, poll_frequency=0.1).until(
                     lambda _driver: radios[0].get_attribute("aria-checked") == "true")
             except Exception as exc:

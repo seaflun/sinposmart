@@ -547,7 +547,11 @@ class OperationalSyncService:
             payload["snapshot"]["workstation"] = canonical_workstation_name()
         else:
             payload["snapshot"].setdefault("workstation", socket.gethostname())
-        return sanitize_payload(payload)
+        from app_core import site_observation
+
+        sanitized = sanitize_payload(payload)
+        site_observation.attach(sanitized)
+        return sanitized
 
     def send_event_payload(self, payload: dict[str, Any]) -> None:
         self.persist_event_payload(payload)
@@ -560,9 +564,13 @@ class OperationalSyncService:
                 pending = self._load_pending_events()
             for entry in pending:
                 try:
-                    response = self._post_event(entry)
+                    from app_core import site_observation
+
+                    outgoing = site_observation.outgoing(entry)
+                    response = self._post_event(outgoing)
                     if str(response.get("ack_id") or "") != str(entry.get("event_id") or ""):
                         raise RuntimeError("NAS 後台事件同步失敗：未收到正確確認。")
+                    site_observation.acknowledge(outgoing)
                 except Exception as exc:
                     with self._event_lock:
                         remaining = self._load_pending_events()

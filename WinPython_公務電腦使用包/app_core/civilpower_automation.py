@@ -5,6 +5,7 @@ No ambulance task, Worker, NAS execution or sibling runtime imports.
 """
 from __future__ import annotations
 
+from app_core import site_observation as _site
 import hashlib
 import json
 import re
@@ -53,6 +54,7 @@ def _login_once(driver, request: AttendanceRequest, recognizer, *, before_submit
                  attempts=3, submit_limit=1, before_submit=before_submit)
 
 
+@_site.observed("civilpower_automation.login_attendance", completed=True)
 def login_attendance(driver, request: AttendanceRequest, recognizer, progress, *, diagnostic_state=None) -> None:
     from app_core.login_verifier import LoginVerificationError, OASessionExpiredError
 
@@ -107,6 +109,7 @@ def _save_failure_diagnostic(package_root, error, state, checkpoint, record_veri
         pass
 
 
+@_site.observed("civilpower_automation.run_attendance")
 def run_attendance(package_root: Path, request: AttendanceRequest, plan: AttendancePlan, progress) -> str:
     from app_core.login_verifier import create_login_webdriver, configure_login_webdriver_timeouts
     from selenium.webdriver.chrome.options import Options
@@ -215,11 +218,13 @@ class _IncompleteQueryError(RuntimeError):
 
 def open_civilpower_from_oa_dashboard(driver, wait: WebDriverWait) -> None:
     _click(wait, "#moduleBox_other")
+    _site.probe(wait, "civilpower_automation.open_civilpower_from_oa_dashboard.1")
     sso_entry = wait.until(
         EC.element_to_be_clickable((By.CSS_SELECTOR, ".custom_icon[onclick*='SSOLogin']"))
     )
     existing_handles = set(driver.window_handles)
     sso_entry.click()
+    _site.probe(wait, "civilpower_automation.open_civilpower_from_oa_dashboard.2")
     wait.until(
         lambda current: any(handle not in existing_handles for handle in current.window_handles)
         or CIVILPOWER_SSO_LOGIN_URL in str(current.current_url or "")
@@ -231,6 +236,7 @@ def open_civilpower_from_oa_dashboard(driver, wait: WebDriverWait) -> None:
 
 
 def _is_oa_login_page(driver) -> bool:
+    _site.probe(driver, "civilpower_automation._is_oa_login_page.1", ('loginBtn', 'login_name', 'verify_code'))
     return bool(driver.find_elements(By.CSS_SELECTOR, "#login_name, #verify_code, #loginBtn"))
 
 
@@ -238,9 +244,11 @@ def _wait_for_civilpower_page(driver, wait: WebDriverWait) -> None:
     def ready(current) -> bool:
         if _is_oa_login_page(current) or _is_civilpower_login_page(current):
             return False
+        _site.probe(current, "civilpower_automation.ready.1")
         body_text = _clean_text(current.find_element(By.TAG_NAME, "body").text)
         return "民力運用" in body_text or "/TYCC/" in str(current.current_url or "")
 
+    _site.probe(wait, "civilpower_automation._wait_for_civilpower_page.1")
     wait.until(ready)
 
 
@@ -326,6 +334,7 @@ def _ensure_io_record(
 
 def _open_io_work_log(driver) -> None:
     driver.get(IO_WORK_LOG_URL)
+    _site.probe(driver, "civilpower_automation._open_io_work_log.open.1")
     _wait_for_civilpower_page(driver, WebDriverWait(driver, DEFAULT_WAIT_SECONDS))
 
 
@@ -348,6 +357,7 @@ def _find_io_record(
     if not wait_for_match:
         return query(driver)
     try:
+        _site.probe(driver, "civilpower_automation._find_io_record.1")
         return WebDriverWait(driver, DEFAULT_WAIT_SECONDS, poll_frequency=1).until(query)
     except TimeoutException:
         if raise_on_timeout:
@@ -400,6 +410,7 @@ def _find_io_record_row(
 
 
 def _matching_io_record_ids(driver, plan: AttendancePlan, status: str) -> list[str]:
+    _site.probe(driver, "civilpower_automation._matching_io_record_ids.1", ('tableresult',))
     rows = driver.execute_script("""
         const grid = document.querySelector('#tableresult');
         if (!grid) return null;
@@ -504,6 +515,7 @@ def _wait_for_io_query_result_grid(
         return previous_signature is not None and current_signature is not None and current_signature != previous_signature
 
     try:
+        _site.probe(driver, "civilpower_automation._wait_for_io_query_result_grid.1")
         WebDriverWait(driver, IO_QUERY_SETTLE_SECONDS, poll_frequency=0.2).until(query_result_ready)
         return True
     except TimeoutException:
@@ -524,6 +536,7 @@ def _select_io_person(driver, wait: WebDriverWait, plan: AttendancePlan) -> None
 def _wait_for_io_person_dialog_row(driver, wait: WebDriverWait, tokens: list[str]):
     def find_row(current):
         try:
+            _site.probe(current, "civilpower_automation.find_row.1", ('jqxSltWindow',))
             dialogs = [
                 dialog
                 for dialog in current.find_elements(By.CSS_SELECTOR, "#jqxSltWindow")
@@ -541,16 +554,19 @@ def _wait_for_io_person_dialog_row(driver, wait: WebDriverWait, tokens: list[str
             return False
         return dialog, rows[0]
 
+    _site.probe(wait, "civilpower_automation._wait_for_io_person_dialog_row.1")
     return wait.until(find_row)
 
 
 def _wait_for_io_person_value(driver, wait: WebDriverWait, member_name: str) -> None:
+    _site.probe(wait, "civilpower_automation._wait_for_io_person_value.1", ('txt_AddVolFMan',))
     wait.until(lambda current: member_name in _control_value(current, "#txt_AddVolFMan"))
 
 
 def _click_dialog_row_action(driver, row, action_text: str) -> bool:
     expected_text = _clean_text(action_text).replace(" ", "")
     try:
+        _site.probe(row, "civilpower_automation._click_dialog_row_action.1")
         candidates = row.find_elements(
             By.CSS_SELECTOR,
             "input[type='button'], input[type='submit'], button, a, [role='button'], .jqx-button",
@@ -576,6 +592,7 @@ def _click_dialog_row_action(driver, row, action_text: str) -> bool:
             candidate.click()
         except Exception:
             try:
+                _site.probe(driver, "civilpower_automation._click_dialog_row_action.2")
                 clicked = driver.execute_script("arguments[0].click(); return true;", candidate)
             except Exception as exc:
                 raise RuntimeError(f"選取視窗的「{action_text}」按鈕無法點選。") from exc
@@ -586,6 +603,7 @@ def _click_dialog_row_action(driver, row, action_text: str) -> bool:
 
 
 def _click_dialog_row(driver, row) -> None:
+    _site.probe(row, "civilpower_automation._click_dialog_row.1")
     controls = row.find_elements(By.CSS_SELECTOR, "input[type='checkbox'], input[type='radio'], button, input[type='button']")
     for control in controls:
         try:
@@ -600,6 +618,7 @@ def _click_dialog_row(driver, row) -> None:
     except Exception:
         pass
     try:
+        _site.probe(driver, "civilpower_automation._click_dialog_row.2")
         dispatched = driver.execute_script(
             """
             const row = arguments[0];
@@ -630,6 +649,7 @@ def _click_dialog_row(driver, row) -> None:
 def _confirm_dialog(driver, wait: WebDriverWait, dialog) -> None:
     if _is_stale(dialog) or not dialog.is_displayed():
         return
+    _site.probe(driver, "civilpower_automation._confirm_dialog.1")
     candidates = driver.find_elements(
         By.CSS_SELECTOR,
         "input[type='button'], input[type='submit'], button, a, [role='button'], .jqx-button",
@@ -652,6 +672,7 @@ def _confirm_dialog(driver, wait: WebDriverWait, dialog) -> None:
                 candidate.click()
             except Exception:
                 try:
+                    _site.probe(driver, "civilpower_automation._confirm_dialog.2")
                     clicked = driver.execute_script("arguments[0].click(); return true;", candidate)
                 except Exception as exc:
                     raise RuntimeError("選取視窗的確認按鈕無法點選。") from exc
@@ -663,6 +684,7 @@ def _confirm_dialog(driver, wait: WebDriverWait, dialog) -> None:
 
 
 def _wait_for_dialog_close(wait: WebDriverWait, dialog) -> None:
+    _site.probe(wait, "civilpower_automation._wait_for_dialog_close.1")
     wait.until(lambda _current: _is_stale(dialog) or not dialog.is_displayed())
 
 
@@ -680,8 +702,10 @@ def _wait_after_save(driver, wait: WebDriverWait, modal_selector: str) -> None:
         alert.accept()
         return True
 
+    _site.probe(wait, "civilpower_automation._wait_after_save.1")
     wait.until(save_reply_ready)
     _dismiss_save_success_dialog(driver, wait)
+    _site.probe(wait, "civilpower_automation._wait_after_save.2")
     wait.until(lambda current: not _element_displayed(current, modal_selector))
 
 
@@ -696,6 +720,7 @@ def _dismiss_save_success_dialog(driver, wait: WebDriverWait) -> None:
     if dialog is None:
         try:
             short_wait = WebDriverWait(driver, min(3, DEFAULT_WAIT_SECONDS))
+            _site.probe(short_wait, "civilpower_automation._dismiss_save_success_dialog.1")
             dialog = short_wait.until(lambda current: _visible_save_success_dialog(current) or False)
         except TimeoutException:
             return
@@ -709,6 +734,7 @@ def _dismiss_save_success_dialog(driver, wait: WebDriverWait) -> None:
 
 
 def _visible_save_success_dialog(driver):
+    _site.probe(driver, "civilpower_automation._visible_save_success_dialog.1")
     candidates = driver.find_elements(By.CSS_SELECTOR, ".swal2-popup, .sweet-alert, [role='dialog']")
     for candidate in candidates:
         try:
@@ -729,6 +755,7 @@ def _pagination_links(root, direction: str) -> list[object]:
 
 
 def _pagination_signature(root) -> tuple:
+    _site.probe(root, "civilpower_automation._pagination_signature.1")
     pages = root.find_elements(By.CSS_SELECTOR, ".pagination .active")
     return tuple(row.text for row in _table_rows(root)), tuple(page.text for page in pages)
 
@@ -742,6 +769,7 @@ def _change_result_page(root, wait: WebDriverWait, direction: str) -> None:
 
     def ready(driver):
         try:
+            _site.probe(driver, "civilpower_automation.ready.2")
             if driver.execute_script("return Boolean(window.jQuery && window.jQuery.active);") is True:
                 return False
             return _pagination_signature(root) != previous
@@ -749,6 +777,7 @@ def _change_result_page(root, wait: WebDriverWait, direction: str) -> None:
             return False
 
     try:
+        _site.probe(wait, "civilpower_automation._change_result_page.1")
         wait.until(ready)
     except TimeoutException as exc:
         raise _IncompleteQueryError("民力查詢翻頁後資料未完成更新，已停止避免漏查或重複新增。") from exc
@@ -826,6 +855,7 @@ def _table_rows(driver) -> list[object]:
     rows: list[object] = []
     selectors = "table tbody tr, table tr, [role='row'], .jqx-grid-row"
     seen_ids: set[str] = set()
+    _site.probe(driver, "civilpower_automation._table_rows.1")
     for row in driver.find_elements(By.CSS_SELECTOR, selectors):
         try:
             row_id = str(getattr(row, "id", "") or "")
@@ -843,6 +873,7 @@ def _table_rows(driver) -> list[object]:
 
 
 def _row_cells(row) -> list[object]:
+    _site.probe(row, "civilpower_automation._row_cells.1")
     return row.find_elements(By.CSS_SELECTOR, "td, [role='gridcell'], .jqx-grid-cell")
 
 
@@ -852,19 +883,23 @@ def _wait_for_io_form_dependencies(
     plan: AttendancePlan,
 ) -> None:
     _wait_for_jqx_combobox_option(driver, wait, "#txt_AddServeUnit", plan.serve_unit)
+    _site.probe(wait, "civilpower_automation._wait_for_io_form_dependencies.1", ('btn_AddSltMan',))
     wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "#btn_AddSltMan")))
 
 
 def _wait_for_jqx_combobox_option(driver, wait: WebDriverWait, selector: str, text: str) -> None:
+    _site.probe(wait, "civilpower_automation._wait_for_jqx_combobox_option.1")
     wait.until(lambda current: _jqx_combobox_option_ready(current, selector, text))
 
 
 def _jqx_combobox_option_ready(driver, selector: str, text: str) -> bool:
     try:
+        _site.probe(driver, "civilpower_automation._jqx_combobox_option_ready.1")
         element = driver.find_element(By.CSS_SELECTOR, selector)
     except NoSuchElementException:
         return False
     try:
+        _site.probe(driver, "civilpower_automation._jqx_combobox_option_ready.2")
         return bool(
             driver.execute_script(
                 """
@@ -893,7 +928,9 @@ def _select_jqx_combobox(driver, wait: WebDriverWait, selector: str, text: str) 
     _wait_for_jqx_combobox_option(driver, wait, selector, text)
     def select_option(current) -> bool:
         try:
+            _site.probe(current, "civilpower_automation.select_option.1")
             element = current.find_element(By.CSS_SELECTOR, selector)
+            _site.probe(current, "civilpower_automation.select_option.2")
             return bool(
                 current.execute_script(
                     """
@@ -933,7 +970,9 @@ def _select_jqx_combobox(driver, wait: WebDriverWait, selector: str, text: str) 
         except (NoSuchElementException, StaleElementReferenceException):
             return False
 
+    _site.probe(wait, "civilpower_automation._select_jqx_combobox.1")
     wait.until(select_option)
+    _site.probe(wait, "civilpower_automation._select_jqx_combobox.2")
     wait.until(lambda current: _token_matches(_control_value(current, selector), text))
 
 
@@ -952,24 +991,29 @@ def _wait_for_io_record_form_values(
         "#txt_AddReason": plan.reason,
     }
     for selector, expected_value in expected_values.items():
+        _site.probe(wait, "civilpower_automation._wait_for_io_record_form_values.1")
         wait.until(
             lambda current, selector=selector, expected_value=expected_value: _same_value(
                 _control_value(current, selector),
                 expected_value,
             )
         )
+    _site.probe(wait, "civilpower_automation._wait_for_io_record_form_values.2", ('txt_AddVolFMan',))
     wait.until(lambda current: plan.member_name in _control_value(current, "#txt_AddVolFMan"))
+    _site.probe(wait, "civilpower_automation._wait_for_io_record_form_values.3", ('ddl_AddIO',))
     wait.until(lambda current: _selected_option_text(current, "#ddl_AddIO") == status)
 
 
 def _selected_option_text(driver, selector: str) -> str:
     try:
+        _site.probe(driver, "civilpower_automation._selected_option_text.1")
         return _clean_text(Select(driver.find_element(By.CSS_SELECTOR, selector)).first_selected_option.text)
     except NoSuchElementException:
         return ""
 
 
 def _select_option_containing(wait: WebDriverWait, selector: str, text: str, *, clear_others: bool = False) -> None:
+    _site.probe(wait, "civilpower_automation._select_option_containing.1")
     element = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, selector)))
     select = Select(element)
     if clear_others and select.is_multiple:
@@ -981,6 +1025,7 @@ def _select_option_containing(wait: WebDriverWait, selector: str, text: str, *, 
 
 
 def _set_input(wait: WebDriverWait, selector: str, value: str) -> None:
+    _site.probe(wait, "civilpower_automation._set_input.1")
     element = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, selector)))
     element.clear()
     element.send_keys(value)
@@ -988,15 +1033,18 @@ def _set_input(wait: WebDriverWait, selector: str, value: str) -> None:
 
 
 def _click(wait: WebDriverWait, selector: str) -> None:
+    _site.probe(wait, "civilpower_automation._click.1")
     wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, selector))).click()
 
 
 def _wait_visible(wait: WebDriverWait, selector: str):
+    _site.probe(wait, "civilpower_automation._wait_visible.1")
     return wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, selector)))
 
 
 def _control_value(driver, selector: str) -> str:
     try:
+        _site.probe(driver, "civilpower_automation._control_value.1")
         element = driver.find_element(By.CSS_SELECTOR, selector)
         value = element.get_attribute("value")
         if value:
@@ -1011,6 +1059,7 @@ def _control_value(driver, selector: str) -> str:
 
 
 def _element_displayed(driver, selector: str) -> bool:
+    _site.probe(driver, "civilpower_automation._element_displayed.1")
     elements = driver.find_elements(By.CSS_SELECTOR, selector)
     return any(element.is_displayed() for element in elements)
 

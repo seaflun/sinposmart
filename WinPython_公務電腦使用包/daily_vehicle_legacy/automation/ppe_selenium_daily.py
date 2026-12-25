@@ -32,6 +32,7 @@ PACKAGE_DIR = Path(__file__).resolve().parents[2]
 if str(PACKAGE_DIR) not in sys.path:
     sys.path.insert(0, str(PACKAGE_DIR))
 
+from app_core import site_observation as _site
 from duty_rehearsal import (
     DEFAULT_BROWSER_RETENTION_SECONDS,
     DutyBrowserSessionOpenError,
@@ -297,6 +298,7 @@ def is_task_done(cell_text: str, today_strings: Iterable[str]) -> bool:
 
 
 def wait_for_spinner(wait: WebDriverWait) -> None:
+    _site.probe(wait, "ppe_selenium_daily.wait_for_spinner.1")
     wait.until(EC.invisibility_of_element_located((By.ID, "spinner-container")))
 
 
@@ -304,11 +306,14 @@ def navigate_vehicle_document(driver: webdriver.Chrome, wait: WebDriverWait, con
                               *, refresh: bool = False) -> None:
     phase = "maintenance" if context == "maintain" else "equipment"
     print(f"[sinposmart-stage] {phase}_page_ready", flush=True)
+    _site.probe(driver, "ppe_selenium_daily.navigate_vehicle_document.1")
     previous_document = driver.find_element(By.TAG_NAME, "html")
     if refresh:
         driver.refresh()
+        _site.probe(driver, "ppe_selenium_daily.navigate_vehicle_document.open.1")
     else:
         driver.get(MAINTAIN_LIST_URL if context == "maintain" else EQUIP_CHECK_LIST_URL)
+        _site.probe(driver, "ppe_selenium_daily.navigate_vehicle_document.open.2")
     wait.until(EC.staleness_of(previous_document))
 
 
@@ -400,10 +405,12 @@ def _query_grid_rows_once(driver: webdriver.Chrome, wait: WebDriverWait, context
     print(f"[sinposmart-stage] {phase}_page_ready", flush=True)
     pathname, query_name = (("/CarMaintainCheck/Index", "QueryData") if context == "maintain"
                             else ("/CarEquipCheck/Index", "Query"))
+    _site.probe(wait, "ppe_selenium_daily._query_grid_rows_once.1")
     wait.until(lambda current_driver: current_driver.execute_script(
         GRID_PAGE_READY_SCRIPT, pathname, query_name, context == "maintain") is True)
     wait_for_spinner(wait)
     try:
+        _site.probe(wait, "ppe_selenium_daily._query_grid_rows_once.2")
         search_button = wait.until(
             EC.element_to_be_clickable((By.XPATH, f"//button[contains(normalize-space(.), '{TEXT_SEARCH}')]"))
         )
@@ -414,13 +421,16 @@ def _query_grid_rows_once(driver: webdriver.Chrome, wait: WebDriverWait, context
     token = uuid4().hex
     try:
         print(f"[sinposmart-stage] {phase}_query_start", flush=True)
+        _site.probe(driver, "ppe_selenium_daily._query_grid_rows_once.3")
         if driver.execute_script(GRID_QUERY_OBSERVER_SCRIPT, "begin", token) is not True:
             raise VehicleVerificationError("state_unconfirmed")
+        _site.probe(driver, "ppe_selenium_daily._query_grid_rows_once.4")
         if driver.execute_script(GRID_QUERY_OBSERVER_SCRIPT, "click", token, search_button) is not True:
             raise VehicleVerificationError("state_unconfirmed")
         print(f"[sinposmart-stage] {phase}_query_wait", flush=True)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            _site.probe(driver, "ppe_selenium_daily._query_grid_rows_once.5")
             state = driver.execute_script(GRID_QUERY_OBSERVER_SCRIPT, "state", token)
             if (not isinstance(state, dict) or state.get("token") != token
                     or type(state.get("ready")) is not bool or type(state.get("failed")) is not bool):
@@ -444,6 +454,7 @@ def _query_grid_rows_once(driver: webdriver.Chrome, wait: WebDriverWait, context
             print("[sinposmart-vehicle-diagnostic] query_spinner_driver_error", flush=True)
             raise VehicleVerificationError("state_unconfirmed") from None
         try:
+            _site.probe(driver, "ppe_selenium_daily._query_grid_rows_once.6")
             state = driver.execute_script(GRID_QUERY_OBSERVER_SCRIPT, "state", token)
         except Exception:
             print("[sinposmart-vehicle-diagnostic] query_state_read_failed_before_rows", flush=True)
@@ -453,11 +464,13 @@ def _query_grid_rows_once(driver: webdriver.Chrome, wait: WebDriverWait, context
             raise VehicleVerificationError("state_unconfirmed")
         try:
             selector = "//div[@id='grid']//tbody/tr"
+            _site.probe(driver, "ppe_selenium_daily._query_grid_rows_once.7")
             rows = driver.find_elements(By.XPATH, selector + "[@data-uid]" if allow_empty else selector)
         except Exception:
             print("[sinposmart-vehicle-diagnostic] query_rows_read_failed", flush=True)
             raise VehicleVerificationError("state_unconfirmed") from None
         try:
+            _site.probe(driver, "ppe_selenium_daily._query_grid_rows_once.8")
             state = driver.execute_script(GRID_QUERY_OBSERVER_SCRIPT, "state", token)
         except Exception:
             print("[sinposmart-vehicle-diagnostic] query_state_read_failed_after_rows", flush=True)
@@ -471,6 +484,7 @@ def _query_grid_rows_once(driver: webdriver.Chrome, wait: WebDriverWait, context
         return rows
     finally:
         try:
+            _site.probe(driver, "ppe_selenium_daily._query_grid_rows_once.9")
             driver.execute_script(GRID_QUERY_OBSERVER_SCRIPT, "cleanup", token)
         except Exception:
             pass
@@ -538,18 +552,22 @@ def login(driver: webdriver.Chrome, wait: WebDriverWait, username: str, password
 
     print("[login] opening login page")
     driver.get(LOGIN_URL)
+    _site.probe(driver, "ppe_selenium_daily.login.open.1")
     for field_id, value in (("Account", username), ("Password", password)):
         require_authorized_page()
+        _site.probe(wait, "ppe_selenium_daily.login.1")
         field = wait.until(EC.presence_of_element_located((By.ID, field_id)))
         require_authorized_page()
         field.send_keys(value)
     require_authorized_page()
+    _site.probe(wait, "ppe_selenium_daily.login.2")
     button = wait.until(EC.element_to_be_clickable((By.ID, "btnSubmit")))
     require_authorized_page()
     button.click()
 
     def logged_in(current_driver):
         require_authorized_page(login_page=False)
+        _site.probe(current_driver, "ppe_selenium_daily.logged_in.1")
         for message in current_driver.find_elements(By.XPATH, "//*[text()[contains(., '帳密錯誤')]]"):
             try:
                 if message.is_displayed():
@@ -562,6 +580,7 @@ def login(driver: webdriver.Chrome, wait: WebDriverWait, username: str, password
         )(current_driver)
 
     try:
+        _site.probe(wait, "ppe_selenium_daily.login.3")
         wait.until(logged_in)
     except TimeoutException:
         raise VehicleAccountLoginError() from None
@@ -583,6 +602,7 @@ def verified_grid_rows(driver: webdriver.Chrome, wait: WebDriverWait, operation:
         rows = (query_grid_rows(driver, wait, context, allow_empty=True) if allow_empty
                 else query_grid_rows(driver, wait, context))
         print(f"[sinposmart-stage] {phase}_inventory_verify", flush=True)
+        _site.probe(driver, "ppe_selenium_daily.verified_grid_rows.1")
         metadata = driver.execute_script(GRID_STATE_SCRIPT)
     except VehicleVerificationError as error:
         fail_verification(report, operation, error.reason_code)
@@ -601,6 +621,7 @@ def verified_grid_rows(driver: webdriver.Chrome, wait: WebDriverWait, operation:
         fail_verification(report, operation, "list_changed")
     result, identities, equipment_groups, equipment_ids = {}, set(), {}, set()
     for index, row in enumerate(rows, 1):
+        _site.probe(row, "ppe_selenium_daily.verified_grid_rows.2")
         cells = row.find_elements(By.TAG_NAME, "td")
         column = 8 if operation == "maintenance" else 3
         if len(cells) < (13 if operation == "maintenance" else 4):
@@ -615,6 +636,7 @@ def verified_grid_rows(driver: webdriver.Chrome, wait: WebDriverWait, operation:
             today_strings = build_today_strings(dt.datetime.combine(dt.date.fromisoformat(report["target_date"]), dt.time()))
             record_id = equipment_record_id(driver, row, vehicle, today_strings)
             if not record_id or record_id in equipment_ids:
+                _site.probe(row, "ppe_selenium_daily.verified_grid_rows.3")
                 if (not record_id and len(cells) == 10 and row.find_elements(By.CSS_SELECTOR, ".k-grid-view")
                         and not row.find_elements(By.CSS_SELECTOR, ".k-grid-check")
                         and cell_completion_text(cells[8]) in {"", "-", "—", "－"}):
@@ -638,12 +660,14 @@ def verified_grid_rows(driver: webdriver.Chrome, wait: WebDriverWait, operation:
 
 
 def cell_completion_text(cell) -> str:
+    _site.probe(cell, "ppe_selenium_daily.cell_completion_text.1")
     if cell.find_elements(By.XPATH, ".//button|.//a|.//input|.//select|.//textarea"):
         return ""
     return str(cell.get_attribute("textContent") or "").strip()
 
 
 def maintenance_done(row, today_strings: list[str], today: dt.datetime) -> bool:
+    _site.probe(row, "ppe_selenium_daily.maintenance_done.1")
     cells = row.find_elements(By.TAG_NAME, "td")
     required = [9]
     if today.weekday() == 6:
@@ -657,6 +681,7 @@ def maintenance_done(row, today_strings: list[str], today: dt.datetime) -> bool:
 
 
 def equipment_done(row, today_strings: list[str]) -> bool:
+    _site.probe(row, "ppe_selenium_daily.equipment_done.1")
     cells = row.find_elements(By.TAG_NAME, "td")
     if len(cells) != 10 or not is_task_done(cell_completion_text(cells[4]), today_strings):
         return False
@@ -666,7 +691,9 @@ def equipment_done(row, today_strings: list[str]) -> bool:
     if not all(re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?", cell_completion_text(cells[index]))
                for index in (7, 8)):
         return False
+    _site.probe(row, "ppe_selenium_daily.equipment_done.2")
     views = row.find_elements(By.CSS_SELECTOR, ".k-grid-view")
+    _site.probe(row, "ppe_selenium_daily.equipment_done.3")
     return bool(views and any(view.is_displayed() and view.is_enabled() for view in views)
                 and not row.find_elements(By.CSS_SELECTOR, ".k-grid-check"))
 
@@ -695,6 +722,7 @@ try {
 
 
 def equipment_record_id(driver, row, vehicle: str, today_strings: list[str]) -> str:
+    _site.probe(driver, "ppe_selenium_daily.equipment_record_id.1", ('grid',))
     record = driver.execute_script("""
 const grid = window.jQuery && window.jQuery('#grid').data('kendoGrid');
 const item = grid && grid.dataItem(arguments[0]);
@@ -711,6 +739,7 @@ return item ? {id: String(item.ID), vehicle: item.LICENSE, date: item.CHECK_DATE
 def wait_equipment_state(wait, condition, report: dict, vehicle: str, diagnostic: str,
                          reason: str = "state_unconfirmed"):
     try:
+        _site.probe(wait, "ppe_selenium_daily.wait_equipment_state.1")
         return wait.until(condition)
     except TimeoutException:
         print(f"[sinposmart-vehicle-diagnostic] {diagnostic}", flush=True)
@@ -725,6 +754,7 @@ def maintenance_save_button(driver):
         "normalize-space(@onclick)='SaveProc()' or normalize-space(@onclick)='SaveProc();']"
     )
     try:
+        _site.probe(driver, "ppe_selenium_daily.maintenance_save_button.1")
         visible = [button for button in driver.find_elements(By.XPATH, selector) if button.is_displayed()]
         return visible[0] if len(visible) == 1 and visible[0].is_enabled() else False
     except StaleElementReferenceException:
@@ -748,15 +778,19 @@ def process_maintain_checks(driver: webdriver.Chrome, wait: WebDriverWait, today
         if maintenance_done(row, today_strings, today):
             record_vehicle_result(report, vehicle, "maintenance", "already_done", "verified_today")
             continue
+        _site.probe(wait, "ppe_selenium_daily.process_maintain_checks.1", ('grid',))
         button = wait.until(EC.element_to_be_clickable((By.XPATH,
             f"//div[@id='grid']//tbody/tr[{index}]//button[contains(., '{TEXT_MAINTAIN}')]")))
+        _site.probe(driver, "ppe_selenium_daily.process_maintain_checks.2")
         driver.execute_script("arguments[0].click();", button)
         saved = False
         previous = None
         readback_retried = False
         for _ in range(MAX_REPORT_ITEMS):
             wait_for_spinner(wait)
+            _site.probe(wait, "ppe_selenium_daily.process_maintain_checks.3", ('scheduler',))
             wait.until(lambda current_driver: current_driver.find_elements(By.CSS_SELECTOR, "#scheduler .k-event"))
+            _site.probe(driver, "ppe_selenium_daily.process_maintain_checks.4", ('scheduler',))
             events = [event for event in driver.find_elements(By.CSS_SELECTOR, "#scheduler .k-event")
                       if f"{today.year}年{today.month}月{today.day}日" in (event.get_attribute("aria-label") or "")]
             if not events:
@@ -791,16 +825,21 @@ def process_maintain_checks(driver: webdriver.Chrome, wait: WebDriverWait, today
             previous = signature
             readback_retried = False
             ensure_requested_date()
+            _site.probe(driver, "ppe_selenium_daily.process_maintain_checks.5")
             driver.execute_script("arguments[0].click();", target_event)
             diagnostic = "maintenance_detail_unavailable"
             try:
+                _site.probe(wait, "ppe_selenium_daily.process_maintain_checks.6")
                 wait.until(EC.visibility_of_element_located((By.ID, "maintainList")))
                 diagnostic = "maintenance_save_unavailable"
+                _site.probe(wait, "ppe_selenium_daily.process_maintain_checks.7")
                 submit = wait.until(maintenance_save_button)
                 observe_ppe_button(submit, "maintenance_save", "SaveProc")
                 ensure_requested_date()
                 diagnostic = "maintenance_confirmation_unconfirmed"
+                _site.probe(driver, "ppe_selenium_daily.process_maintain_checks.8")
                 driver.execute_script("arguments[0].click();", submit)
+                _site.probe(wait, "ppe_selenium_daily.process_maintain_checks.9")
                 wait.until(EC.presence_of_element_located((By.XPATH,
                     "//div[contains(@class, 'swal') or contains(@class, 'sweet')]")))
             except WebDriverException:
@@ -846,7 +885,9 @@ def process_equip_checks(driver: webdriver.Chrome, wait: WebDriverWait,
     for vehicle in sorted(targets):
         current = verified_grid_rows(driver, wait, "equipment", report, inventory)
         _index, row = current[vehicle]
+        _site.probe(row, "ppe_selenium_daily.process_equip_checks.1")
         buttons = row.find_elements(By.CSS_SELECTOR, ".k-grid-check")
+        _site.probe(row, "ppe_selenium_daily.process_equip_checks.2")
         if buttons and row.find_elements(By.CSS_SELECTOR, ".k-grid-view"):
             fail_verification(report, "equipment", "state_unconfirmed", vehicle)
         if equipment_done(row, today_strings):
@@ -854,7 +895,9 @@ def process_equip_checks(driver: webdriver.Chrome, wait: WebDriverWait,
                 fail_verification(report, "equipment", "state_unconfirmed", vehicle)
             record_vehicle_result(report, vehicle, "equipment", "already_done", "verified_today")
             continue
+        _site.probe(row, "ppe_selenium_daily.process_equip_checks.3")
         cells = row.find_elements(By.TAG_NAME, "td")
+        _site.probe(row, "ppe_selenium_daily.process_equip_checks.4")
         views = row.find_elements(By.CSS_SELECTOR, ".k-grid-view")
         pending = (not buttons and len(views) == 1 and views[0].is_displayed() and views[0].is_enabled()
                    and len(cells) == 10 and is_task_done(cell_completion_text(cells[4]), today_strings)
@@ -869,6 +912,7 @@ def process_equip_checks(driver: webdriver.Chrome, wait: WebDriverWait,
         ensure_requested_date()
 
         def record_page_ready(current_driver, pathname):
+            _site.probe(current_driver, "ppe_selenium_daily.record_page_ready.1")
             if current_driver.execute_script(
                     "return document.readyState === 'complete' && !!window.jQuery && window.jQuery.active === 0;") is not True:
                 return False
@@ -877,8 +921,10 @@ def process_equip_checks(driver: webdriver.Chrome, wait: WebDriverWait,
                     and ((location.path == pathname and parse_qs(location.query).get("id") == [record_id])
                          or location.path == f"{pathname}/{record_id}"))
 
+        _site.probe(driver, "ppe_selenium_daily.process_equip_checks.5")
         previous_document = driver.find_element(By.TAG_NAME, "html")
         if pending:
+            _site.probe(driver, "ppe_selenium_daily.process_equip_checks.6")
             driver.execute_script("arguments[0].click();", views[0])
             wait_equipment_state(wait, EC.staleness_of(previous_document), report, vehicle,
                                  "equipment_detail_unconfirmed")
@@ -888,10 +934,13 @@ def process_equip_checks(driver: webdriver.Chrome, wait: WebDriverWait,
                 "//button[contains(normalize-space(.), '繼續清點')]|//a[contains(normalize-space(.), '繼續清點')]|"
                 "//input[(@type='button' or @type='submit') and contains(@value, '繼續清點')]")),
                 report, vehicle, "equipment_continue_unavailable")
+            _site.probe(driver, "ppe_selenium_daily.process_equip_checks.7")
             previous_document = driver.find_element(By.TAG_NAME, "html")
             ensure_requested_date()
+            _site.probe(driver, "ppe_selenium_daily.process_equip_checks.8")
             driver.execute_script("arguments[0].click();", resume)
         else:
+            _site.probe(driver, "ppe_selenium_daily.process_equip_checks.9")
             driver.execute_script("arguments[0].click();", buttons[0])
         wait_equipment_state(wait, EC.staleness_of(previous_document), report, vehicle,
                              "equipment_detail_unconfirmed")
@@ -902,7 +951,9 @@ def process_equip_checks(driver: webdriver.Chrome, wait: WebDriverWait,
 
         def selection_state(current_driver):
             try:
+                _site.probe(current_driver, "ppe_selenium_daily.selection_state.1")
                 header = current_driver.find_element(By.XPATH, EQUIPMENT_SELECT_ALL_XPATH)
+                _site.probe(current_driver, "ppe_selenium_daily.selection_state.2")
                 state = current_driver.execute_script(EQUIPMENT_SELECTION_SCRIPT, header)
             except (NoSuchElementException, StaleElementReferenceException):
                 return False
@@ -916,14 +967,18 @@ def process_equip_checks(driver: webdriver.Chrome, wait: WebDriverWait,
                 print("[sinposmart-vehicle-diagnostic] equipment_selection_unconfirmed", flush=True)
                 fail_verification(report, "equipment", "state_unconfirmed", vehicle)
             ensure_requested_date()
+            _site.probe(driver, "ppe_selenium_daily.process_equip_checks.10")
             driver.execute_script("arguments[0].click();", checkbox)
         wait_equipment_state(wait, lambda current_driver: bool((selection_state(current_driver) or {}).get("selected")),
                              report, vehicle, "equipment_selection_unconfirmed")
+        _site.probe(wait, "ppe_selenium_daily.process_equip_checks.11")
         submit = wait.until(EC.element_to_be_clickable((By.XPATH, f"//button[contains(., '{TEXT_FINISH_EQUIP_CHECK}')]")))
         if not (selection_state(driver) or {}).get("selected"):
             fail_verification(report, "equipment", "state_unconfirmed", vehicle)
         ensure_requested_date()
+        _site.probe(driver, "ppe_selenium_daily.process_equip_checks.12")
         submitted_document = driver.find_element(By.TAG_NAME, "html")
+        _site.probe(driver, "ppe_selenium_daily.process_equip_checks.13")
         driver.execute_script("arguments[0].click();", submit)
         acknowledged = set()
 
@@ -934,6 +989,7 @@ def process_equip_checks(driver: webdriver.Chrome, wait: WebDriverWait,
             if record_page_ready(current_driver, "/CarEquipCheck/View"):
                 return True
             location = urlsplit(current_driver.current_url)
+            _site.probe(current_driver, "ppe_selenium_daily.submission_ready.1")
             return (location.scheme == "https" and location.netloc == urlsplit(BASE_URL).netloc
                     and location.path == "/CarEquipCheck/Index"
                     and current_driver.execute_script("return document.readyState === 'complete';") is True)
@@ -943,9 +999,11 @@ def process_equip_checks(driver: webdriver.Chrome, wait: WebDriverWait,
                 return True
             if urlsplit(current_driver.current_url).path != "/CarEquipCheck/Take":
                 return False
+            _site.probe(current_driver, "ppe_selenium_daily.visible_confirmation.1")
             for button in current_driver.find_elements(By.CSS_SELECTOR, ".swal-button--confirm, .swal2-confirm"):
                 if not button.is_displayed() or not button.is_enabled():
                     continue
+                _site.probe(current_driver, "ppe_selenium_daily.visible_confirmation.2")
                 message = current_driver.execute_script("""
 // __sinposmartEquipmentDialog: acknowledge each prompt once, including the saved notice.
 const modal = arguments[0].closest('.swal-modal, .swal2-popup');
@@ -963,6 +1021,7 @@ return modal ? modal.textContent.trim() : null;
             confirm, message = confirmation
             ensure_requested_date()
             acknowledged.add(message)
+            _site.probe(driver, "ppe_selenium_daily.process_equip_checks.14")
             driver.execute_script("arguments[0].click();", confirm)
         wait_equipment_state(wait, submission_ready,
                              report, vehicle, "equipment_confirmation_unconfirmed", "save_unconfirmed")
@@ -1019,6 +1078,7 @@ def assign_vehicle_checks(
     return jobs
 
 
+@_site.observed("ppe_selenium_daily.run_assigned_checks")
 def run_assigned_checks(actors, open_account, report, *, login_accounts: dict[int, str] | None = None):
     available = set(actors)
     driver = None
@@ -1050,6 +1110,7 @@ def run_assigned_checks(actors, open_account, report, *, login_accounts: dict[in
         navigate_vehicle_document(driver, wait, "maintain")
         maintenance = {}
         for vehicle, (_, row) in verified_grid_rows(driver, wait, "maintenance", report).items():
+            _site.probe(row, "ppe_selenium_daily.run_assigned_checks.1")
             kind = cell_completion_text(row.find_elements(By.TAG_NAME, "td")[7])
             if kind not in MAINTENANCE_PEOPLE:
                 fail_verification(report, "maintenance", "unknown_vehicle_type", vehicle)
