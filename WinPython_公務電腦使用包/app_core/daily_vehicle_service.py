@@ -309,6 +309,15 @@ class DailyVehicleService:
             signals[component] = variant if signals.get(component, variant) == variant else "ambiguous"
         if signals:
             report["ppe_signals"] = signals
+            shapes = {}
+            for key, digest in re.findall(
+                r"^\[sinposmart-shape\] (maintenance_query|equipment_query|maintenance_save) "
+                r"([0-9a-f]{64})\r?$", output, re.MULTILINE
+            ):
+                if key in signals:
+                    shapes[key] = digest if shapes.get(key, digest) == digest else None
+            if any(shapes.values()):
+                report["shadow_shape"] = {k: v for k, v in shapes.items() if v}
         lines = [line[len(VEHICLE_REPORT_PREFIX):] for line in output.splitlines()
                  if line.startswith(VEHICLE_REPORT_PREFIX)]
         if not lines:

@@ -6689,6 +6689,19 @@ try {
                     module.login(driver, "fixture-user", "fixture-secret")
                 self.assertIs(failed.exception, error)
 
+    def test_login_shape_is_allowlisted(self):
+        module = duty_rehearsal_module()
+        driver = mock.Mock(current_url=f"{module.BASE_URL}/login119")
+        with mock.patch.object(module, "WebDriverWait"), mock.patch.object(
+            module, "detect_login_error", return_value=""
+        ), mock.patch.object(module.time, "sleep"):
+            for shape in ("12304", "unexpected", ""):
+                driver.execute_script.return_value = ["native", shape]
+                signal = module.login(driver, "fixture-user", "fixture-secret")
+                self.assertEqual(signal["ppe_signals"], {"login": "native"})
+                self.assertEqual(bool(signal.get("shadow_shape")), shape == "12304")
+                self.assertNotIn("unexpected", str(signal))
+
     def test_duty_login_no_error_preserves_authenticated_page_verification(self) -> None:
         module = duty_rehearsal_module()
         driver = mock.Mock(current_url=f"{module.BASE_URL}/login119")

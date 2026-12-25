@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import datetime as dt
 import json
 import os
@@ -311,20 +312,53 @@ def navigate_vehicle_document(driver: webdriver.Chrome, wait: WebDriverWait, con
     wait.until(EC.staleness_of(previous_document))
 
 
-def _ppe_variant(button, handler):
+def _split_shape(value):
+    if isinstance(value, list) and len(value) == 2:
+        value, token = value
+        if isinstance(token, str) and 4 <= len(token) <= 70 and token.isascii() and token.isdigit():
+            return value, hashlib.sha256(token.encode()).hexdigest()
+    return value, ""
+
+
+def _ppe_variant(button, handler, shapes=None):
     """Classify the already selected button. Never return page text or attribute values."""
     if button is None:
         return "unconfirmed"
     try:
         variant = button.parent.execute_script("""
+            function structure(node) {
+                try {
+                    if (!node || !node.parentElement) return '';
+                    const tags = ['FORM','DIV','TD','TR','TABLE','SPAN','FIELDSET','SECTION','LABEL','P'];
+                    const kinds = ['text','password','button','submit','checkbox','radio','date','number','select-one','textarea','reset','email'];
+                    let token = '', parent = node.parentElement;
+                    for (let i=0; i<3 && parent; i++, parent=parent.parentElement)
+                        token += String(tags.indexOf(parent.tagName)+1).padStart(2,'0');
+                    const area = node.closest('form,fieldset,section,table') || node.parentElement;
+                    const walker = document.createTreeWalker(area, NodeFilter.SHOW_ELEMENT);
+                    let count = 0;
+                    for (let i=0; i<192 && count<32; i++) {
+                        const el = walker.nextNode();
+                        if (!el) break;
+                        if (el === node || !['INPUT','BUTTON','SELECT','TEXTAREA'].includes(el.tagName) || el.type === 'hidden') continue;
+                        token += String(kinds.indexOf(el.type)+1).padStart(2,'0');
+                        count++;
+                    }
+                    return token;
+                } catch (_) { return ''; }
+            }
             const [button, handler] = arguments;
             const attr = key => (button.getAttribute(key) || '').trim().replace(/;$/, '');
             const inline = attr('onclick'), delegated = attr('data-on-click');
-            if (inline === handler && !delegated) return 'inline';
-            if (delegated === handler && !inline) return 'delegated';
-            if (!inline && !delegated && button.classList.contains('btnSearch')) return 'class_only';
+            const signature = structure(button);
+            if (inline === handler && !delegated) return ['inline', signature];
+            if (delegated === handler && !inline) return ['delegated', signature];
+            if (!inline && !delegated && button.classList.contains('btnSearch')) return ['class_only', signature];
             return 'unknown';
         """, button, handler + "()")
+        variant, digest = _split_shape(variant)
+        if shapes is not None and digest:
+            shapes.append(digest)
         if variant in ("inline", "delegated", "class_only", "unknown"):
             return variant
     except Exception:
@@ -333,8 +367,11 @@ def _ppe_variant(button, handler):
 
 
 def observe_ppe_button(button, component, handler):
-    variant = _ppe_variant(button, handler)
+    shapes = []
+    variant = _ppe_variant(button, handler, shapes)
     try:
+        if shapes:
+            print(f"[sinposmart-shape] {component} {shapes[0]}", flush=True)
         print(f"[sinposmart-ppe] {component} {variant}", flush=True)
     except OSError:
         pass

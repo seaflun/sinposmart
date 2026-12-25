@@ -3429,6 +3429,10 @@ class AppController(QObject):
                 if (isinstance(signals, dict) and signals.get("login") in ("native", "scripted")
                         and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
                     event_fields["snapshot"].update(ppe_signals={"login": signals["login"]}, ppe_source_sha=digest)
+                    shapes = evidence.get("shadow_shape")
+                    value = shapes.get("login") if isinstance(shapes, dict) else None
+                    if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value):
+                        event_fields["snapshot"]["shadow_shape"] = {"login": value}
         event_fields["display_name"] = self._operational_display_name(
             str(event_fields.get("actor_no") or ""),
             str(event_fields.get("display_name") or ""),

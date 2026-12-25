@@ -1829,15 +1829,37 @@ def login(driver: webdriver.Chrome, user_id: str, password: str) -> dict:
     require_authorized_login_page()
     method = driver.execute_script(
         """
+        function structure(node) {
+            try {
+                if (!node || !node.parentElement) return '';
+                const tags = ['FORM','DIV','TD','TR','TABLE','SPAN','FIELDSET','SECTION','LABEL','P'];
+                const kinds = ['text','password','button','submit','checkbox','radio','date','number','select-one','textarea','reset','email'];
+                let token = '', parent = node.parentElement;
+                for (let i=0; i<3 && parent; i++, parent=parent.parentElement)
+                    token += String(tags.indexOf(parent.tagName)+1).padStart(2,'0');
+                const area = node.closest('form,fieldset,section,table') || node.parentElement;
+                const walker = document.createTreeWalker(area, NodeFilter.SHOW_ELEMENT);
+                let count = 0;
+                for (let i=0; i<192 && count<32; i++) {
+                    const el = walker.nextNode();
+                    if (!el) break;
+                    if (el === node || !['INPUT','BUTTON','SELECT','TEXTAREA'].includes(el.tagName) || el.type === 'hidden') continue;
+                    token += String(kinds.indexOf(el.type)+1).padStart(2,'0');
+                    count++;
+                }
+                return token;
+            } catch (_) { return ''; }
+        }
+        const signature = structure(document.getElementById('_txtUsername'));
         if (document.getElementById('hidFlag')) {
           document.getElementById('hidFlag').value = 'APPLICATION';
         }
         if (typeof Testlogin === 'function') {
           Testlogin();
-          return 'scripted';
+          return ['scripted', signature];
         } else {
           document.getElementById('ndppc').submit();
-          return 'native';
+          return ['native', signature];
         }
         """
     )
@@ -1855,11 +1877,17 @@ def login(driver: webdriver.Chrome, user_id: str, password: str) -> dict:
         time.sleep(0.25)
     # The legacy app can keep login119 in the address bar after posting. The
     # real proof is whether authenticated AP pages load, so callers verify that.
+    token = None
+    if isinstance(method, list) and len(method) == 2:
+        method, token = method
     if method in ("scripted", "native"):
         import hashlib
         try:
             digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-            return {"ppe_signals": {"login": method}, "ppe_source_sha": digest}
+            evidence = {"ppe_signals": {"login": method}, "ppe_source_sha": digest}
+            if isinstance(token, str) and re.fullmatch(r"[0-9]{4,70}", token):
+                evidence["shadow_shape"] = {"login": hashlib.sha256(token.encode()).hexdigest()}
+            return evidence
         except OSError:
             pass
     return {}
