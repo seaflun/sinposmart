@@ -393,8 +393,9 @@ def sync_statistics(driver, dates, cancelled):
     already_shown = driver.execute_script(success)
     accepted = False
     try:
-        button.click()
+        # Selenium can dismiss a pending prompt when a script runs. Observe before clicking.
         _site.probe(driver, "overtime_browser.sync_statistics.3")
+        button.click()
         alert = WebDriverWait(driver,8,0.2).until(reply)
         message = re.sub(r"\s+","",alert.text).replace("：",":").replace("～","~")
         if message!=period or cancelled():
@@ -415,8 +416,10 @@ def sync_statistics(driver, dates, cancelled):
                 return "unknown"
             _site.probe(browser, "overtime_browser.finished.1")
             return "confirmed" if not already_shown and browser.execute_script(success) else False
-        _site.probe(driver, "overtime_browser.sync_statistics.4")
-        return WebDriverWait(driver,5,0.25).until(finished)
+        outcome = WebDriverWait(driver,5,0.25).until(finished)
+        if outcome == "confirmed":
+            _site.probe(driver, "overtime_browser.sync_statistics.4")
+        return outcome
     except TimeoutException:
         return "submitted" if accepted else "unknown"
 

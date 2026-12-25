@@ -4811,15 +4811,19 @@ try {
         self.assertNotIn('super_js_execute(candidate, "_btnDelete", "click")', query_flow)
 
     def test_existing_duty_delete_accepts_confirmation_after_null_click_result(self) -> None:
+        from app_core import site_observation
+
         module = legacy_duty_sheet_module()
         driver = mock.Mock()
         driver.execute_script.return_value = None
         with mock.patch.object(module, "accept_pending_alerts") as accept_alerts:
             module.ensure_existing_duty_delete(driver)
-        driver.execute_script.assert_called_once()
+        self.assertEqual(1, sum(c.args[0] != site_observation._SCRIPT for c in driver.execute_script.call_args_list))
         accept_alerts.assert_called_once_with(driver, timeout=3)
 
     def test_existing_duty_delete_never_retries_an_unconfirmed_null_result(self) -> None:
+        from app_core import site_observation
+
         module = legacy_duty_sheet_module()
         driver = mock.Mock()
         driver.execute_script.return_value = None
@@ -4828,7 +4832,7 @@ try {
             with self.assertRaisesRegex(RuntimeError, "刪除結果尚未確認") as caught:
                 module.ensure_existing_duty_delete(driver)
         self.assertNotIsInstance(caught.exception, module.DutyExistingDeletePrewriteUnavailable)
-        driver.execute_script.assert_called_once()
+        self.assertEqual(1, sum(c.args[0] != site_observation._SCRIPT for c in driver.execute_script.call_args_list))
 
     def test_duty_delete_completion_waits_past_the_old_grid(self) -> None:
         module = legacy_duty_sheet_module()
@@ -6639,6 +6643,8 @@ try {
                 driver.find_element.return_value.send_keys.assert_not_called()
 
     def test_duty_login_explicit_credentials_rejection_is_safe_and_not_retried(self) -> None:
+        from app_core import site_observation
+
         module = duty_rehearsal_module()
         for message in (
             "帳號密碼有誤或尚未申請帳號權限,請確認後再重新登入",
@@ -6663,7 +6669,7 @@ try {
                 factory.assert_called_once_with()
                 cleanup.assert_called_once_with(driver)
                 detect.assert_called_once_with(driver)
-                driver.execute_script.assert_called_once()
+                self.assertEqual(1, sum(c.args[0] != site_observation._SCRIPT for c in driver.execute_script.call_args_list))
 
     def test_duty_login_other_alerts_and_captcha_are_not_credentials_rejection(self) -> None:
         module = duty_rehearsal_module()
@@ -6820,6 +6826,7 @@ process.stdout.write(JSON.stringify(read(fixture.values)));
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout)["confirmed"], changed is None)
 
+    @mock.patch("app_core.site_observation.installed", new=lambda: None)
     def _entry_query_fixture(self, responses, *, end_time="23:59", dom=False):
         module = duty_rehearsal_module()
         driver = mock.Mock()

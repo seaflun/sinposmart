@@ -4968,10 +4968,19 @@ process.stdout.write(JSON.stringify({result,state:controls.map(c=>({id:c.id,tagN
                 stack.enter_context(patch.object(automation, "set_entry_people", return_value={"ok": True}))
                 stack.enter_context(patch.object(automation.time, "sleep"))
                 save = stack.enter_context(patch.object(automation, "click_entry_insert_control"))
-                driver = SimpleNamespace(execute_script=Mock(side_effect=[True,
+                from app_core import site_observation
+
+                replies = iter([True,
                     {"missing": [missing] if missing != "reason" else []},
                     {"missing": [], "outin": {"confirmed": True, "id": "_selIsout"}},
-                    {"missing": ["reason"] if missing == "reason" else []}, {"confirmed": True}]))
+                    {"missing": ["reason"] if missing == "reason" else []}, {"confirmed": True}])
+
+                def respond(script, *args, replies=replies):
+                    if script == site_observation._SCRIPT:
+                        return None
+                    return next(replies)
+
+                driver = SimpleNamespace(execute_script=Mock(side_effect=respond))
                 with self.assertRaises(automation.EntryLogFormValidationError):
                     automation.fill_entry_log_form_for_test(driver, {"time": "08:15", "target": "16",
                         "fields": {"出或入": "出", "領用事由及地點": "火災外勤"}},
@@ -15248,7 +15257,7 @@ class OperationalSyncServiceTests(unittest.TestCase):
         from app_core.operational_sync_service import OperationalSyncService
 
         posted = []
-        with tempfile.TemporaryDirectory() as temp_dir:
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(os.environ, {"LOCALAPPDATA": temp_dir}):
             service = OperationalSyncService(
                 Path(temp_dir),
                 event_poster=lambda payload: posted.append(payload) or {"ok": True, "ack_id": payload["event_id"]},

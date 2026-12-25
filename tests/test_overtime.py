@@ -33,12 +33,24 @@ class TestOvertime(unittest.TestCase):
           <input id="end" maxlength="7">
           <button onclick="window.n++;if(confirm('同步期間:115/12/01~115/12/14'))document.querySelector('p').textContent='同步完成'">資料同步</button>
           </div><p></p><script>window.n=0</script>"""
+        from unittest.mock import patch
+        from app_core import site_observation
+
+        # Exercise every probe, even when the normal sampling rotation would skip one.
+        def always_probe(browser, key, *args):
+            browser.execute_script(site_observation._SCRIPT, [])
+
+        self.enterContext(patch.object(site_observation, "probe", side_effect=always_probe))
+
         def test(page,cancel=False):
             driver.get("data:text/html;charset=utf-8,"+quote(page))
             return sync_statistics(driver,("1151201","1151214"),lambda:cancel)
         self.assertEqual(test(html),"confirmed")
         self.assertEqual(driver.execute_script("return [start.value,end.value,n]"),["1151201","1151214",1])
         self.assertEqual(len(driver.window_handles),1)
+        second_prompt = html.replace("document.querySelector('p').textContent='同步完成'", "alert('同步完成')")
+        self.assertEqual(test(second_prompt), "confirmed")
+        self.assertEqual(driver.execute_script("return n"), 1)
         self.assertEqual(test(html.replace("同步完成","處理中")),"submitted")
         self.assertEqual(driver.execute_script("return n"),1)
         self.assertEqual(test(html.replace("12/14","12/13")),"mismatch")
@@ -129,8 +141,17 @@ class TestOvertime(unittest.TestCase):
         from selenium.common.exceptions import UnexpectedAlertPresentException
         from app_core.overtime_browser import collect
         driver = Mock()
-        driver.execute_script.side_effect = [True, "目前編輯月份為: 115年12月", "目前編輯月份為: 115年12月",
-                                             [(["新坡分隊","隊員","甲","1","2"], ["△"]*31), ([], [""]*31)]]
+        from app_core import site_observation
+
+        replies = iter([True, "目前編輯月份為: 115年12月", "目前編輯月份為: 115年12月",
+                                             [(["新坡分隊","隊員","甲","1","2"], ["△"]*31), ([], [""]*31)]])
+
+        def respond(script, *args):
+            if script == site_observation._SCRIPT:
+                return None
+            return next(replies)
+
+        driver.execute_script.side_effect = respond
         driver.find_elements.return_value = []
         with patch("app_core.overtime_browser.background_driver", return_value=driver), \
                 patch("duty_rehearsal.login"), patch("rest_time_automation.open_ap", side_effect=UnexpectedAlertPresentException()), \
@@ -1450,7 +1471,12 @@ query_main(sys.argv[3])
         from unittest.mock import Mock, patch
         from app_core.overtime_browser import collect, BaseReadError
         driver = Mock()
-        driver.execute_script.side_effect = [[],[25,1,0,31,31,0]]
+        from app_core import site_observation
+
+        replies = iter([[], [25, 1, 0, 31, 31, 0]])
+        driver.execute_script.side_effect = lambda script, *args: (
+            None if script == site_observation._SCRIPT else next(replies)
+        )
         with patch("app_core.overtime_browser.background_driver",return_value=driver), patch(
                 "duty_rehearsal.login"), patch("rest_time_automation.current_login_name",return_value="甲"), patch(
                 "rest_time_automation.current_page_text",return_value="目前編輯月份為: 115年12月"), patch(
