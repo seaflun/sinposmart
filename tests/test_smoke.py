@@ -119,6 +119,22 @@ class DailyVehicleVerificationTests(unittest.TestCase):
         cls.module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.module)
 
+    def test_vehicle_login_probe_waits_for_field_and_rechecks_origin(self):
+        driver = mock.Mock(current_url=self.module.LOGIN_URL)
+        wait = mock.Mock()
+        field = wait.until.return_value
+
+        def redirect(_driver, key):
+            self.assertEqual(key, "ppe_selenium_daily.login.open.1")
+            wait.until.assert_called_once()
+            field.send_keys.assert_not_called()
+            driver.current_url = "https://invalid.invalid/"
+
+        with mock.patch.object(self.module._site, "probe", side_effect=redirect):
+            with self.assertRaisesRegex(RuntimeError, "授權頁面"):
+                self.module.login(driver, wait, "fixture", "fixture")
+        field.send_keys.assert_not_called()
+
     def test_shadow_source_is_bound_to_launched_script(self):
         service = package_module("app_core.daily_vehicle_service")
         path = package_dir() / "daily_vehicle_legacy" / "automation" / "ppe_selenium_daily.py"
@@ -10739,6 +10755,21 @@ console.log(JSON.stringify(new Function(SCRIPT)(TARGET)));
 
 
 class SiteObservationTests(__import__("unittest").TestCase):
+    def test_login_container_fallback_is_scoped_and_missing_evidence_stays_unknown(self):
+        from unittest.mock import Mock
+        from app_core import site_observation as site
+
+        driver = Mock()
+        driver.execute_script.return_value = None
+        book = site.Book()
+        with book.session("offline"):
+            for key in ("duty_rehearsal.detect_login_error.1", "ppe_selenium_daily.login.open.1"):
+                site.probe(driver, key)
+                driver.execute_script.assert_called_with(site._SCRIPT, [], True)
+                self.assertEqual(book.results[-1], (key, (), "unknown"))
+            site.probe(driver, "other")
+            driver.execute_script.assert_called_with(site._SCRIPT, [])
+
     def test_packaged_entrypoint_and_deferred_delivery(self):
         import tempfile
         from pathlib import Path

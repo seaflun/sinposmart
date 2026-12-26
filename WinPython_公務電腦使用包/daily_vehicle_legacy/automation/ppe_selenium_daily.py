@@ -552,11 +552,14 @@ def login(driver: webdriver.Chrome, wait: WebDriverWait, username: str, password
 
     print("[login] opening login page")
     driver.get(LOGIN_URL)
-    _site.probe(driver, "ppe_selenium_daily.login.open.1")
     for field_id, value in (("Account", username), ("Password", password)):
         require_authorized_page()
-        _site.probe(wait, "ppe_selenium_daily.login.1")
         field = wait.until(EC.presence_of_element_located((By.ID, field_id)))
+        require_authorized_page()
+        if field_id == "Account":
+            _site.probe(driver, "ppe_selenium_daily.login.open.1")
+        else:
+            _site.probe(wait, "ppe_selenium_daily.login.1")
         require_authorized_page()
         field.send_keys(value)
     require_authorized_page()
