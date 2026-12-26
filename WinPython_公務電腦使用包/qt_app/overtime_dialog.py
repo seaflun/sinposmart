@@ -1012,6 +1012,52 @@ def process_notice_ocr(send,ticket,cancelled):
         send(dict(ticket,action="ocrResult",fields=fields))
 
 
+def sheet_preview(month, roster):
+    import csv
+    import io
+    import rest_time_automation as rt
+    year, number = map(int,month.split("-"))
+    rows = list(csv.reader(io.StringIO(rt.download_monthly_base_csv())))
+    if rt.monthly_base_source_month(rows)!=(year,number):
+        return "GSheet 輪休基準表月份不符，請核對當月工作表。"
+    days = calendar.monthrange(year+1911,number)[1]
+    dated = [row for row in rows[3:] if row and row[0].strip().isdigit()]
+    if [int(row[0]) for row in dated]!=list(range(1,days+1)):
+        return "GSheet 日期不完整或順序異常，請檢查當月基準表。"
+    lines = [f"{month} GSheet 輪休基準表（唯讀）｜空白格未列出，不代表已確認上班。"]
+    def normalize(name):
+        return "".join(name.replace("\u200b","").replace("\ufeff","").split())
+    prior = {}
+    for name,no in roster:
+        prior.setdefault(normalize(name),[]).append(str(no))
+    names, numbers = set(), set()
+    for i in range(2,len(rows[1])):
+        no = rows[1][i].strip()
+        if not no.isdigit():
+            break  # The summary columns also contain numbers.
+        name = normalize(rows[2][i]) if i<len(rows[2]) else ""
+        if not name or name.isdigit():
+            return "GSheet 姓名缺漏，請核對名冊。"
+        no = int(no)
+        if no in numbers or name in names or any(len(row)<=i for row in dated):
+            return "GSheet 人員欄位重複或不完整，請核對名冊。"
+        names.add(name)
+        numbers.add(no)
+        groups = {}
+        for day,row in enumerate(dated,1):
+            symbol = row[i].strip()
+            if symbol:
+                groups.setdefault(symbol,[]).append(f"{day:02d}")
+        detail = "　".join(f"{key} {'、'.join(values)}" for key,values in groups.items())
+        matches = prior.get(name,[])
+        note = "（姓名待核）"
+        if len(matches)==1 and matches[0].isdigit():
+            old = int(matches[0])
+            note = "" if old==no else f"（上月 {old:02d} 番）"
+        lines.append(f"{no:02d} 番 {name}{note}｜"+(detail or "全月空白"))
+    return "\n".join(lines) if names else "GSheet 未找到番號及姓名，請核對名冊。"
+
+
 def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directory=None):
     read_only = channel in ("query","independent")
     claim = dict(action="claim", leaders=list(auth or {}), channel=channel,
@@ -1022,7 +1068,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
         if directory is None and root:
             directory = staff_directory(root)
         claim.update(pid=os.getpid(), version=WORKER_VERSION, teamWriter=True, noticeOcr=True, noticeSearch=True,
-                     team=True, directReview=True, cleanup=True, scheduleReview=True, excelOnly=True)
+                     team=True, directReview=True, cleanup=True, scheduleReview=True, excelOnly=True, sheetPreview=True)
     if directory is not None:
         directory = dict(directory)
         claim["staffSupport"] = True
@@ -1039,6 +1085,14 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
         return
     task = reply.get("task")
     if not task:
+        return
+    if task.get("mode")=="sheet":
+        if channel=="independent" and task["action"]=="preview" and task.get("leader") in auth and not cancelled():
+            try:
+                text = sheet_preview(task["month"],task.get("sheetRoster",[]))
+            except Exception:
+                text = "無法讀取 GSheet 輪休基準表，請稍後再試。"
+            send(dict(action="team_result",job=task["job"],lease=task["lease"],ready=False,text=text))
         return
     team = task["action"] in ("preview","confirm")
     if team and channel=="independent" and (task.get("mode") not in ("initial","rest","rotation","schedule")
@@ -1155,7 +1209,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.26.0010"
+WORKER_VERSION = "2026.12.26.0939"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

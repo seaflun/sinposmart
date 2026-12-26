@@ -7,6 +7,39 @@ from app_core.overtime import audit, defaults, Person, classify
 
 
 class TestOvertime(unittest.TestCase):
+    def test_sheet_preview(self):
+        from unittest.mock import Mock,patch
+        from qt_app import overtime_dialog as q
+        task=dict(job="a",lease="b",mode="sheet",leader="甲",month="116-01",action="preview",
+                  sheetRoster=[["甲","2"],["乙","1"]])
+        rows=["116年1月份",",,1,2,", "日,星期,甲,乙,總數"]+[f"{i},五,休,,1" for i in range(1,32)]
+        def run():
+            send=Mock(side_effect=[dict(task=task),{}])
+            with patch("rest_time_automation.download_monthly_base_csv",return_value="\n".join(rows)),patch.object(q,"run_web_team") as write:
+                q.execute_one(send,{"甲":None},None,None,lambda:False,channel="independent")
+                write.assert_not_called()
+            msg=send.call_args.args[0]
+            self.assertFalse(msg["ready"])
+            return msg["text"]
+        text=run()
+        self.assertIn("甲",text)
+        self.assertIn("31",text)
+        self.assertNotIn("總數",text)
+        self.assertIn("01 番 甲（上月 02 番）｜休 01",text)
+        self.assertIn("02 番 乙（上月 01 番）｜全月空白",text)
+        rows[2]="日,星期,甲, 甲,總數"
+        self.assertIn("重複",run())
+        rows[2]="日,星期,甲,,總數"
+        self.assertIn("姓名缺漏",run())
+        rows[2]="日,星期,甲,丙,總數"
+        self.assertIn("丙（姓名待核）",run())
+        rows[2]="日,星期,甲,乙,總數"
+        rows[0]="115年12月份"
+        self.assertIn("月份不符",run())
+        rows[0]="116年1月份"
+        rows.pop()
+        self.assertIn("日期",run())
+
     def test_stats_sync_range(self):
         from app_core.overtime_browser import stats_range
         from datetime import date
