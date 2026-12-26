@@ -683,7 +683,8 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
     status("核對名冊與來源月份…")
     if correction=="schedule" and not approved:
         raise ValueError("須先確認勾選的班表差異")
-    plans, lines = source(path, year, month, correction)
+    from_sheet = isinstance(path,list) and correction is False
+    plans, lines = (path,[]) if from_sheet else source(path, year, month, correction)
     if not plans:
         return {}, "\n".join(lines or ["沒有可確認的正式名冊"])
     ledger.parent.mkdir(parents=True, exist_ok=True)
@@ -703,6 +704,16 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
         rt.select_base_month(driver, year, month, acknowledge_alerts=True)
         main = driver.current_window_handle
         pairs = page_rows(driver, year, month)
+        if from_sheet:
+            plans = []
+            for no,name,symbols in path:
+                pair = pairs.get(name)
+                if not pair or pair[0] not in ("分隊長","副分隊長","小隊長","副小隊長","隊員"):
+                    lines.append(f"{no} 番 {name}　姓名連結或職稱無法唯一確認，跳過")
+                    continue
+                kind = "隊員" if pair[0]=="隊員" else "幹部"
+                rests = {d:[provisional(year,kind,d)] for d,symbol in symbols.items() if not symbol}
+                plans.append((no,name,kind,symbols,rests))
         if approved is not None and not set(approved).issubset({(p[0], p[1]) for p in plans}):
             raise ValueError("名冊已變更")
         for i, plan in enumerate(plans, 1):

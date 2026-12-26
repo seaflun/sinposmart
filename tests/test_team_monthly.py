@@ -10,6 +10,51 @@ import rest_time_automation as rt
 
 
 class TestTeam(unittest.TestCase):
+    def test_sheet_initial_entry(self):
+        from tempfile import TemporaryDirectory
+        from contextlib import ExitStack
+        from qt_app import overtime_dialog as q
+        table={"乙":("小隊長",[""]*31,[""]*31),"甲":("隊員",["公"]+[""]*30,[""]*31)}
+        rows=[["116年1月份"],["","","9","10"],["日","星期","甲","乙"]]+[
+            [str(i),"五","休" if i==2 else "","月" if i==2 else ""] for i in range(1,32)]
+        task=dict(job="test",mode="sheetInitial",month="116-01",leader="乙",lease="test")
+        with TemporaryDirectory() as temp, ExitStack() as stack:
+            stack.enter_context(patch.object(q,"__file__",str(Path(temp)/"app/qt_app/mod.py")))
+            stack.enter_context(patch.object(q,"current_sheet",return_value=rows))
+            stack.enter_context(patch.object(team,"page_rows",return_value=table))
+            stack.enter_context(patch.object(team,"popup",return_value=[]))
+            stack.enter_context(patch.object(team,"login"))
+            stack.enter_context(patch.object(team,"background_driver"))
+            for k in ("open_duty_base_table","select_base_month","close_current_popup"):
+                stack.enter_context(patch.object(rt,k))
+            save=stack.enter_context(patch.object(team,"save_person"))
+            def run(action):
+                send=Mock()
+                q.run_web_team(send,dict(task,action=action),{"乙":("fake","fake")},lambda:False)
+                return send.call_args.args[0]
+            result=run("preview")
+            self.assertTrue(result["ready"],result["text"])
+            save.assert_not_called()
+            rows[3][2]="月"
+            self.assertIn("變動",run("confirm")["text"])
+            save.assert_not_called()
+            self.assertTrue(run("preview")["ready"])
+            run("confirm")
+            self.assertEqual(save.call_count,2)
+            a,b=[call.args for call in save.call_args_list]
+            self.assertEqual(a[4][:2],(9,"甲"))
+            self.assertNotIn(1,[c.day for c in a[5]])
+            self.assertEqual(a[4][3][2],"○")
+            self.assertEqual(a[4][4][3][0].hours,2)
+            self.assertEqual(b[4][4][1][0].hours,4)
+            self.assertEqual(b[4][3][2],"⊙")
+            rows[2][3]="甲"
+            self.assertFalse(run("preview")["ready"])
+            rows[2][3]="乙"
+            rows[4][2]="未知"
+            self.assertFalse(run("preview")["ready"])
+            self.assertEqual(save.call_count,2)
+
     def test_rest_preview_rechecks_paid(self):
         missed=[1,[30,31],"missed","火警","2026-12-02","2026-12-09"]
         paid=[9,[26,27],"paid","火警",*missed[4:]]

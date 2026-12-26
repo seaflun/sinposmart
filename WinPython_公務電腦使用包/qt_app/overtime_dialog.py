@@ -785,10 +785,18 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
         if not direct and not preview and (not prior or time.monotonic()-prior[0] > 1200):
             raise ValueError
         year, month = map(int, task["month"].split("-"))
-        path = receive_book(send, task) if task.get("nasBook") else (workbook or fixed_workbook)(year, month)
-        if task["mode"]=="manual" and not isinstance(path,bytes):
-            raise ValueError("book")
-        digest = hashlib.sha256(path).digest() if isinstance(path, bytes) else None
+        sheet_mode = task["mode"]=="sheetInitial"
+        if sheet_mode:
+            stage = "核對 GSheet"
+            path,digest = sheet_initial(year,month)
+            if not preview and digest!=prior[2]:
+                raise ValueError("sheet_changed")
+            stage = "核對勤務基準表"
+        else:
+            path = receive_book(send, task) if task.get("nasBook") else (workbook or fixed_workbook)(year, month)
+            if task["mode"]=="manual" and not isinstance(path,bytes):
+                raise ValueError("book")
+            digest = hashlib.sha256(path).digest() if isinstance(path, bytes) else None
         if direct and (not digest or digest.hex()!=task.get("digest")):
             raise ValueError("book")
         if not direct and not preview and digest != prior[2]:
@@ -857,7 +865,7 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                         if token in ids:
                             chosen[person] = chosen.get(person,())+(c,)
                     approved = chosen
-                if task["mode"] not in ("initial","correct","manual","rest","schedule"):
+                if task["mode"] not in ("initial","sheetInitial","correct","manual","rest","schedule"):
                     raise ValueError
                 changes, text = run_team(auth[task["leader"]], path, year, month,
                                          task["mode"] if direct else "manual" if manual else task["mode"]=="correct",
@@ -865,6 +873,8 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                                          **({"check_duty":task["_check_duty"]} if "_check_duty" in task else {}),
                                          **({"protected":task["protected"]}
                                          if "protected" in task else {}))
+                if sheet_mode:
+                    text = "GSheet 當月輪休基準表 · "+text
                 if manual and preview:
                     import secrets
                     changes = {secrets.token_hex(16):(person,c) for person,items in changes.items() for c in items}
@@ -877,6 +887,8 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
         text = (f"{stage} · 休息明細格式無法確認，本筆未執行。請回查先前項目。" if
                 str(exc)=="網站休息時間清單格式無法確認，已停止變更。" and stage.endswith("日輪休明細") else
                 "休息異動表已變更或讀取失敗，未登打。請更新全隊查核後重新預覽。" if stage=="重新核對休息異動表" and str(exc)!="book" else
+                "GSheet 名冊或班表已變動，未登打，請重新預覽。" if str(exc)=="sheet_changed" else
+                "GSheet 月份、日期、姓名或假別無法核對，未登打。請檢查當月基準表。" if stage=="核對 GSheet" else
                 "NAS 勤務表讀取失敗或已變動，請重新選檔並預覽。" if str(exc) == "book" else
                 f"{stage} · {type(exc).__name__} · " + ("預覽未完成，未登打。" if preview else
                 "作業中斷。請先回查已送出的資料，勿重送。"))
@@ -1075,6 +1087,25 @@ def sheet_columns(rows):
     return result
 
 
+def sheet_initial(year, number):
+    import rest_time_automation as rt
+    rows = current_sheet(year,number)
+    columns = sheet_columns(rows)
+    days = calendar.monthrange(year+1911,number)[1]
+    dated = [row for row in rows[3:] if row and row[0].strip().isdigit()]
+    if not columns or [int(row[0]) for row in dated]!=list(range(1,days+1)):
+        raise ValueError("sheet")
+    plans = []
+    for i,no,name in columns:
+        if no<=0 or any(len(row)<=i for row in dated):
+            raise ValueError("sheet")
+        codes = [row[i].strip() for row in dated]
+        symbols = {day:rt.translate_monthly_base_code(code,day,name) for day,code in enumerate(codes,1)}
+        plans.append((no,name,symbols,codes))
+    digest = hashlib.sha256(json.dumps(plans,ensure_ascii=False).encode()).digest()
+    return [(no,name,symbols) for no,name,symbols,_ in plans],digest
+
+
 def sheet_preview(month, roster):
     year, number = map(int,month.split("-"))
     try:
@@ -1115,7 +1146,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
         if directory is None and root:
             directory = staff_directory(root)
         claim.update(pid=os.getpid(), version=WORKER_VERSION, teamWriter=True, noticeOcr=True, noticeSearch=True,
-                     team=True, directReview=True, cleanup=True, scheduleReview=True, excelOnly=True, sheetPreview=True, dutyView=True)
+                     team=True, directReview=True, cleanup=True, scheduleReview=True, excelOnly=True, sheetPreview=True, dutyView=True, sheetInitial=True)
     if directory is not None:
         directory = dict(directory)
         claim["staffSupport"] = True
@@ -1145,8 +1176,10 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
                         else "無法讀取 GSheet 輪休基準表，請稍後再試。")
             send(dict(action="team_result",job=task["job"],lease=task["lease"],ready=False,text=text))
         return
+    if task.get("mode")=="sheetInitial" and channel!="independent":
+        return
     team = task["action"] in ("preview","confirm")
-    if team and channel=="independent" and (task.get("mode") not in ("initial","rest","rotation","schedule")
+    if team and channel=="independent" and (task.get("mode") not in ("initial","sheetInitial","rest","rotation","schedule")
                                             or task.get("leader") not in auth):
         return
     if (team and channel=="query") or (not team and channel=="desk"):
@@ -1260,7 +1293,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.26.0948"
+WORKER_VERSION = "2026.12.26.1008"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
