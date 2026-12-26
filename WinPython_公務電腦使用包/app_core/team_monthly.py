@@ -677,7 +677,7 @@ def save_schedule(driver,db,year,month,plan,review,pair,check):
 
 
 def run_team(auth, path, year, month, correction, approved, status, check, ledger, protected=None,
-             verified=None, check_duty=None):
+             verified=None, check_duty=None, readback=None):
     """A preview never submits. A confirmed run can only perform the exact reviewed changes."""
     check()
     status("核對名冊與來源月份…")
@@ -801,6 +801,18 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
             lines.append(f"{no} 番 {name}　已回查 {len(changes)} 日")
         heading = (f"預計登打 {len(preview)} 人，共 {sum(map(len, preview.values()))} 人日" if approved is None
                    else f"回查完成 {completed}／{len(approved)} 人")
+        if readback is not None and approved and completed:
+            try:
+                check()
+                status("重新讀取勤務基準表第一列…")
+                rt.select_base_month(driver, year, month, acknowledge_alerts=True)
+                pairs = page_rows(driver, year, month)
+                first = [[no,name,list(pairs[name][1])] for no,name,*_ in plans]
+                reference = [[no,name,[symbols[i] for i in range(1,len(top)+1)]]
+                             for (_,_,_,symbols,_),(_,_,top) in zip(plans,first)]
+                readback.update(firstRows=first,reference=reference)
+            except Exception:
+                lines.append("第一列回讀未確認，請使用查詢勤務系統，勿重送。")
         return preview, "\n".join([heading, *lines])
     except Exception:
         if approved is None:

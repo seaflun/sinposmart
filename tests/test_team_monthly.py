@@ -39,7 +39,11 @@ class TestTeam(unittest.TestCase):
             self.assertIn("變動",run("confirm")["text"])
             save.assert_not_called()
             self.assertTrue(run("preview")["ready"])
-            run("confirm")
+            self.assertNotIn("firstRows",result)
+            done=run("confirm")
+            self.assertEqual(done["firstRows"][0][:2],[9,"甲"])
+            self.assertEqual(done["firstRows"][0][2][0],"公")
+            self.assertEqual(done["reference"][0][2][1],"○")
             self.assertEqual(save.call_count,2)
             a,b=[call.args for call in save.call_args_list]
             self.assertEqual(a[4][:2],(9,"甲"))

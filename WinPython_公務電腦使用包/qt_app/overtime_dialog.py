@@ -870,6 +870,7 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                 changes, text = run_team(auth[task["leader"]], path, year, month,
                                          task["mode"] if direct else "manual" if manual else task["mode"]=="correct",
                                          approved, progress, check, ledger, verified=extra.get("verified"),
+                                         **({"readback":extra} if not preview and task["mode"] in ("initial","sheetInitial") else {}),
                                          **({"check_duty":task["_check_duty"]} if "_check_duty" in task else {}),
                                          **({"protected":task["protected"]}
                                          if "protected" in task else {}))
@@ -1033,7 +1034,16 @@ def grouped_days(cells):
     return "　".join(f"{key} {'、'.join(values)}" for key,values in groups.items()) or "全月空白"
 
 
-def duty_view(month, credentials, cancelled):
+def sheet_reference(extra, year, number, rows):
+    if extra is not None:
+        try:
+            plans,_ = sheet_initial(year,number,rows)
+            extra["reference"] = [[no,name,list(symbols.values())] for no,name,symbols in plans]
+        except (ValueError,RuntimeError):
+            pass  # The raw view is still useful for unrecognised codes.
+
+
+def duty_view(month, credentials, cancelled, extra=None):
     from app_core.overtime_browser import collect
     year, number = map(int,month.split("-"))
     people = collect(year,number,credentials,None,lambda _:None,cancelled,base_only=True)
@@ -1043,8 +1053,11 @@ def duty_view(month, credentials, cancelled):
         rows = current_sheet(year,number)
         columns = sheet_columns(rows)
         numbers = {name:no for _,no,name in columns}
+        sheet_reference(extra,year,number,rows)
     except Exception:
         numbers = {}
+    if extra is not None:
+        extra["firstRows"] = [[numbers.get(p.name),p.name,list(p.top)] for p in people]
     filled = sum(any(cell.strip() for cell in p.top) for p in people)
     lines = [f"{month} 勤務基準表第一列（唯讀）｜{len(people)} 人，{filled} 人有內容，{len(people)-filled} 人全月空白。尚未比對 Excel。"]
     for person in sorted(people,key=lambda p:numbers.get(p.name,999)):
@@ -1087,9 +1100,10 @@ def sheet_columns(rows):
     return result
 
 
-def sheet_initial(year, number):
+def sheet_initial(year, number, rows=None):
     import rest_time_automation as rt
-    rows = current_sheet(year,number)
+    if rows is None:
+        rows = current_sheet(year,number)
     columns = sheet_columns(rows)
     days = calendar.monthrange(year+1911,number)[1]
     dated = [row for row in rows[3:] if row and row[0].strip().isdigit()]
@@ -1106,7 +1120,7 @@ def sheet_initial(year, number):
     return [(no,name,symbols) for no,name,symbols,_ in plans],digest
 
 
-def sheet_preview(month, roster):
+def sheet_preview(month, roster, extra=None):
     year, number = map(int,month.split("-"))
     try:
         rows = current_sheet(year,number)
@@ -1120,6 +1134,7 @@ def sheet_preview(month, roster):
     if [int(row[0]) for row in dated]!=list(range(1,days+1)):
         return "GSheet 日期不完整或順序異常，請檢查當月基準表。"
     lines = [f"{month} GSheet 輪休基準表（唯讀）｜空白格未列出，不代表已確認上班。"]
+    sheet_reference(extra,year,number,rows)
     prior = {}
     for name,no in roster:
         prior.setdefault(sheet_name(name),[]).append(str(no))
@@ -1166,15 +1181,17 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
         return
     if task.get("mode") in ("sheet","dutyView"):
         if channel=="independent" and task["action"]=="preview" and task.get("leader") in auth and not cancelled():
+            extra = {}
             try:
                 if task["mode"]=="dutyView":
-                    text = duty_view(task["month"],auth[task["leader"]],cancelled)
+                    text = duty_view(task["month"],auth[task["leader"]],cancelled,extra)
                 else:
-                    text = sheet_preview(task["month"],task.get("sheetRoster",[]))
+                    text = sheet_preview(task["month"],task.get("sheetRoster",[]),extra)
             except Exception:
+                extra.clear()
                 text = ("勤務基準表無法核對，請確認登入、月份及姓名。" if task["mode"]=="dutyView"
                         else "無法讀取 GSheet 輪休基準表，請稍後再試。")
-            send(dict(action="team_result",job=task["job"],lease=task["lease"],ready=False,text=text))
+            send(dict(action="team_result",job=task["job"],lease=task["lease"],ready=False,text=text,**extra))
         return
     if task.get("mode")=="sheetInitial" and channel!="independent":
         return
@@ -1293,7 +1310,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.26.1008"
+WORKER_VERSION = "2026.12.26.1124"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
