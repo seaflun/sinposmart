@@ -14,6 +14,36 @@ from app_core.overtime_browser import background_driver, excel_rotation
 from duty_rehearsal import login
 
 
+def office_initial(symbols, year, month, rule):
+    """Use leave endpoints only. Never infer a different type of leave from a mixed run."""
+    days = calendar.monthrange(year+1911,month)[1]
+    result = symbols.copy()
+    rule = rule or {}
+    minimum = rule.get("minimum",7)
+    if type(minimum)!=int or not 1<=minimum<=31:
+        raise ValueError("內勤連假門檻待核")
+    start = 1
+    for end in range(1,days+2):
+        if symbols.get(end):
+            continue
+        anchors = [day for day in range(start,end) if symbols[day] not in ("○","⊙","消")]
+        start = end+1
+        if not anchors or anchors[-1]-anchors[0]+1<minimum:
+            continue
+        span = range(anchors[0],anchors[-1]+1)
+        if not any(symbols[d]=="△" for d in span):
+            continue
+        if any(symbols[d] not in ("△","○") for d in span):
+            raise ValueError("內勤連假含其他假別，請人工核對")
+        red = rule.get("red")
+        if (rule.get("month")!=f"{year}-{month:02d}" or not isinstance(red,list) or not red
+                or not all(type(d)==int and 1<=d<=days for d in red) or len(set(red))!=len(red)):
+            raise ValueError("內勤連假缺有效辦公日曆")
+        for day in span:
+            result[day] = "連○" if day in red else "連△"
+    return result
+
+
 def provisional(year, kind, day):
     return rt.RestEntry(day, day, 8, day, 12 if year >= 116 and kind == "幹部" else 10)
 
@@ -677,7 +707,7 @@ def save_schedule(driver,db,year,month,plan,review,pair,check):
 
 
 def run_team(auth, path, year, month, correction, approved, status, check, ledger, protected=None,
-             verified=None, check_duty=None, readback=None):
+             verified=None, check_duty=None, readback=None, office_rule=None):
     """A preview never submits. A confirmed run can only perform the exact reviewed changes."""
     check()
     status("核對名冊與來源月份…")
@@ -714,6 +744,17 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 kind = "隊員" if pair[0]=="隊員" else "幹部"
                 rests = {d:[provisional(year,kind,d)] for d,symbol in symbols.items() if not symbol}
                 plans.append((no,name,kind,symbols,rests))
+        original_plans = plans
+        if correction is False:
+            initial = []
+            for no,name,kind,symbols,rests in plans:
+                try:
+                    planned = office_initial(symbols,year,month,office_rule)
+                except ValueError as exc:
+                    lines.append(f"{no} 番 {name}　{exc}，該員跳過")
+                    continue
+                initial.append((no,name,kind,planned,rests))
+            plans = initial
         if approved is not None and not set(approved).issubset({(p[0], p[1]) for p in plans}):
             raise ValueError("名冊已變更")
         for i, plan in enumerate(plans, 1):
@@ -748,6 +789,12 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
             blocked = (protected or {}).get(name,[])
             reviewed=approved[no,name] if correction=="rest" and approved is not None else ()
             changes, line = compare(plan, pair, rows, saved, correction, blocked, review=reviewed)
+            if correction is False:
+                converted = [d for d,s in symbols.items() if s in ("連△","連○")]
+                blanks = {c.day for c in changes if c.action=="leave"}
+                if any(d not in blanks and (not pair or compact(pair[1][d-1])!=symbols[d]) for d in converted):
+                    lines.append(f"{no} 番 {name}　內勤連假與既有紀錄衝突，該員跳過")
+                    continue
             if correction=="rest" and approved is not None:
                 chosen = {item["day"]:item for item in reviewed}
                 changes = tuple(c for c in changes if c.day in chosen and not chosen[c.day].get("changes") and pair[0]==chosen[c.day]["role"]
@@ -807,9 +854,9 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 status("重新讀取勤務基準表第一列…")
                 rt.select_base_month(driver, year, month, acknowledge_alerts=True)
                 pairs = page_rows(driver, year, month)
-                first = [[no,name,list(pairs[name][1])] for no,name,*_ in plans]
+                first = [[no,name,list(pairs[name][1])] for no,name,*_ in original_plans]
                 reference = [[no,name,[symbols[i] for i in range(1,len(top)+1)]]
-                             for (_,_,_,symbols,_),(_,_,top) in zip(plans,first)]
+                             for (_,_,_,symbols,_),(_,_,top) in zip(original_plans,first)]
                 readback.update(firstRows=first,reference=reference)
             except Exception:
                 lines.append("第一列回讀未確認，請使用查詢勤務系統，勿重送。")

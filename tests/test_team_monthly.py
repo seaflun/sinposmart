@@ -10,6 +10,29 @@ import rest_time_automation as rt
 
 
 class TestTeam(unittest.TestCase):
+    def test_office_initial(self):
+        rule=dict(month="116-01",red=[1,2,3,9,10,16,17,23,24,30,31],minimum=7)
+        symbols=dict.fromkeys(range(1,32),"")
+        symbols.update(dict.fromkeys([15,18,19,20,21,22,25],"△"))
+        symbols.update(dict.fromkeys([14,16,17,23,24,26],"○"))
+        def apply(rule=rule):
+            return team.office_initial(symbols,116,1,rule)
+        result=apply()
+        self.assertEqual([d for d in result if result[d]=="連△"],[15,18,19,20,21,22,25])
+        self.assertEqual([d for d in result if result[d]=="連○"],[16,17,23,24])
+        self.assertEqual([result[14],result[26]],["○","○"])
+        self.assertEqual(symbols[15],"△")
+        self.assertEqual(apply(dict(rule,minimum=12)),symbols)
+        for bad in (None,dict(rule,red=[]),dict(rule,month="115-01")):
+            with self.assertRaises(ValueError):
+                apply(bad)
+        for code in ("⊙","消","補","公"):
+            symbols[20]=code
+            with self.assertRaises(ValueError):
+                apply()
+        symbols[20]=""
+        self.assertEqual(apply(),symbols)
+
     def test_sheet_initial_entry(self):
         from tempfile import TemporaryDirectory
         from contextlib import ExitStack
@@ -52,6 +75,25 @@ class TestTeam(unittest.TestCase):
             self.assertEqual(a[4][4][3][0].hours,2)
             self.assertEqual(b[4][4][1][0].hours,4)
             self.assertEqual(b[4][3][2],"⊙")
+            task["officeRule"]=dict(month="116-01",red=[1,2,3,9,10,16,17,23,24,30,31],minimum=7)
+            for day in range(15,26):
+                rows[day+2][2]="休" if day in (16,17,23,24) else "請"
+            save.reset_mock()
+            preview=run("preview")
+            self.assertIn("15日 連△",preview["text"])
+            self.assertIn("16日 連○",preview["text"])
+            task["officeRule"]["red"].append(18)
+            run("confirm")
+            save.assert_not_called()
+            task["officeRule"]["red"].pop()
+            table["甲"][1][14]="△"
+            self.assertIn("既有",run("preview")["text"])
+            table["甲"][1][14]=""
+            self.assertTrue(run("preview")["ready"])
+            run("confirm")
+            approved=save.call_args_list[0].args[5]
+            self.assertEqual([c.day for c in approved if c.symbol=="連△"],[15,18,19,20,21,22,25])
+            self.assertEqual([c.day for c in approved if c.symbol=="連○"],[16,17,23,24])
             rows[2][3]="甲"
             self.assertFalse(run("preview")["ready"])
             rows[2][3]="乙"

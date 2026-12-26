@@ -750,6 +750,8 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
         run_team, run_cleanup = _worker_team
     ticket = {k:task[k] for k in ("job","lease")}
     key = tuple(task[k] for k in ("job","month","leader","mode"))
+    if task["mode"] in ("initial","sheetInitial"):
+        key += (json.dumps(task.get("officeRule"),sort_keys=True),)
     preview = task["action"] == "preview"
     prior = _team_cache.pop(key, None)
     _team_cache.clear()
@@ -870,6 +872,7 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                 changes, text = run_team(auth[task["leader"]], path, year, month,
                                          task["mode"] if direct else "manual" if manual else task["mode"]=="correct",
                                          approved, progress, check, ledger, verified=extra.get("verified"),
+                                         **({"office_rule":task["officeRule"]} if "officeRule" in task else {}),
                                          **({"readback":extra} if not preview and task["mode"] in ("initial","sheetInitial") else {}),
                                          **({"check_duty":task["_check_duty"]} if "_check_duty" in task else {}),
                                          **({"protected":task["protected"]}
@@ -1310,7 +1313,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.26.1124"
+WORKER_VERSION = "2026.12.26.1412"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
