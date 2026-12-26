@@ -10,6 +10,27 @@ import rest_time_automation as rt
 
 
 class TestTeam(unittest.TestCase):
+    def test_revision_three_way(self):
+        pair=("隊員",["○","△","休2","○","○","○","△","○"],["","","","","","停1","",""])
+        plan=(3,"甲","隊員",dict(enumerate(["△","○","△","","⊙","△","連△","連○"],1)),
+              {4:[team.provisional(116,"隊員",4)]})
+        baseline={str(d):[v,v,[]] for d,v in enumerate(pair[1],1)}
+        baseline["3"]=["","休2",[8,9]]
+        def diff():
+            return team.revision_items(plan,pair,baseline,116,1,[],today=20261231)
+        changes,blocked=diff()
+        self.assertEqual([c.day for c in changes],[1,2,3,4,5,7,8])
+        self.assertIn("差勤",str(blocked))
+        baseline["1"]=["△","△",[]]
+        del baseline["2"]
+        pair[1][5]="△"
+        changes,blocked=diff()
+        self.assertEqual([c.day for c in changes],[3,4,5,7,8])
+        self.assertIn("人工",str(blocked))
+        self.assertIn("快照",str(blocked))
+        changes,_=team.revision_items(plan,pair,baseline,116,1,[7],today=20270105)
+        self.assertEqual([c.day for c in changes],[5,8])
+
     def test_office_initial(self):
         rule=dict(month="116-01",red=[1,2,3,9,10,16,17,23,24,30,31],minimum=7)
         symbols=dict.fromkeys(range(1,32),"")
@@ -32,6 +53,133 @@ class TestTeam(unittest.TestCase):
                 apply()
         symbols[20]=""
         self.assertEqual(apply(),symbols)
+
+    def test_smart_safety(self):
+        plan=(1,"甲","隊員",{1:"△"},{})
+        proof={"1":["○","○",[]]}
+        for label,pair,source,protected in (
+                ("缺人",None,proof,[]),
+                ("職稱異動",("小隊長",["○"],[""]),proof,[]),
+                ("人工變動",("隊員",["⊙"],[""]),proof,[]),
+                ("差勤",("隊員",["○"],["△"]),proof,[]),
+                ("停休",("隊員",["○"],["停1"]),proof,[]),
+                ("未知來源",("隊員",["○"],[""]),{},[]),
+                ("調動",("隊員",["○"],[""]),proof,[1])):
+            with self.subTest(label):
+                changes,blocked=team.revision_items(plan,pair,source,116,1,protected,today=20261231)
+                self.assertFalse(changes)
+                self.assertTrue(blocked)
+        for code,label in (("○","輪休"),("⊙","月輪休"),("△","請假"),("連△","連休(請休)"),("連○","連休(輪休)")):
+            with self.subTest(code):
+                record=["",label,"1","08","20","8",""]
+                self.assertTrue(team.revision_detail(code,record))
+                self.assertFalse(team.revision_detail(code,record[:6]+["人工更正"]))
+                self.assertFalse(team.revision_detail(code,record[:5]+["4",""]))
+                self.assertFalse(team.revision_detail(code,["","公假",*record[2:]]))
+
+    def test_smart_mixed_exact_readback(self):
+        from qt_app import overtime_dialog as q
+        def item(day):
+            return dict(name="甲",no=1,day=day,personId="a"*32)
+        task=dict(job="a",lease="b",mode="revision",action="confirm",nasBook=True,
+                  selected=[],batches={"schedule":[item(1),item(2)],"rest":[item(3)]})
+        for report,expected in (([[1,2],[1,1]],2),([[1,1],[1,1]],1),([[1,1],[1,3]],1),
+                                ([[2,1],[2,2]],1),([[1,True],[1,2]],1),([[1,1]],1),([],1)):
+            with self.subTest(report=report):
+                def stub(send,part,*args):
+                    send(dict(action="team_result",text="回查",verified=report if part["mode"]=="schedule" else [[1,3]]))
+                with patch.object(q,"run_web_team",side_effect=stub) as run:
+                    send=Mock()
+                    q.run_smart(send,task,{},lambda:False,None,{"甲":"a"*32})
+                    self.assertEqual(run.call_count,expected)
+                    verified=send.call_args.args[0]["verified"]
+                    if expected==2:
+                        self.assertCountEqual(verified,[[1,1],[1,2],[1,3]])
+                    elif report==[[1,1]]:
+                        self.assertEqual(verified,report)
+                    else:
+                        self.assertEqual(verified,[])
+
+    def test_smart_batch(self):
+        from qt_app import overtime_dialog as q
+        item=dict(name="甲",personId="a"*32)
+        task=dict(job="a",lease="b",mode="revision",action="confirm",nasBook=True,
+                  selected=["1"],revisionDays=[[1,"甲",2]],
+                  batches={"rotation":[dict(item,no=1,day=3)],"rest":[dict(item,no=1,day=4)]})
+        def stub(send,part,*args):
+            if part["mode"]=="revision":
+                send(dict(action="team_result",text="回查",firstRows=[[1,"甲",[]]],confirmedDays=[["甲",2,[]]]))
+            else:
+                send(dict(action="team_result",text="未確認",verified=[]))
+        with patch.object(q,"run_web_team",side_effect=stub) as run:
+            send=Mock()
+            q.run_smart(send,task,{},lambda:False,None,{"甲":"a"*32})
+            self.assertEqual(run.call_count,2)
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[0]["verified"],[[1,2]])
+            self.assertIn("停止",send.call_args.args[0]["text"])
+            run.reset_mock()
+            q.run_smart(send,task,{},lambda:False,None,{"甲":"b"*32})
+            run.assert_not_called()
+
+    def test_revision_partial_confirm(self):
+        from tempfile import TemporaryDirectory
+        from contextlib import ExitStack
+        from qt_app import overtime_dialog as q
+        from app_core import overtime_browser
+        top = ["休2","○","○"]+["休2"]*28
+        lower = [""]*31
+        rows=[["116年1月份"],["","","9"],["日","星期","甲"]]+[
+            [str(i),"五","請" if i in (2,3) else ""] for i in range(1,32)]
+        task=dict(job="rev",mode="revision",smart=True,month="116-01",leader="乙",lease="test",
+                  nasBook=False,revisionBook="",baseline={"甲":{str(i):["○","○",[]] for i in (2,3)}})
+        with TemporaryDirectory() as temp, ExitStack() as stack:
+            stack.enter_context(patch.object(q,"__file__",str(Path(temp)/"app/qt_app/mod.py")))
+            stack.enter_context(patch.object(q,"current_sheet",return_value=rows))
+            stack.enter_context(patch.object(team,"page_rows",side_effect=lambda *_:{"甲":("隊員",top[:],lower[:])}))
+            stack.enter_context(patch.object(team,"popup",return_value=[]))
+            stack.enter_context(patch.object(team,"login"))
+            stack.enter_context(patch.object(team,"background_driver"))
+            orig=team.revision_items
+            stack.enter_context(patch.object(team,"revision_items",side_effect=lambda *a:orig(*a,today=20261231)))
+            for k in ("open_duty_base_table","select_base_month","close_current_popup"):
+                stack.enter_context(patch.object(rt,k))
+            stack.enter_context(patch.object(overtime_browser,"table_rows",side_effect=lambda *_:[
+                ["","輪休" if top[i-1]=="○" else "請休",str(i),"08","20","8",""] for i in (2,3)]))
+            stack.enter_context(patch.object(rt,"read_monthly_base_row",side_effect=lambda *_:dict(enumerate(top,1))))
+            def fill(driver,name,edits,days):
+                for day,value in edits.items():
+                    top[day-1]=value
+            stack.enter_context(patch.object(rt,"fill_monthly_base_row",side_effect=fill))
+            save=stack.enter_context(patch.object(rt,"click_person_row_save"))
+            def run(action="preview",selected=None):
+                send=Mock()
+                send.return_value={"revisionBook":source}
+                q.run_web_team(send,dict(task,action=action,selected=selected),{"乙":("fake","fake")},lambda:False)
+                return send.call_args.args[0]
+            def choices():
+                result=run()
+                self.assertTrue(result["ready"],result["text"])
+                self.assertEqual(len(result["choices"]),2)
+                self.assertEqual(set(result["smartRows"]),set(result["choices"]))
+                self.assertEqual(result["smartObserved"]["甲"][:2],[9,"隊員"])
+                return list(result["choices"])[:1]
+            source="新坡勤務表116年1月.xlsm"
+            run("confirm",choices())
+            source=""
+            ids=choices()
+            lower[1]="停1"
+            run("confirm",ids)
+            lower[1]=""
+            ids=choices()
+            rows[4][2]="月"
+            self.assertIn("變動",run("confirm",ids)["text"])
+            rows[4][2]="請"
+            save.assert_not_called()
+            result=run("confirm",choices())
+            self.assertEqual(result.get("confirmedDays"),[["甲",2,[]]],result["text"])
+            self.assertEqual(top[1:3],["△","○"])
+            save.assert_called_once()
 
     def test_sheet_initial_entry(self):
         from tempfile import TemporaryDirectory
@@ -63,7 +211,14 @@ class TestTeam(unittest.TestCase):
             save.assert_not_called()
             self.assertTrue(run("preview")["ready"])
             self.assertNotIn("firstRows",result)
+            def record(driver,db,year,month,plan,changes,check):
+                for c in changes:
+                    table[plan[1]][1][c.day-1]=c.symbol or f"休{c.entries[0].hours}"
+            save.side_effect=record
             done=run("confirm")
+            self.assertTrue(done["confirmedDays"])
+            table["甲"][1][1:]=[""]*30
+            table["乙"][1][:]=[""]*31
             self.assertEqual(done["firstRows"][0][:2],[9,"甲"])
             self.assertEqual(done["firstRows"][0][2][0],"公")
             self.assertEqual(done["reference"][0][2][1],"○")
@@ -438,7 +593,7 @@ class TestTeam(unittest.TestCase):
         for d in range(1,32):
             sheet.cell(5+d,3).value = d
         sheet["E32"] = "休"
-        for case in ("swap","only26","only27","stale","conflict","excel","lost","wrong","other"):
+        for case in ("swap","revision","only26","only27","stale","conflict","excel","lost","wrong","other"):
             with self.subTest(case=case), TemporaryDirectory() as tmp, ExitStack() as stack:
                 sheet["E32"] = None if case=="stale" else "休"
                 buf = BytesIO()
@@ -497,6 +652,22 @@ class TestTeam(unittest.TestCase):
                 save = stub(rt,"click_person_row_save")
                 stub(rt,"fill_and_insert_entry",side_effect=insert)
                 verified = []
+                if case=="revision":
+                    original=team.revision_items
+                    stub(team,"revision_items",side_effect=lambda *a:original(*a,today=20261201))
+                    def revise(approved=None):
+                        return team.run_team(("",""),buf.getvalue(),115,12,"revision",approved,Mock(),lambda:None,
+                                             Path(tmp)/"local.sqlite",baseline={"甲":{"26":["○","○",[]],
+                                             "27":["","休2",[8,9]]}},check_source=Mock(),readback=report)
+                    report={}
+                    options,text=revise()
+                    self.assertEqual(writes,[])
+                    self.assertEqual([c.day for c in options[28,"甲"]],[26,27])
+                    _,text=revise(options)
+                    self.assertEqual(report.get("confirmedDays"),[["甲",26,[12,13]],["甲",27,[]]],text)
+                    self.assertEqual((cells[20],cells[26],cells[27]),("休2","休2","○"))
+                    save.assert_called_once()
+                    continue
                 _,text = team.run_team(("",""),buf.getvalue(),115,12,"schedule",{(28,"甲"):review},
                                        Mock(),lambda:None,Path(tmp)/"local.sqlite",verified=verified)
                 if case in ("stale","conflict","excel","lost","wrong","other"):
@@ -533,10 +704,18 @@ class TestTeam(unittest.TestCase):
             [str(d),"","休" if d==2 else ""] for d in range(1,32)]
         with patch.object(q,"collect",return_value=[fresh]), patch.object(
                 overtime_browser,"history_rows",return_value=calendar):
-            result = q.process(task,{"甲":("","")},None,lambda *_:b"x",lambda _:None,lambda:False)
+            from copy import deepcopy
+            result = q.process(deepcopy(task),{"甲":("","")},None,lambda *_:b"x",lambda _:None,lambda:False)
             self.assertEqual(result["people"][0]["top"][:3],["休2","○","休2"])
             self.assertEqual(result["people"][0]["warnings"],["保留"])
             self.assertEqual(result["redDays"],[3])
+            fresh.top[1]="連△"
+            fresh.details[2]=[["連休(請休)","08–20","8",""]]
+            mixed=dict(deepcopy(task),smartBoard=[["甲",1,"schedule"],["甲",2,"revision"]])
+            result=q.process(mixed,{"甲":("","")},None,lambda *_:b"x",lambda _:None,lambda:False)
+            self.assertEqual(result["people"][0]["top"][:2],["休2","連△"])
+            fresh.top[1]="○"
+            fresh.details[2]=[["輪休","08–20","8",""]]
             fresh.top[0] = ""
             with self.assertRaises(ValueError):
                 q.process(task,{"甲":("","")},None,lambda *_:b"x",lambda _:None,lambda:False)
@@ -988,6 +1167,7 @@ class TestTeam(unittest.TestCase):
     def test_only_web_review_can_authorize_once(self):
         from qt_app.overtime_dialog import execute_one
         task = dict(action="preview", leader="甲", job="test", lease="a", month="115-12", mode="initial")
+        plan={(1,"甲"):(team.Change(1,"insert","○",(),(),"",""),)}
         sent = []
         def send(payload):
             sent.append(payload)
@@ -995,13 +1175,14 @@ class TestTeam(unittest.TestCase):
         def run():
             execute_one(send, {"甲":("demo","example")}, None, None, lambda:False)
         with patch("qt_app.overtime_dialog.fixed_workbook",return_value=Path("demo")), \
-                patch.object(team,"run_team",return_value=({"甲":[1]},"差異")) as job:
+                patch.object(team,"run_team",return_value=(plan,"差異")) as job:
             run()
             self.assertTrue(sent[-1]["ready"])
+            self.assertEqual(sent[-1]["auditCells"],[[1,"甲",1,"","","1日 ○"]])
             self.assertIsNone(job.call_args.args[5])
             task.update(action="confirm",lease="b")
             run()
-            self.assertEqual(job.call_args.args[5], {"甲":[1]})
+            self.assertEqual(job.call_args.args[5], plan)
             run()
             self.assertEqual(job.call_count,2)
             self.assertFalse(sent[-1]["ready"])

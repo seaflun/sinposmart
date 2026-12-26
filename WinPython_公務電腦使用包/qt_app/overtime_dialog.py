@@ -253,7 +253,8 @@ def bind_task(task, directory):
         if not same_person(person,person["name"],person["number"],directory):
             raise ValueError("identity")
     for no,name,_ in task.get("teamDays",[]):
-        if (task.get("action")=="query" and not task.get("scheduleRefresh")
+        if (task.get("action")=="query" and (not task.get("scheduleRefresh") or
+                (task.get("smartBoard") and not any(r[0]==name for r in task["smartBoard"])))
                 and name in task.get("restNames",[]) and not directory.get(name)):
             candidates=[p for p in people if p["name"]==name]
             if (len(candidates)!=1 or candidates[0].get("personId")!="" or str(candidates[0]["number"])!=str(no)
@@ -476,6 +477,7 @@ def process(task, auth, root, workbook, progress, cancelled):
             prior = {(raw.get("personId") if directory is not None else str(p.number),p.name):p
                      for raw,p in zip(old["people"],people)}
             fresh = {(str(p.number),p.name):p for p in refreshed}
+            board={(name,d):kind for name,d,kind in task.get("smartBoard",[])}
             for no,name,day in task["teamDays"]:
                 key = (directory.get(name,"") if directory is not None else str(no)),name
                 if name in task.get("restNames",[]) and sum(p.name==name for p in refreshed)!=1:
@@ -487,14 +489,18 @@ def process(task, auth, root, workbook, progress, cancelled):
                 if p.role!=current.role or p.lower[day-1]!=current.lower[day-1]:
                     raise ValueError("invalid")
                 other = lambda obj: sorted(tuple(x) for x in obj.details.get(day,[]) if x[0]!="休息")
-                if task.get("scheduleRefresh"):
+                if task.get("scheduleRefresh") and (not board or (name,day) in board):
                     for person in (p,current):
                         rows = person.details.get(day,[])
                         cell = person.top[day-1]
                         if len(rows)!=1 or len(rows[0])!=4 or rows[0][3].strip():
                             raise ValueError("invalid")
                         kind,span,hours,_ = rows[0]
-                        if cell=="○":
+                        if board.get((name,day))=="revision" and cell in ("○","△","⊙","連○","連△"):
+                            from app_core.overtime_browser import revision_detail
+                            if span!="08–20" or not revision_detail(cell,["",kind,str(day),"08","20",hours,""]):
+                                raise ValueError("invalid")
+                        elif cell=="○":
                             if (kind,span,hours)!=("輪休","08–20","8"):
                                 raise ValueError("invalid")
                         elif kind!="休息" or hours not in ("2","3","4") or cell!="休"+hours:
@@ -510,7 +516,8 @@ def process(task, auth, root, workbook, progress, cancelled):
                 p.basic_hours = current.basic_hours
             if task.get("scheduleRefresh"):
                 from app_core.overtime_browser import check_history_leave
-                targets = [p for p in people if p.name in selected]
+                names={name for name,_ in board} if board else selected
+                targets = [p for p in people if p.name in names]
                 for p in targets:
                     p._excel_leave = getattr(fresh[str(p.number),p.name],"_excel_leave",None)
                     if not p._excel_leave:
@@ -743,6 +750,62 @@ _team_cache = {}
 _worker_team = None
 
 
+def run_smart(send,task,auth,cancelled,workbook,directory):
+    """One confirmed selection, preserving each writer's identity checks and readback."""
+    ticket={key:task[key] for key in ("job","lease")}
+    result=dict(ticket,action="team_result",ready=False,verified=[])
+    summaries=[]
+    def collect(message):
+        if message["action"]!="team_result":
+            return send(message)
+        summaries.append(message["text"])
+        if part["mode"]=="revision":
+            numbers={name:no for no,name,_ in message.get("firstRows",[])}
+            days=message.get("confirmedDays",[])
+            if any((numbers.get(name),name,day) not in revision_days for name,day,_ in days):
+                raise ValueError("revision scope")
+            report=[[numbers[name],day] for name,day,_ in days]
+        else:
+            report=message.get("verified",[])
+        if (not isinstance(report,list) or any(not isinstance(pair,list) or len(pair)!=2
+                or not all(type(n)==int for n in pair) or tuple(pair) not in expected for pair in report)
+                or len({tuple(pair) for pair in report})!=len(report)):
+            raise ValueError("unexpected readback")
+        result["verified"].extend(report)
+        if part["mode"]=="revision":
+            for key in ("firstRows","reference","confirmedDays","source"):
+                if key in message:
+                    result[key]=message[key]
+    try:
+        groups=[]
+        if task["selected"]:
+            revision_days={tuple(row) for row in task["revisionDays"]}
+            groups.append((task,{(no,day) for no,_,day in revision_days},len(task["selected"])))
+        for mode in ("schedule","rotation","rest"):
+            review=task["batches"].get(mode)
+            if not review:
+                continue
+            if not task["nasBook"] or directory is None:
+                raise ValueError("identity")
+            part=dict(task,mode=mode,review=review,selected=[])
+            bind_task(part,directory)
+            groups.append((part,{(v["no"],v["day"]) for v in review},len(review)))
+        if len(set().union(*(dates for _,dates,_ in groups)))!=sum(n for _,_,n in groups):
+            raise ValueError("duplicate day")
+        for part,expected,count in groups:
+            if cancelled():
+                raise InterruptedError
+            before=len(result["verified"])
+            run_web_team(collect,part,auth,cancelled,workbook)
+            if len(result["verified"])-before!=count:
+                summaries.append("有項目未回查確認，後續校正已停止。請先核對，勿重送。")
+                break
+    except Exception:
+        summaries.append("來源、身分或回查範圍未確認，後續校正已停止。請先核對，勿重送。")
+    result["text"]="\n".join(summaries)
+    send(result)
+
+
 def run_web_team(send, task, auth, cancelled, workbook=None):
     if _worker_team is None:
         from app_core.team_monthly import run_team, run_cleanup
@@ -750,7 +813,10 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
         run_team, run_cleanup = _worker_team
     ticket = {k:task[k] for k in ("job","lease")}
     key = tuple(task[k] for k in ("job","month","leader","mode"))
-    if task["mode"] in ("initial","sheetInitial"):
+    revision = task["mode"]=="revision"
+    if revision:
+        key += (task.get("revisionBook"),hashlib.sha256(json.dumps(task.get("baseline"),sort_keys=True).encode()).digest())
+    if task["mode"] in ("initial","sheetInitial","revision"):
         key += (json.dumps(task.get("officeRule"),sort_keys=True),)
     preview = task["action"] == "preview"
     prior = _team_cache.pop(key, None)
@@ -787,7 +853,11 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
         if not direct and not preview and (not prior or time.monotonic()-prior[0] > 1200):
             raise ValueError
         year, month = map(int, task["month"].split("-"))
-        sheet_mode = task["mode"]=="sheetInitial"
+        sheet_mode = task["mode"]=="sheetInitial" or (revision and not task["nasBook"])
+        if revision:
+            if bool(task["nasBook"])!=bool(task["revisionBook"]):
+                raise ValueError("book")
+            extra["source"] = "GSheet" if sheet_mode else "Excel"
         if sheet_mode:
             stage = "核對 GSheet"
             path,digest = sheet_initial(year,month)
@@ -799,6 +869,8 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
             if task["mode"]=="manual" and not isinstance(path,bytes):
                 raise ValueError("book")
             digest = hashlib.sha256(path).digest() if isinstance(path, bytes) else None
+        if direct and task.get("smart") and send(dict(ticket,action="revisionSource")).get("revisionBook")!=task["revisionBook"]:
+            raise ValueError("book")
         if direct and (not digest or digest.hex()!=task.get("digest")):
             raise ValueError("book")
         if not direct and not preview and digest != prior[2]:
@@ -852,7 +924,7 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
             else:
                 base = Path(sys.argv[1]).parent if _worker_team else Path(__file__).resolve().parents[2]
                 ledger = base / "local_data/DutyAutomation/team_provisional.sqlite"
-                manual = task["mode"]=="manual"
+                manual = task["mode"]=="manual" or revision
                 approved = None if preview or direct else prior[1]
                 if direct:
                     approved = {}
@@ -867,23 +939,40 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                         if token in ids:
                             chosen[person] = chosen.get(person,())+(c,)
                     approved = chosen
-                if task["mode"] not in ("initial","sheetInitial","correct","manual","rest","schedule"):
+                def check_source():
+                    latest = sheet_initial(year,month)[1] if sheet_mode else hashlib.sha256(receive_book(send,task)).digest()
+                    current = send(dict(ticket,action="revisionSource"))
+                    if latest!=digest or current.get("revisionBook")!=task["revisionBook"]:
+                        raise ValueError("來源已變動")
+                if task["mode"] not in ("initial","sheetInitial","revision","correct","manual","rest","schedule"):
                     raise ValueError
+                notes,observed=[],{}
                 changes, text = run_team(auth[task["leader"]], path, year, month,
-                                         task["mode"] if direct else "manual" if manual else task["mode"]=="correct",
+                                         task["mode"] if direct or revision else "manual" if manual else task["mode"]=="correct",
                                          approved, progress, check, ledger, verified=extra.get("verified"),
                                          **({"office_rule":task["officeRule"]} if "officeRule" in task else {}),
-                                         **({"readback":extra} if not preview and task["mode"] in ("initial","sheetInitial") else {}),
+                                         **({"smart_notes":notes,"smart_observed":observed} if revision and task.get("smart") and preview else {}),
+                                         **({"baseline":task["baseline"],"check_source":check_source} if revision else {}),
+                                         **({"readback":extra} if not preview and task["mode"] in ("initial","sheetInitial","revision") else {}),
                                          **({"check_duty":task["_check_duty"]} if "_check_duty" in task else {}),
                                          **({"protected":task["protected"]}
                                          if "protected" in task else {}))
-                if sheet_mode:
+                if revision:
+                    text = extra["source"]+" · "+text
+                elif sheet_mode:
                     text = "GSheet 當月輪休基準表 · "+text
                 if manual and preview:
                     import secrets
                     changes = {secrets.token_hex(16):(person,c) for person,items in changes.items() for c in items}
+                    if revision and task.get("smart"):
+                        extra.update(smartDigest="" if sheet_mode else digest.hex(),smartBlocked=notes,smartObserved=observed,
+                                     smartRows={token:dict(no=no,name=name,day=c.day,top=c.top,target=c.symbol,before=list(c.before),hours=list(c.hours))
+                                                for token,((no,name),c) in changes.items()})
                     extra["choices"] = {token:f"{no} 番 {name}　{c.label()}"
                                         for token,((no,name),c) in changes.items()}
+            if preview and changes and task["mode"] in ("initial","sheetInitial","correct"):
+                extra["auditCells"]=[
+                    [no,name,c.day,c.top,c.lower,c.label()] for (no,name),days in changes.items() for c in days]
             if preview and changes and not cancelled():
                 _team_cache[key] = (time.monotonic(), changes, digest)
                 ready = True
@@ -1164,7 +1253,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
         if directory is None and root:
             directory = staff_directory(root)
         claim.update(pid=os.getpid(), version=WORKER_VERSION, teamWriter=True, noticeOcr=True, noticeSearch=True,
-                     team=True, directReview=True, cleanup=True, scheduleReview=True, excelOnly=True, sheetPreview=True, dutyView=True, sheetInitial=True)
+                     team=True, directReview=True, cleanup=True, scheduleReview=True, excelOnly=True, sheetPreview=True, dutyView=True, sheetInitial=True, revisionSupport=True, smartSupport=True)
     if directory is not None:
         directory = dict(directory)
         claim["staffSupport"] = True
@@ -1196,10 +1285,10 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
                         else "無法讀取 GSheet 輪休基準表，請稍後再試。")
             send(dict(action="team_result",job=task["job"],lease=task["lease"],ready=False,text=text,**extra))
         return
-    if task.get("mode")=="sheetInitial" and channel!="independent":
+    if task.get("mode") in ("sheetInitial","revision") and channel!="independent":
         return
     team = task["action"] in ("preview","confirm")
-    if team and channel=="independent" and (task.get("mode") not in ("initial","sheetInitial","rest","rotation","schedule")
+    if team and channel=="independent" and (task.get("mode") not in ("initial","sheetInitial","revision","rest","rotation","schedule")
                                             or task.get("leader") not in auth):
         return
     if (team and channel=="query") or (not team and channel=="desk"):
@@ -1213,6 +1302,8 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
                  if team else dict(ticket,action="failed",code="identity"))
             return
     if team:
+        if task.get("smart") and task["action"]=="confirm":
+            return run_smart(send,task,auth,cancelled,workbook,directory)
         return run_web_team(send, task, auth, cancelled, workbook)
     ticket = {k:task[k] for k in ("job","lease")}
     last = ""
@@ -1313,7 +1404,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.26.1412"
+WORKER_VERSION = "2026.12.26.1737"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

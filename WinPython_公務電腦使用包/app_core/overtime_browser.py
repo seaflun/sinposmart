@@ -365,6 +365,17 @@ def read_schedule(people, path, year, month):
         wb.close()
 
 
+def revision_detail(code,record):
+    if len(record)<7 or record[6].strip():
+        return False
+    label = record[1].replace("（","(").replace("）",")")
+    labels = {"○":("輪休",),"⊙":("月輪休","月休"),"△":("請假","請休","休假","請假(休假)","請假(請休)"),
+              "連△":("連休(請休)","連休(休假)","連休(請假)","連請"),"連○":("連休","連休(輪休)","連續輪休")}
+    if code.startswith("休"):
+        return label=="休息"
+    return label in labels.get(code,()) and record[3:6]==["08","20","8"]
+
+
 def table_rows(driver):
     return driver.execute_script("""
         return Array.from(document.querySelectorAll('tr')).filter(r => r.offsetWidth &&

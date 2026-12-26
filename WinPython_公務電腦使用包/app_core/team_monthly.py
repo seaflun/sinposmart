@@ -10,7 +10,7 @@ from pathlib import Path
 
 import openpyxl
 import rest_time_automation as rt
-from app_core.overtime_browser import background_driver, excel_rotation
+from app_core.overtime_browser import background_driver, excel_rotation, revision_detail
 from duty_rehearsal import login
 
 
@@ -598,7 +598,70 @@ def save_reviewed_rest(driver, db, year, month, plan, changes, check, review, ro
         return True
 
 
-def save_schedule(driver,db,year,month,plan,review,pair,check):
+def rest_slots(entries):
+    return [h for entry in entries for h in range(rt.duty_relative_hour(entry.start_hour),
+            rt.duty_relative_hour(entry.start_hour)+entry.hours)]
+
+
+@dataclass(frozen=True)
+class Revision:
+    day: int
+    top: str
+    symbol: str
+    before: tuple
+    hours: tuple
+    role: str
+    original: str
+
+    def label(self):
+        def span(hours):
+            return f"休息 {hours[0]%24:02d}–{(hours[-1]+1)%24:02d}"
+        before = span(self.before) if self.before else self.top
+        after = self.symbol or "上班，恢復"+span(self.hours)
+        return f"{self.day:02d}日　{before} → {after}（原排 {self.original or '上班'}）"
+
+
+def revision_items(plan,pair,baseline,year,month,protected,*,today=None):
+    from datetime import datetime,timedelta,timezone
+    if today is None:
+        today = int(datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d"))
+    no,name,kind,symbols,by_day = plan
+    if not pair or (pair[0] not in ("隊員","小隊長","副小隊長","分隊長","副分隊長")
+                    or (pair[0]=="隊員")!=(kind!="幹部")):
+        return (),["姓名或職稱無法唯一核對"]
+    role,top,lower = pair[:3]
+    choices,blocked = [],[]
+    allowed = {"","△","○","⊙","連△","連○"}
+    for d,target in symbols.items():
+        actual = compact(top[d-1])
+        if actual==target or (not target and re.fullmatch(r"休\d+",actual)):
+            continue
+        proof = baseline.get(str(d))
+        slots = rest_slots(by_day.get(d,[]))
+        reason = ""
+        if (year+1911)*10000+month*100+d<today:
+            reason = "已過日期"
+        elif lower[d-1].strip() or d in protected:
+            reason = "差勤、停休或人工異動"
+        elif not proof:
+            reason = "無已驗證預排快照"
+        elif proof[1]!=actual:
+            reason = "勤務與上次回查不同，可能已人工修改"
+        elif target not in allowed or proof[0] not in allowed or actual not in allowed|{"休2","休3","休4"}:
+            reason = "公假或特殊假別"
+        elif ((not target and (len(by_day.get(d,[]))!=1 or len(slots) not in (2,3,4)))
+              or (target and slots) or (not proof[0] and actual!=f"休{len(proof[2])}")):
+            reason = "休息時段不明或衝突"
+        elif not target and not proof[0]:
+            reason = "請用休息時間校正"
+        if reason:
+            blocked.append(f"{d:02d}日 {actual or '空白'} → {target or '上班'} · {reason}")
+        else:
+            choices.append(Revision(d,actual,target,tuple(proof[2]),tuple(slots),role,proof[0]))
+    return tuple(choices),blocked
+
+
+def save_schedule(driver,db,year,month,plan,review,pair,check,*,revision=False):
     """One person's confirmed workday/rotation changes. Never retry a write."""
     from app_core.overtime_browser import table_rows
 
@@ -612,21 +675,27 @@ def save_schedule(driver,db,year,month,plan,review,pair,check):
     edits,remove,insert = {},{},{}
     for item in review:
         d,target = item["day"],item["target"]
-        if (item["no"]!=no or item["name"]!=name or not item.get("personId") or item["role"]!=role
-                or d in edits or target not in ("","○") or symbols[d]!=target
-                or expected[d]!=item["top"] or lower[d] or item["lower"] or d not in by_day):
+        if (item["no"]!=no or item["name"]!=name or (not revision and not item.get("personId")) or item["role"]!=role
+                or d in edits or target not in (("","○","⊙","△","連△","連○") if revision else ("","○")) or symbols[d]!=target
+                or expected[d]!=item["top"] or lower[d] or item["lower"] or (d not in by_day and not (revision and target))):
             raise ValueError("身分、班表或勤務已變動")
+        old_leave = revision and expected[d] in ("○","⊙","△","連△","連○")
+        if old_leave and target:
+            if by_day.get(d) or item["hours"] or item["before"]!="none":
+                raise ValueError("假別時段不符")
+            edits[d] = target
+            continue
         slots = item["before"] if target else item["hours"]
         if (not isinstance(slots,list) or len(slots) not in (2,3,4) or not 8<=slots[0]<=slots[-1]<32
                 or slots!=list(range(slots[0],slots[0]+len(slots)))):
             raise ValueError("休息時段不明")
         entry = rt.build_entry(d,slots[0]%24,(slots[-1]+1)%24,days)
         if target:
-            if expected[d]!=f"休{len(slots)}" or by_day[d] or item["hours"]:
+            if expected[d]!=f"休{len(slots)}" or by_day.get(d) or item["hours"]:
                 raise ValueError("輪休日有其他原排")
             remove[d] = entry
         else:
-            if expected[d]!="○" or item["before"]!="none" or by_day[d]!=[entry]:
+            if (not old_leave and expected[d]!="○") or item["before"]!="none" or by_day[d]!=[entry]:
                 raise ValueError("上班日原排不符")
             insert[d] = entry
         edits[d] = target
@@ -650,7 +719,10 @@ def save_schedule(driver,db,year,month,plan,review,pair,check):
             if len(details)!=1 or len(details[0])<7 or details[0][6].strip():
                 raise ValueError("明細非唯一或有註記")
             row = details[0]
-            if expected[d]=="○":
+            if revision and not expected[d].startswith("休"):
+                if rests or not revision_detail(expected[d],row):
+                    raise ValueError("假別明細不符")
+            elif expected[d]=="○":
                 if rests or row[1]!="輪休" or row[3:6]!=["08","20","8"]:
                     raise ValueError("輪休明細不符")
             else:
@@ -707,14 +779,16 @@ def save_schedule(driver,db,year,month,plan,review,pair,check):
 
 
 def run_team(auth, path, year, month, correction, approved, status, check, ledger, protected=None,
-             verified=None, check_duty=None, readback=None, office_rule=None):
+             verified=None, check_duty=None, readback=None, office_rule=None, baseline=None, check_source=None, smart_notes=None, smart_observed=None):
     """A preview never submits. A confirmed run can only perform the exact reviewed changes."""
     check()
     status("核對名冊與來源月份…")
     if correction=="schedule" and not approved:
         raise ValueError("須先確認勾選的班表差異")
-    from_sheet = isinstance(path,list) and correction is False
-    plans, lines = (path,[]) if from_sheet else source(path, year, month, correction)
+    revision = correction=="revision"
+    confirmed_days = []
+    from_sheet = isinstance(path,list) and (correction is False or revision)
+    plans, lines = (path,[]) if from_sheet else source(path, year, month, "schedule" if revision else correction)
     if not plans:
         return {}, "\n".join(lines or ["沒有可確認的正式名冊"])
     ledger.parent.mkdir(parents=True, exist_ok=True)
@@ -745,12 +819,14 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 rests = {d:[provisional(year,kind,d)] for d,symbol in symbols.items() if not symbol}
                 plans.append((no,name,kind,symbols,rests))
         original_plans = plans
-        if correction is False:
+        if correction is False or revision:
             initial = []
             for no,name,kind,symbols,rests in plans:
                 try:
                     planned = office_initial(symbols,year,month,office_rule)
                 except ValueError as exc:
+                    if smart_notes is not None:
+                        smart_notes.append(dict(name=name,day=0,reason=str(exc)))
                     lines.append(f"{no} 番 {name}　{exc}，該員跳過")
                     continue
                 initial.append((no,name,kind,planned,rests))
@@ -767,6 +843,61 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 rt.select_base_month(driver, year, month, acknowledge_alerts=True)
                 pairs = page_rows(driver, year, month)
             pair = pairs.get(name)
+            if revision:
+                from app_core.overtime_browser import table_rows
+                if smart_observed is not None and pair and (pair[0]=="隊員")==(plan[2]!="幹部"):
+                    smart_observed[name]=[no,pair[0],list(pair[1]),list(pair[2]),
+                                          [symbols[d] for d in range(1,len(symbols)+1)]]
+                options,blocked = revision_items(plan,pair,(baseline or {}).get(name,{}),year,month,
+                                                 (protected or {}).get(name,[]))
+                if options:
+                    records = popup(driver,name,year,month)
+                    raw = table_rows(driver)
+                    rt.close_current_popup(driver,main)
+                    eligible = []
+                    for c in options:
+                        details = [r for r in raw if len(r)>=3 and r[2].isdigit() and int(r[2])==c.day]
+                        rest = [r for r in records if r.entry.duty_day==c.day]
+                        valid = len(details)==1 and revision_detail(c.top,details[0])
+                        if c.before:
+                            valid = (valid and len(rest)==1 and rest[0].delete_button is not None
+                                     and rest[0].key[1:]==(len(c.before),True)
+                                     and rest_slots([rest[0].entry])==list(c.before))
+                        elif rest:
+                            valid = False
+                        if valid:
+                            eligible.append(c)
+                        else:
+                            blocked.append(f"{c.day:02d}日 明細或註記待核")
+                    options = eligible
+                if approved is None:
+                    if options:
+                        preview[no,name] = tuple(options)
+                    if smart_notes is not None:
+                        for reason in blocked:
+                            day=re.match(r"(\d+)日",reason)
+                            smart_notes.append(dict(name=name,day=int(day[1]) if day else 0,reason=reason,
+                                advisory=any(s in reason for s in ("已過日期","無已驗證預排快照","差勤、停休或人工異動"))))
+                    if blocked:
+                        lines.append(f"{no} 番 {name}　待確認："+"、".join(blocked))
+                    continue
+                chosen = approved[no,name]
+                if not chosen or not all(c in options for c in chosen):
+                    lines.append(f"{no} 番 {name}　勤務或保護條件已變動，該員跳過")
+                    continue
+                review = [dict(no=no,name=name,role=c.role,day=c.day,target=c.symbol,top=c.top,lower="",
+                               before=list(c.before) if c.before else "none",hours=list(c.hours)) for c in chosen]
+                try:
+                    check()
+                    check_source()
+                    save_schedule(driver,db,year,month,plan,review,pair,check,revision=True)
+                except Exception as exc:
+                    lines.append(f"{no} 番 {name}　{type(exc).__name__} · 異動未確認，已停止。請先回查，勿重送。")
+                    break
+                confirmed_days.extend([name,c.day,list(c.hours)] for c in chosen)
+                completed += 1
+                lines.append(f"{no} 番 {name}　已回查 "+"、".join(str(c.day) for c in chosen)+" 日")
+                continue
             if correction=="schedule":
                 review = approved[no,name]
                 dates = "、".join(str(i["day"]) for i in review)
@@ -844,11 +975,17 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 break
             if correction=="rest" and verified is not None:
                 verified.extend([no,c.day] for c in changes)
+            if correction is False:
+                confirmed_days.extend([name,c.day,rest_slots(c.entries)] for c in changes)
             completed += 1
             lines.append(f"{no} 番 {name}　已回查 {len(changes)} 日")
         heading = (f"預計登打 {len(preview)} 人，共 {sum(map(len, preview.values()))} 人日" if approved is None
                    else f"回查完成 {completed}／{len(approved)} 人")
-        if readback is not None and approved and completed:
+        if revision and approved is None:
+            heading = f"預排異動 {len(preview)} 人，共 {sum(map(len,preview.values()))} 筆可選"
+            if not baseline:
+                lines.insert(0,"沒有已驗證的預排快照，僅列出差異，不能覆寫既有勤務。")
+        if readback is not None and approved and (completed or revision):
             try:
                 check()
                 status("重新讀取勤務基準表第一列…")
@@ -857,7 +994,12 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 first = [[no,name,list(pairs[name][1])] for no,name,*_ in original_plans]
                 reference = [[no,name,[symbols[i] for i in range(1,len(top)+1)]]
                              for (_,_,_,symbols,_),(_,_,top) in zip(original_plans,first)]
-                readback.update(firstRows=first,reference=reference)
+                observed = {name:top for _,name,top in first}
+                targets = {name:symbols for _,name,_,symbols,_ in plans}
+                if any(observed[name][day-1]!=(targets[name][day] or f"休{len(hours)}")
+                       for name,day,hours in confirmed_days):
+                    raise ValueError("回查與預排不符")
+                readback.update(firstRows=first,reference=reference,confirmedDays=confirmed_days)
             except Exception:
                 lines.append("第一列回讀未確認，請使用查詢勤務系統，勿重送。")
         return preview, "\n".join([heading, *lines])
@@ -958,7 +1100,8 @@ def remove_one(driver, main, year, month, item, status, check):
         pass
     rt.wait_for_alert_if_any(driver)
     rt.close_current_popup(driver, main)
-    (role, top, lower), after, protected = fresh()
+    pair, after, protected = fresh()
+    role,top,lower=pair[:3]
     rt.close_current_popup(driver, main)
     if (role != item.role or compact(top[item.day-1]) != without_rest(item.top)
             or lower[item.day-1] != item.lower or protected != item.other or rt.rest_row_counts(after) != +expected):
