@@ -63,6 +63,35 @@ def stop_checks(p):
     return days
 
 
+def estimated_days(p, prior):
+    """Reconcile freshly retrieved statistics with the server's unassigned monthly total."""
+    balance = prior.get("stopBalance")
+    if not balance:
+        return set()
+    missing = {int(d):h for d,h in balance["hours"].items()}
+    remaining = balance["comp"]
+    before = {int(d):rows for d,rows in prior["stats"].items()}
+    if before.keys()-p.stats.keys():
+        return set()
+    confirmed = set()
+    for day,rows in p.stats.items():
+        if day not in missing:
+            if list(map(tuple,rows))!=list(map(tuple,before.get(day,[]))):
+                return set()
+            if (not p.details and not p.approvals.get(day) and len(rows)==1
+                    and rows[0][1] in (0,rows[0][0])):
+                confirmed.add(day)
+            continue
+        hours = missing.pop(day)
+        if (len(rows)!=1 or rows[0][0]!=hours or type(rows[0][1])!=int
+                or not 0<=rows[0][1]<=hours):
+            return set()
+        remaining -= hours-rows[0][1]
+    if not 0<=remaining<=sum(missing.values()):
+        return set()
+    return confirmed | (set(missing) if remaining in (0,sum(missing.values())) else set())
+
+
 def refresh_stop_statistics(requests, auth, year, month, progress, cancelled, directory):
     if auth or not directory:
         if progress:
@@ -425,8 +454,16 @@ def process(task, auth, root, workbook, progress, cancelled):
             if progress:
                 progress(("members",0,1,str(before.number)))
             return inspect_rest_forms(before,credentials,year,month,days,cancelled)
+        from app_core.overtime_browser import BaseReadError
+        # Older jobs and automatic readbacks have no UI selection. Only use a current officer.
+        if not auth:
+            raise BaseReadError("permission")
+        leader = task.get("syncLeader",before.name if before.name in auth else next(iter(auth)))
+        if leader not in auth or (leader==before.name and before.role=="隊員"):
+            raise BaseReadError("permission")
         path = workbook(year,month)
-        fresh, = collect(year,month,credentials,path,progress,cancelled,selected={before.name},include_stats=True)
+        fresh, = collect(year,month,credentials,path,progress,cancelled,selected={before.name},
+                         include_stats=True,sync_leader=(leader,auth[leader]))
         if (not fresh.number or fresh.role!=before.role or
                 not same_person(old["people"][index],fresh.name,fresh.number,directory)):
             raise ValueError("identity")
@@ -622,9 +659,11 @@ def process(task, auth, root, workbook, progress, cancelled):
             else:
                 days = stops if action=="verify" else stop_checks(p)
             if days:
-                prior = next((raw for raw in old.get("people",[]) if raw.get("manualStops")
+                prior = next((raw for raw in old.get("people",[]) if (raw.get("manualStops") or raw.get("stopBalance"))
                               and same_person(raw,p.name,p.number,directory) and raw["name"]==p.name),None)
-                if prior:
+                if prior and task["action"]=="missing":
+                    days.difference_update(estimated_days(p,prior))
+                if prior and prior.get("manualStops"):
                     before = restore_person(prior)
                     for d in prior["manualStops"]:
                         if (d in days and not p.stats.get(d) and not p.approvals.get(d)
@@ -1000,7 +1039,9 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
     except Exception as exc:
         if not preview and (extra.get("verified") or extra.get("confirmedDays")):
             outcome = "partial"
-        text = (f"{stage} · 休息明細格式無法確認，本筆未執行。請回查先前項目。" if
+        text = ("差勤同步需要具主管權限的幹部帳號，已停止本次作業。" if str(exc)=="permission" else
+                "差勤同步未確認，已停止本次作業，請核對基準表月份及同步結果。" if str(exc)=="sync" else
+                f"{stage} · 休息明細格式無法確認，本筆未執行。請回查先前項目。" if
                 str(exc)=="網站休息時間清單格式無法確認，已停止變更。" and stage.endswith("日輪休明細") else
                 "身分無法核對，未登打。" if str(exc)=="identity" and stage=="讀取勤務表" else
                 "休息異動表已變更或讀取失敗，未登打。請更新全隊查核後重新預覽。" if stage=="重新核對休息異動表" and str(exc)!="book" else
@@ -1272,7 +1313,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
     claim = dict(action="claim", leaders=list(auth or {}), channel=channel,
                  daily=channel!="desk", directReview=channel=="desk", teamRefresh=read_only, personDuty=read_only,
                  manualExcel=channel=="desk", team=not read_only, cleanup=not read_only,
-                 books=True, completedList=channel!="desk")
+                 books=True, completedList=channel!="desk", attendanceSync=True)
     if channel=="independent":
         if directory is None and root:
             directory = staff_directory(root)
@@ -1303,9 +1344,11 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
                     text = duty_view(task["month"],auth[task["leader"]],cancelled,extra)
                 else:
                     text = sheet_preview(task["month"],task.get("sheetRoster",[]),extra)
-            except Exception:
+            except Exception as exc:
                 extra.clear()
-                text = ("勤務基準表無法核對，請確認登入、月份及姓名。" if task["mode"]=="dutyView"
+                text = ("差勤同步需要具主管權限的幹部帳號，未讀取勤務基準表。" if str(exc)=="permission" else
+                        "差勤同步未確認，未讀取勤務基準表，請核對月份及同步結果。" if str(exc)=="sync" else
+                        "勤務基準表無法核對，請確認登入、月份及姓名。" if task["mode"]=="dutyView"
                         else "無法讀取 GSheet 輪休基準表，請稍後再試。")
             success=extra.get("firstRows" if task["mode"]=="dutyView" else "reference")
             send(dict(action="team_result",job=task["job"],lease=task["lease"],ready=False,
@@ -1358,7 +1401,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
             code,count,total,number = text
         else:
             code = {"啟動背景瀏覽器":"driver","登入勤務系統":"login","比對人員停休統計表":"statistics",
-                    "讀取 Excel 原排休息":"sheet","查核本人差勤":"portal"}.get(text,"base")
+                    "同步基準表差勤":"syncBase","讀取 Excel 原排休息":"sheet","查核本人差勤":"portal"}.get(text,"base")
             if last and last["code"]==code:
                 return
             count,total,number = 0,0,""
@@ -1430,7 +1473,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.26.2326"
+WORKER_VERSION = "2026.12.27.0210"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
@@ -1486,7 +1529,7 @@ query_main(sys.argv[3])
 
 
 EXTERNAL_TIMEOUT = 240
-STAGES = {"claim","fetch","driver","login","base","sheet","members","statistics","portal","notice","finish","startup"}
+STAGES = {"claim","fetch","driver","login","base","syncBase","sheet","members","statistics","portal","notice","finish","startup"}
 
 
 class QueryGuard:
@@ -1502,7 +1545,9 @@ class QueryGuard:
             self.changed = time.monotonic()
             self.last = payload
             if payload["code"] in STAGES:
-                print("OT_STEP",payload["code"],payload.get("number") or "-",flush=True)
+                # Installed supervisors know "base". Keep the specific stage on the NAS.
+                stage = "base" if payload["code"]=="syncBase" else payload["code"]
+                print("OT_STEP",stage,payload.get("number") or "-",flush=True)
         if (payload["action"]=="team_progress" and payload!=self.last
                 and payload.get("text")!="公務機核對中，請稍候"):
             self.changed = time.monotonic()
@@ -1715,7 +1760,7 @@ class QueryProcess:
                     elif match := re.fullmatch(b"OT_CLAIM ([a-f0-9]{32}) ([a-f0-9]{48})",line):
                         self.ticket = dict(job=match[1].decode(),lease=match[2].decode())
                         self.changed = time.monotonic()
-                    elif match := re.fullmatch(b"OT_STEP ([a-z]+) (-|[1-9][0-9]{0,2})",line):
+                    elif match := re.fullmatch(b"OT_STEP ([a-zA-Z]+) (-|[1-9][0-9]{0,2})",line):
                         stage = match[1].decode()
                         if stage in STAGES:
                             self.stage, self.number = stage, match[2].decode().strip("-")

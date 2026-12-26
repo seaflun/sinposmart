@@ -10,7 +10,7 @@ from pathlib import Path
 
 import openpyxl
 import rest_time_automation as rt
-from app_core.overtime_browser import background_driver, excel_rotation, revision_detail
+from app_core.overtime_browser import BaseReadError, background_driver, excel_rotation, revision_detail, sync_attendance
 from duty_rehearsal import login
 
 
@@ -872,6 +872,8 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
         status("核對勤務基準表月份與雙列")
         rt.open_duty_base_table(driver)
         rt.select_base_month(driver, year, month, acknowledge_alerts=True)
+        status("同步基準表差勤")
+        sync_attendance(driver, year, month, check)
         main = driver.current_window_handle
         pairs = page_rows(driver, year, month)
         if from_sheet:
@@ -1098,6 +1100,8 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
             except Exception:
                 lines.append("第一列回讀未確認，請使用查詢勤務系統，勿重送。")
         return preview, "\n".join([heading, *lines])
+    except BaseReadError:
+        raise
     except Exception:
         if approved is None:
             raise
@@ -1216,9 +1220,11 @@ def run_cleanup(auth, path, year, month, approved, status, check, verified=None)
         login(driver, *auth)
         status("核對勤務基準表月份與雙列")
         rt.open_duty_base_table(driver)
+        rt.select_base_month(driver, year, month, acknowledge_alerts=True)
+        status("同步基準表差勤")
+        sync_attendance(driver, year, month, check)
         main = driver.current_window_handle
         if approved is None:
-            rt.select_base_month(driver, year, month, acknowledge_alerts=True)
             pairs = page_rows(driver, year, month)
             for no, name in members:
                 check()

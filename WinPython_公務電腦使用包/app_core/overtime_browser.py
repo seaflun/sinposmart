@@ -1,4 +1,4 @@
-"""Duty and attendance queries with explicit team-only stop-hours synchronization."""
+"""Duty queries synchronize attendance before reading the base and stop hours for team queries."""
 import calendar
 import csv
 import ctypes
@@ -682,6 +682,108 @@ class BaseReadError(ValueError):
     """Only bounded structural counts and fixed stage codes may leave the desktop."""
 
 
+ATTENDANCE_STATE = r"""
+    const [year,month,days,checkValues]=arguments;
+    const text=document.body?.innerText||'';
+    const period=text.match(/(?:目前)?編輯月份為[:：]?\s*(\d{2,3})年\s*(\d{1,2})月/);
+    if(document.readyState!=='complete'||!period||!text.includes('勤務基準表'))return null;
+    if(+period[1]!==year||+period[2]!==month)return false;
+    for(const [name,want] of [['_selYEAR',year],['_selMONTH',month]]){
+      const control=document.querySelector('select[name="'+name+'"]');
+      if(control && +control.value!==want && +control.selectedOptions[0]?.text!==want)return false;
+    }
+    const buttons=document.querySelectorAll('#_btnSyncNoqk');
+    const button=buttons[0];
+    if(/只有主管權限能做此動作/.test(text))return "permission";
+    if(/同步.{0,12}(?:失敗|異常|錯誤|未完成)|無法同步|權限不足/.test(text))return false;
+    if(buttons.length!==1||!button.matches('input[type=button][name="_btnSyncNoqk"]')||
+       !button.offsetWidth||getComputedStyle(button).visibility!=='visible')return null;
+    if(button.disabled||/差勤(?:資料)?同步中/.test(text)||/同步中/.test(button.value))return "busy";
+    if(button.value.trim()!=='差勤同步'||document.querySelector('[aria-busy=true]')||
+       window.jQuery?.active>0||/同步中|資料處理中/.test(text))return null;
+    const daily=r=>r?.offsetWidth&&!r.querySelector('table')&&r.querySelectorAll('textarea').length===days;
+    const rows=Array.from(document.querySelectorAll('tr')).filter(daily);
+    const top=rows.find(r=>r.cells[0]?.innerText.trim()==='新坡分隊' && daily(r.nextElementSibling) &&
+                           r.nextElementSibling.cells[0]?.innerText.trim()!=='新坡分隊');
+    if(!top)return null;
+    const done=/(^|\n)\s*(?:差勤(?:資料)?)?同步(?:成功|完成)[!！。]?\s*($|\n)/.test(text);
+    // The same nodes can still be receiving new values after the sync control is enabled.
+    const values=checkValues?rows.map(r=>Array.from(r.querySelectorAll('textarea'),e=>e.value)):null;
+    return [button,[top,top.nextElementSibling],rows.length,done,values];
+"""
+
+
+def sync_attendance(driver, year, month, cancelled):
+    """One click per query or correction. A pre-existing table or notice is not completion."""
+    from selenium.common.exceptions import NoAlertPresentException, StaleElementReferenceException, WebDriverException
+    days = calendar.monthrange(year+1911,month)[1]
+    def check():
+        if cancelled():
+            raise InterruptedError
+
+    confirmed = accepted = busy = False
+    previous = None
+    def ready(browser):
+        nonlocal confirmed,accepted,busy,previous
+        check()
+        try:
+            alert = browser.switch_to.alert
+        except NoAlertPresentException:
+            pass
+        else:
+            previous = None
+            message = re.sub(r"\s+","",alert.text)
+            if not accepted and not confirmed and re.fullmatch(
+                    r"(?:是否|確定|是否確定)(?:要|執行)?(?:同步差勤(?:資料)?|差勤同步)[?？]?",message):
+                accepted = True
+            elif re.fullmatch(r"(?:差勤(?:資料)?)?同步(?:成功|完成)[!！。]?",message):
+                confirmed = True
+            else:
+                alert.dismiss()
+                if "只有主管權限能做此動作" in message or "權限不足" in message:
+                    raise BaseReadError("permission")
+                raise BaseReadError("sync")
+            check()
+            alert.accept()
+            return False
+        try:
+            current = browser.execute_script(ATTENDANCE_STATE,year,month,days,previous is not None)
+        except StaleElementReferenceException:
+            current = None
+        if current=="permission":
+            raise BaseReadError("permission")
+        if current is False:
+            raise BaseReadError("sync")
+        if current=="busy":
+            busy = True
+            previous = None
+            return False
+        if not current or current[2]!=before[2]:
+            previous = None
+            return False
+        refreshed = all(old!=new for old,new in zip(before[1],current[1]))
+        if not (confirmed or busy or refreshed or (current[3] and not before[3])):
+            previous = None
+            return False
+        stable = current == previous
+        previous = current
+        return stable
+
+    check()
+    try:
+        before = driver.execute_script(ATTENDANCE_STATE,year,month,days)
+        if before=="permission":
+            raise BaseReadError("permission")
+        if not before or before=="busy":
+            raise BaseReadError("sync")
+        check()
+        before[0].click()
+        WebDriverWait(driver,60,0.4).until(ready)
+        check()
+    except WebDriverException:
+        raise BaseReadError("sync") from None
+
+
 def base_failure(driver, selected, stage):
     if not selected or len(selected)!=1:
         return BaseReadError(stage)
@@ -703,38 +805,77 @@ def base_failure(driver, selected, stage):
     return BaseReadError(stage)
 
 
-def collect(year, month, credentials, path, progress, cancelled, selected=None, *, include_stats=False, sync=None, base_only=False):
+def collect(year, month, credentials, path, progress, cancelled, selected=None, *, include_stats=False,
+            sync=None, base_only=False, sync_leader=None):
     import rest_time_automation as rt
     from duty_rehearsal import login
-    progress("啟動背景瀏覽器")
-    driver = background_driver()
-    try:
+
+    def sign_in(browser, account, expected):
         if cancelled():
-            return []
+            raise InterruptedError
         progress("登入勤務系統")
         try:
-            login(driver, *credentials)
+            login(browser, *account)
         except InterruptedError:
             raise
         except Exception as exc:
             from duty_rehearsal import DutyCredentialsRejectedError
             raise LoginFailure("duty_credentials" if isinstance(exc,DutyCredentialsRejectedError) else "duty_login") from None
-        if include_stats:
+        if expected is not None:
             from duty_rehearsal import query_authenticated_person_name
-            actual = rt.current_login_name(driver) or query_authenticated_person_name(driver,credentials[0])
-            if not actual or {"".join(actual.split())}!=selected:
+            actual = rt.current_login_name(browser) or query_authenticated_person_name(browser,account[0])
+            if not actual or {"".join(actual.split())}!=expected:
                 raise ValueError("identity")
+
+    def open_month(browser, synchronize):
         if cancelled():
-            return []
+            raise InterruptedError
         progress("讀取勤務基準表")
         stage = "open"
         try:
-            rt.open_duty_base_table(driver)
+            rt.open_duty_base_table(browser)
             stage = "month"
-            if rt.extract_base_month_from_text(rt.current_page_text(driver)) != (year, month):
-                rt.select_base_month(driver, year, month, acknowledge_alerts=True)
-            if rt.extract_base_month_from_text(rt.current_page_text(driver)) != (year, month):
-                raise ValueError("基準表月份未確認")
+            if rt.extract_base_month_from_text(rt.current_page_text(browser)) != (year, month):
+                rt.select_base_month(browser, year, month, acknowledge_alerts=True)
+            if rt.extract_base_month_from_text(rt.current_page_text(browser)) != (year, month):
+                raise BaseReadError("month")
+        except (InterruptedError, BaseReadError):
+            raise
+        except Exception:
+            raise BaseReadError(stage) from None
+        if synchronize:
+            progress("同步基準表差勤")
+            sync_attendance(browser, year, month, cancelled)
+
+    separate = False
+    if include_stats:
+        if not sync_leader:
+            raise BaseReadError("permission")
+        leader, account = sync_leader
+        same_account = account[0].casefold()==credentials[0].casefold()
+        if not selected or len(selected)!=1 or same_account!=(leader in selected):
+            raise ValueError("identity")
+        separate = not same_account
+    progress("啟動背景瀏覽器")
+    driver = background_driver()
+    try:
+        if cancelled():
+            return []
+        sign_in(driver,credentials,selected if include_stats else None)
+        if cancelled():
+            return []
+        if separate:
+            # Never read personal details in the officer's session or sync as a member.
+            officer = background_driver()
+            try:
+                sign_in(officer,account,{leader})
+                open_month(officer,True)
+            finally:
+                officer.quit()
+        open_month(driver,not separate)
+        if cancelled():
+            return []
+        try:
             notice = ""
             days = calendar.monthrange(year+1911, month)[1]
             stage = "table"
@@ -749,6 +890,8 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None, 
                 if len(people)!=len(selected):
                     stage = "target"
                     raise ValueError("invalid")
+        except (InterruptedError, BaseReadError):
+            raise
         except Exception as exc:
             if not include_stats:
                 raise

@@ -10,6 +10,107 @@ import rest_time_automation as rt
 
 
 class TestTeam(unittest.TestCase):
+    def test_attendance_waits_for_new_completion_and_stable_rows(self):
+        from unittest.mock import PropertyMock
+        from selenium.common.exceptions import NoAlertPresentException, TimeoutException
+        from app_core import overtime_browser as browser
+
+        def poll(predicate):
+            for _ in range(5):
+                if predicate(driver):
+                    return True
+            raise TimeoutException()
+
+        for case in ("stale","refresh","message","changed_month","unknown","success","cancel","missing"):
+            with self.subTest(case=case), patch.object(browser,"WebDriverWait") as wait:
+                wait.return_value.until.side_effect = poll
+                driver,button,alert = Mock(),Mock(),Mock()
+                alert.text = "差勤同步完成" if case=="success" else "是否儲存？"
+                prompts = ([alert] if case in ("unknown","success") else [])+[NoAlertPresentException]*6
+                type(driver.switch_to).alert = PropertyMock(side_effect=prompts)
+                before = [button,["old","row"],4,case=="stale"]
+                after = [button,["new","next"] if case=="refresh" else before[1],4,case in ("message","stale")]
+                driver.execute_script.side_effect = [None if case=="missing" else before,before,None]+[
+                    None if case=="changed_month" else after]*5
+                def run():
+                    browser.sync_attendance(driver,116,1,lambda:case=="cancel" and button.click.called)
+                if case in ("refresh","message","success"):
+                    self.assertIsNone(run())
+                    self.assertGreaterEqual(driver.execute_script.call_count,5)
+                elif case=="cancel":
+                    with self.assertRaises(InterruptedError):
+                        run()
+                else:
+                    with self.assertRaisesRegex(browser.BaseReadError,"^sync$"):
+                        run()
+                self.assertEqual(button.click.call_count,0 if case=="missing" else 1)
+                if case=="unknown":
+                    alert.dismiss.assert_called_once()
+                    alert.accept.assert_not_called()
+                if case=="success":
+                    alert.accept.assert_called_once()
+
+    @unittest.skipUnless(os.environ.get("SINPOSMART_FORM_TEST_CHROMEDRIVER"),"需本機 ChromeDriver")
+    def test_attendance_in_offline_browser(self):
+        from urllib.parse import quote
+        from selenium import webdriver
+        from selenium.webdriver.chrome.service import Service
+        from app_core import overtime_browser as browser
+        opts = webdriver.ChromeOptions()
+        opts.add_argument("--headless=new")
+        driver = webdriver.Chrome(service=Service(os.environ["SINPOSMART_FORM_TEST_CHROMEDRIVER"]),options=opts)
+        self.addCleanup(driver.quit)
+        cells = "<td><textarea></textarea></td>"*31
+        page = f"""<meta charset="utf-8"><div id="month">勤務基準表 目前編輯月份為: 116年01月</div>
+          <select name="_selYEAR"><option>116</option></select><select name="_selMONTH"><option>01</option></select>
+          <input type="button" value="報表鎖定" onclick="lock++">
+          <input type="button" id="_btnSyncNoqk" name="_btnSyncNoqk" value="差勤同步" onclick="runs++;go(this)">
+          <div id="notice"></div><table><tr><td>新坡分隊</td>{cells}</tr><tr>{cells}</tr></table>
+          <script>var runs=0,lock=0;function go(btn){{ACTION}}</script>"""
+        def run(action,html=page):
+            driver.get("data:text/html;charset=utf-8,"+quote(html.replace("ACTION",action)))
+            wait = browser.WebDriverWait
+            with patch.object(browser,"WebDriverWait",side_effect=lambda d,*_:wait(d,2,0.1)):
+                browser.sync_attendance(driver,116,1,lambda:False)
+        for action in (
+                "if(confirm('是否同步差勤資料？'))alert('差勤同步完成！')",
+                "setTimeout(()=>{const table=document.querySelector('table');table.outerHTML=table.outerHTML},250)",
+                "btn.disabled=true;setTimeout(()=>{btn.disabled=false;let n=0;"
+                "const timer=setInterval(()=>{document.querySelector('tr+tr textarea').value=++n===10?'公':String(n);"
+                "if(n===10)clearInterval(timer)},40)},350)"):
+            with self.subTest(action=action):
+                run(action)
+                self.assertEqual(driver.execute_script("return [runs,lock]"),[1,0])
+                if "disabled" in action:
+                    self.assertEqual(driver.execute_script("return document.querySelector('tr+tr textarea').value"),"公")
+        with self.assertRaisesRegex(browser.BaseReadError,"^permission$"):
+            run("alert('抱歉,只有主管權限能做此動作')")
+        self.assertEqual(driver.execute_script("return [runs,lock]"),[1,0])
+        for html in (page.replace("116年","115年"),page.replace(">01<",">02<"),
+                     page.replace("新坡分隊","其他分隊"),page.replace("差勤同步","報表鎖定")):
+            with self.assertRaises(browser.BaseReadError):
+                run("alert('同步完成')",html)
+            self.assertEqual(driver.execute_script("return [runs,lock]"),[0,0])
+        for action in ("alert('是否儲存？')","month.textContent='勤務基準表 目前編輯月份為: 116年02月'",
+                       "btn.disabled=true;setTimeout(()=>{btn.disabled=false;notice.textContent='同步失敗'},300)",
+                       "notice.textContent='同步完成'"):
+            with self.assertRaises(browser.BaseReadError):
+                run(action,page.replace('id="notice">','id="notice">同步完成'))
+            self.assertEqual(driver.execute_script("return [runs,lock]"),[1,0])
+
+    def test_cleanup_requires_fresh_attendance_before_read_or_write(self):
+        from app_core.overtime_browser import BaseReadError
+        with patch.object(team,"background_driver"),patch.object(team,"login"),patch.object(
+                team,"cleanup_members",return_value={}),patch.object(rt,"open_duty_base_table"),patch.object(
+                rt,"select_base_month"),patch.object(team,"page_rows") as rows,patch.object(
+                team,"remove_one") as remove,patch.object(team,"sync_attendance",side_effect=BaseReadError("sync")) as sync:
+            for approved in (None,[Mock()]):
+                with self.assertRaises(BaseReadError):
+                    team.run_cleanup(("",""),None,116,1,approved,Mock(),lambda:None)
+            self.assertEqual(sync.call_count,2)
+            rows.assert_not_called()
+            remove.assert_not_called()
+
     def test_revision_three_way(self):
         pair=("隊員",["○","△","休2","○","○","○","△","○"],["","","","","","停1","",""])
         plan=(3,"甲","隊員",dict(enumerate(["△","○","△","","⊙","△","連△","連○"],1)),
@@ -228,6 +329,7 @@ class TestTeam(unittest.TestCase):
             stack.enter_context(patch.object(team,"page_rows",side_effect=lambda *_:{"甲":("隊員",top[:],lower[:])}))
             stack.enter_context(patch.object(team,"popup",return_value=[]))
             stack.enter_context(patch.object(team,"login"))
+            stack.enter_context(patch.object(team,"sync_attendance"))
             stack.enter_context(patch.object(team,"background_driver"))
             orig=team.revision_items
             stack.enter_context(patch.object(team,"revision_items",side_effect=lambda *a:orig(*a,today=20261231)))
@@ -290,7 +392,7 @@ class TestTeam(unittest.TestCase):
             stack.enter_context(patch.object(q,"current_sheet",return_value=rows))
             stack.enter_context(patch.object(team,"page_rows",return_value=table))
             stack.enter_context(patch.object(team,"popup",return_value=[]))
-            for obj,methods in ((team,("login","background_driver")),
+            for obj,methods in ((team,("login","background_driver","sync_attendance")),
                                 (rt,("open_duty_base_table","select_base_month","close_current_popup"))):
                 for method in methods:
                     stack.enter_context(patch.object(obj,method))
@@ -336,6 +438,7 @@ class TestTeam(unittest.TestCase):
             stack.enter_context(patch.object(team,"page_rows",return_value=table))
             stack.enter_context(patch.object(team,"popup",return_value=[]))
             stack.enter_context(patch.object(team,"login"))
+            stack.enter_context(patch.object(team,"sync_attendance"))
             stack.enter_context(patch.object(team,"background_driver"))
             for k in ("open_duty_base_table","select_base_month","close_current_popup"):
                 stack.enter_context(patch.object(rt,k))
@@ -688,6 +791,7 @@ class TestTeam(unittest.TestCase):
             stack.enter_context(patch.object(team,"page_rows",return_value=table))
             stack.enter_context(patch.object(team,"popup",side_effect=popup))
             stack.enter_context(patch.object(team,"login"))
+            sync = stack.enter_context(patch.object(team,"sync_attendance"))
             for k in ("open_duty_base_table","select_base_month","close_current_popup"):
                 stack.enter_context(patch.object(rt,k))
             def read(name):
@@ -706,6 +810,7 @@ class TestTeam(unittest.TestCase):
             self.assertEqual(len(changes),25)
             _,text=run(changes)
             self.assertIn("回查完成 25／25",text)
+            self.assertEqual(sync.call_count,2)  # One preview and one confirmation, not 25 syncs per operation.
             self.assertEqual(saved,list(table))
             self.assertEqual([v[0].recorded_hours for v in entries.values()],[4]*5+[2]*20)
 
@@ -781,6 +886,7 @@ class TestTeam(unittest.TestCase):
                     return stack.enter_context(patch.object(module,name,**kw))
                 stub(rt,"download_monthly_base_csv",side_effect=AssertionError("不可使用 Google 登打"))
                 stub(team,"login")
+                stub(team,"sync_attendance")
                 stub(team,"background_driver",return_value=Mock(current_window_handle="main"))
                 stub(team,"page_rows",side_effect=lambda *_:{"甲":("隊員",list(cells.values()),[""]*31,15,30)})
                 stub(team,"popup",side_effect=rows)
@@ -1090,6 +1196,7 @@ class TestTeam(unittest.TestCase):
                 stack.enter_context(patch.object(team,name,return_value=value))
             driver = stack.enter_context(patch.object(team,"background_driver")).return_value
             stack.enter_context(patch.object(team,"login"))
+            stack.enter_context(patch.object(team,"sync_attendance"))
             db = sqlite3.connect(":memory:")
             stack.enter_context(patch.object(team.sqlite3,"connect",return_value=db))
             stack.enter_context(patch("app_core.overtime_browser.table_rows",return_value=[
@@ -1216,6 +1323,7 @@ class TestTeam(unittest.TestCase):
                 return stack.enter_context(patch.object(team, name, return_value=value))
             stub("source", ([plan], []))
             stub("login")
+            sync = stub("sync_attendance")
             stub("background_driver", driver)
             stub("popup", [])
             page = stub("page_rows", {"甲":pair})
@@ -1226,11 +1334,21 @@ class TestTeam(unittest.TestCase):
             def run(approved):
                 return team.run_team(("demo","mock"), None, 115, 11, False, approved,
                                      lambda *_:None, lambda:None, Path(temp)/"test.db")
+            from app_core.overtime_browser import BaseReadError
+            sync.side_effect = BaseReadError("sync")
+            with self.assertRaises(BaseReadError):
+                run(None)
+            page.assert_not_called()
+            write.assert_not_called()
+            sync.reset_mock(side_effect=True)
             preview, text = run(None)
+            sync.assert_called_once()
+            self.assertEqual(sync.call_args.args[:3], (driver,115,11))
             self.assertIn("共 2 人日", text)
             write.assert_not_called()
             page.return_value = {"甲":("隊員", ["", "休0"], ["", ""])}
             self.assertIn("跳過", run(preview)[1])
+            self.assertEqual(sync.call_count,2)
             write.assert_not_called()
             page.return_value = {"甲":pair}
             write.side_effect = TimeoutError

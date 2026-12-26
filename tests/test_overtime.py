@@ -16,14 +16,17 @@ class TestOvertime(unittest.TestCase):
         driver.execute_script.return_value=[
             (["新坡分隊","職員","乙","1","0"],["","休2"]+[""]*29),([],["停1"]+[""]*30),
             (["新坡分隊","職員","甲","0","0"],[""]*31),([],["公"]*31)]
-        def run():
+        def run(error=None):
             send=Mock(side_effect=[dict(task=task),{}])
             with patch.object(app,"background_driver",return_value=driver),patch("duty_rehearsal.login"),patch(
                     "rest_time_automation.open_duty_base_table"),patch("rest_time_automation.current_page_text",return_value=""),patch(
                     "rest_time_automation.extract_base_month_from_text",return_value=(116,1)),patch(
                     "rest_time_automation.download_monthly_base_csv",return_value="116年1月份\n,,9,10\n日,星期,甲,乙\n1,五,休,休"),patch.object(
-                    app,"query_statistics") as stats,patch.object(q,"run_web_team") as write:
+                    app,"query_statistics") as stats,patch.object(q,"run_web_team") as write,patch.object(
+                    app,"sync_attendance",side_effect=error) as sync:
                 q.execute_one(send,{"甲":("demo","demo")},None,None,lambda:False,channel="independent")
+                sync.assert_called_once()
+                self.assertEqual(sync.call_args.args[:3],(driver,116,1))
                 stats.assert_not_called()
                 write.assert_not_called()
             msg=send.call_args.args[0]
@@ -36,6 +39,35 @@ class TestOvertime(unittest.TestCase):
         driver.quit.assert_called_once()
         driver.execute_script.return_value*=2
         self.assertIn("無法核對",run())
+        driver.execute_script.reset_mock()
+        self.assertIn("差勤同步未確認",run(app.BaseReadError("sync")))
+        driver.execute_script.assert_not_called()
+
+    def test_query_sync_progress_and_failure(self):
+        from unittest.mock import Mock,patch
+        from qt_app import overtime_dialog as q
+        from app_core import overtime_browser as app
+        task=dict(job="a",lease="b",month="116-01",action="query",leader="甲")
+        sent=[]
+        def send(payload):
+            sent.append(payload)
+            return dict(task=task) if payload["action"]=="claim" else {}
+        driver=Mock()
+        with patch.object(app,"background_driver",return_value=driver),patch("duty_rehearsal.login"),patch(
+                "rest_time_automation.open_duty_base_table"),patch("rest_time_automation.current_page_text",return_value=""),patch(
+                "rest_time_automation.extract_base_month_from_text",return_value=(116,1)),patch.object(
+                app,"sync_attendance",side_effect=app.BaseReadError("sync")) as sync:
+            q.execute_one(send,{"甲":("demo","demo")},None,lambda *_:None,lambda:False)
+        sync.assert_called_once()
+        driver.execute_script.assert_not_called()
+        driver.quit.assert_called_once()
+        self.assertIn("syncBase",q.STAGES)
+        self.assertEqual([s.get("code") for s in sent[-2:]],["syncBase","base_sync"])
+        self.assertEqual(sent[-1]["action"],"failed")
+        with patch("builtins.print") as status:
+            q.QueryGuard(send).send(sent[-2])
+        status.assert_called_once_with("OT_STEP","base","-",flush=True)
+        self.assertEqual(sent[-1]["code"],"syncBase")
 
     def test_sheet_preview(self):
         from unittest.mock import Mock,patch
@@ -306,8 +338,9 @@ class TestOvertime(unittest.TestCase):
         with patch("app_core.overtime_browser.background_driver", return_value=driver), \
                 patch("duty_rehearsal.login"), patch("rest_time_automation.open_ap", side_effect=UnexpectedAlertPresentException()), \
                 patch("rest_time_automation.acknowledge_base_page_alert", side_effect=[True, False]) as notice, \
-                patch("app_core.overtime_browser.query_statistics"):
+                patch("app_core.overtime_browser.sync_attendance") as sync, patch("app_core.overtime_browser.query_statistics"):
             result = collect(115, 12, ("demo","mock"), None, lambda text:None, lambda:False)
+        sync.assert_called_once()
         self.assertEqual(result[0].name, "甲")
         self.assertEqual(notice.call_count, 2)
 
@@ -1062,6 +1095,43 @@ class TestOvertime(unittest.TestCase):
         self.assertEqual(stop_reason("救護教育訓練"),"救護教育訓練")
         self.assertIn("待核",stop_reason("火警、救護"))
 
+    def test_missing_reconciles_hours_after_statistics_before_personal_lookup(self):
+        from datetime import date
+        from unittest.mock import patch
+        from qt_app import overtime_dialog as q
+        def run(comp, stats, expected):
+            p = Person("甲","隊員",["休2停1","○停1"]+["○"]*29,["停1","停1"]+[""]*29,"28",
+                       details={d:[("停休","08–09","1","勤務")] for d in (1,2)})
+            raw = dict(q.snapshot(p,12,defaults(115)),stopBalance=dict(comp=comp,hours={"1":1,"2":1}))
+            task = dict(action="missing",month="115-12",previous={"people":[raw]})
+            def refresh(requests,*args):
+                person,days = requests[0]
+                self.assertEqual(days,{1,2})
+                person.stats.update(stats)
+            with patch.object(q,"attendance_today",return_value=date(2026,12,20)), \
+                    patch.object(q,"refresh_stop_statistics",side_effect=refresh) as query, \
+                    patch.object(q,"personal",return_value={}) as lookup:
+                saved=q.process(task,{},None,None,None,lambda:False)["people"][0]
+            query.assert_called_once()
+            self.assertEqual([c.args[4] for c in lookup.call_args_list],[expected] if expected else [])
+            self.assertNotIn("stopBalance",saved)
+            self.assertEqual(saved["stats"],stats)
+            self.assertEqual(saved["approvals"],{})
+        run(0,{},set())
+        run(2,{},set())
+        run(1,{},{1,2})
+        run(1,{1:[(1,1)]},set())
+        run(0,{1:[(1,0)]},{2})
+        run(1,{1:[(1,None)]},{1,2})
+
+    def test_partial_statistics_after_json_roundtrip(self):
+        from qt_app.overtime_dialog import estimated_days
+        p=Person("甲","隊員",["○停2","○停1"],["停2","停1"],stats={1:[(2,1)]})
+        previous=dict(stats={"1":[[2,1]]},stopBalance=dict(comp=0,hours={"2":1}))
+        self.assertEqual(estimated_days(p,previous),{2})
+        p.stats[1]=[(2,0)]
+        self.assertEqual(estimated_days(p,previous),set())
+
     def test_missing_stop_documents_and_statistics(self):
         from datetime import date
         from unittest.mock import patch
@@ -1340,6 +1410,17 @@ class TestOvertime(unittest.TestCase):
             p.details[1]=[("停休","09–10","1","出勤")]
             self.assertEqual(run()["people"][0]["pending"],[1])
             lookup.assert_not_called()
+
+    def test_archived_stop_statistics_rechecked_before_skipping_personal_lookup(self):
+        from qt_app.overtime_dialog import estimated_days
+        p=Person("甲","隊員",["○停2","休2"],["停2",""],"5",stats={1:[(2,0)]})
+        prior=dict(stats={"1":[[2,0]]},stopBalance=dict(comp=0,hours={}))
+        self.assertEqual(estimated_days(p,prior),{1})
+        p.stats[1]=[(2,2)]
+        self.assertEqual(estimated_days(p,prior),set())
+        p.stats[1]=[(2,0)]
+        p.details={2:[("休息","08–10","2","")]}
+        self.assertEqual(estimated_days(p,prior),set())
 
     def test_stop_summary_precedes_personal_query(self):
         from qt_app.overtime_dialog import process, stop_checks
@@ -1747,7 +1828,7 @@ query_main(sys.argv[3])
             return True
         repo.save.side_effect=save
         def call():
-            return q.process(task,{},None,lambda *_:"book",lambda *_:None,lambda:False)
+            return q.process(task,{"幹部":("leader","test")},None,lambda *_:"book",lambda *_:None,lambda:False)
         with patch("app_core.credential_repository.create_default_credential_repository",return_value=repo), \
              patch("app_core.overtime_browser.worker_login",return_value=("id","new")), \
              patch.object(q,"collect",return_value=[p]) as fetch:
@@ -1784,15 +1865,23 @@ query_main(sys.argv[3])
             saved=stores.return_value.load.return_value
             saved.invalid_file=False
             saved.accounts=[dict(name="甲",user_id="ok",password="test")]
-            call=lambda:q.process(task,{"幹部":("not","used")},None,lambda *_:"book",lambda *_:None,lambda:False)
+            leaders={"乙":("alt","test"),"幹部":("officer","test")}
+            task["syncLeader"]="幹部"
+            call=lambda:q.process(task,leaders,None,lambda *_:"book",lambda *_:None,lambda:False)
             saved.accounts*=2
             with self.assertRaisesRegex(ValueError,"account"):
                 call()
             fetch.assert_not_called()
             saved.accounts.pop()
+            with patch.dict(leaders,{},clear=True),self.assertRaisesRegex(ValueError,"^permission$"):
+                call()
+            with patch.dict(task,syncLeader="過期"),self.assertRaisesRegex(ValueError,"^permission$"):
+                call()
+            fetch.assert_not_called()
             result=call()
             self.assertEqual(fetch.call_args.args[2],("ok","test"))
-            self.assertEqual(fetch.call_args.kwargs,dict(selected={"甲"},include_stats=True))
+            self.assertEqual(fetch.call_args.kwargs,dict(selected={"甲"},include_stats=True,
+                                                         sync_leader=("幹部",leaders["幹部"])))
             login.assert_not_called()
             self.assertEqual(result["people"][0],old["people"][0])
             self.assertEqual(result["queried"],"before")
@@ -1885,6 +1974,49 @@ query_main(sys.argv[3])
                     parse_base(read(bad),31)
             browser.close()
 
+    def test_person_duty_sync_uses_isolated_officer_and_reads_only_self(self):
+        from unittest.mock import Mock, patch
+        from app_core import overtime_browser as browser
+        for case in ("member","officer","mismatch","denied","missing","wrong_id"):
+            with self.subTest(case=case):
+                person,officer=Mock(),Mock()
+                person.execute_script.side_effect=[[],[25,1,0,31,31,0]]
+                sync_leader=("幹部",("officer","test"))
+                if case=="officer":
+                    sync_leader=("甲",("demo","test"))
+                if case=="wrong_id":
+                    sync_leader=("幹部",("demo","test"))
+                if case=="missing":
+                    sync_leader=None
+                with patch.object(browser,"background_driver",side_effect=[person,officer]), patch(
+                        "duty_rehearsal.login"), patch("rest_time_automation.current_login_name",
+                        side_effect=["甲","乙" if case=="mismatch" else "幹部"]), patch(
+                        "rest_time_automation.current_page_text",return_value="目前編輯月份為: 115年12月"), patch(
+                        "rest_time_automation.open_duty_base_table") as opening, patch.object(
+                        browser,"sync_attendance") as sync:
+                    if case=="denied":
+                        sync.side_effect=browser.BaseReadError("permission")
+                    error={"denied":"permission","missing":"permission","mismatch":"identity",
+                           "wrong_id":"identity"}.get(case,"pairs_25_1_0_31_31_0")
+                    with self.assertRaisesRegex(ValueError,"^"+error+"$"):
+                        browser.collect(115,12,("demo","test"),None,lambda _:None,lambda:False,
+                                        selected={"甲"},include_stats=True,sync_leader=sync_leader)
+                    if case in ("member","officer"):
+                        self.assertIs(opening.call_args.args[0],person)
+                        self.assertEqual(person.execute_script.call_args_list[0].args,(browser.BASE_ROWS_SCRIPT,"甲"))
+                    else:
+                        person.execute_script.assert_not_called()
+                    if case in ("member","officer","denied"):
+                        sync.assert_called_once()
+                        self.assertIs(sync.call_args.args[0],person if case=="officer" else officer)
+                    else:
+                        sync.assert_not_called()
+                    officer.execute_script.assert_not_called()
+                    if case in ("member","denied","mismatch"):
+                        officer.quit.assert_called_once()
+                    if case in ("member","officer","denied","mismatch"):
+                        person.quit.assert_called_once()
+
     def test_person_duty_base_diagnostics(self):
         from unittest.mock import Mock, patch
         from app_core.overtime_browser import collect, BaseReadError
@@ -1893,14 +2025,18 @@ query_main(sys.argv[3])
         with patch("app_core.overtime_browser.background_driver",return_value=driver), patch(
                 "duty_rehearsal.login"), patch("rest_time_automation.current_login_name",return_value="甲"), patch(
                 "rest_time_automation.current_page_text",return_value="目前編輯月份為: 115年12月"), patch(
-                "rest_time_automation.open_duty_base_table") as opening:
+                "rest_time_automation.open_duty_base_table") as opening, patch(
+                "app_core.overtime_browser.sync_attendance") as sync:
             def read():
-                collect(115,12,("demo","test"),None,lambda _:None,lambda:False,selected={"甲"},include_stats=True)
+                collect(115,12,("demo","test"),None,lambda _:None,lambda:False,selected={"甲"},
+                        include_stats=True,sync_leader=("甲",("demo","test")))
             with self.assertRaisesRegex(BaseReadError,"pairs_25_1_0_31_31_0"):
                 read()
+            sync.assert_called_once()
             opening.side_effect = RuntimeError("secret")
             with self.assertRaisesRegex(BaseReadError,"^open$"):
                 read()
+            sync.assert_called_once()
 
     def test_person_duty_stops_before_reading_another_account(self):
         from unittest.mock import Mock,patch
@@ -1910,7 +2046,8 @@ query_main(sys.argv[3])
                 patch("duty_rehearsal.login"), patch("rest_time_automation.current_login_name",return_value="乙"), \
                 patch("rest_time_automation.open_duty_base_table") as read:
             with self.assertRaisesRegex(ValueError,"identity"):
-                collect(115,12,("demo","test"),None,lambda _:None,lambda:False,selected={"甲"},include_stats=True)
+                collect(115,12,("demo","test"),None,lambda _:None,lambda:False,selected={"甲"},
+                        include_stats=True,sync_leader=("甲",("demo","test")))
             read.assert_not_called()
             driver.quit.assert_called_once()
 
@@ -1944,6 +2081,7 @@ query_main(sys.argv[3])
         self.assertFalse(sent[0]["daily"])
         self.assertFalse(sent[1]["team"])
         self.assertTrue(sent[1]["daily"])
+        self.assertTrue(sent[1]["attendanceSync"] and sent[2]["attendanceSync"])
         self.assertTrue(sent[2]["team"] and sent[2]["teamWriter"] and sent[2]["directReview"])
         self.assertTrue(sent[2]["cleanup"])
         self.assertTrue(sent[2]["daily"])
