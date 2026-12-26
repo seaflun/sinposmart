@@ -31,6 +31,38 @@ class TestTeam(unittest.TestCase):
         changes,_=team.revision_items(plan,pair,baseline,116,1,[7],today=20270105)
         self.assertEqual([c.day for c in changes],[5,8])
 
+    def test_future_swap_candidates(self):
+        def preview(top,target,*,kind="隊員",role="隊員",lower="",blocked=(),previous=None,
+                    flag=True,today=20270102,rests=None):
+            if rests is None:
+                rests=[] if target else [team.provisional(116,kind,3)]
+            plan=(1,"甲",kind,{3:target},{3:rests})
+            pair=(role,["","",top],["","",lower])
+            return team.revision_items(plan,pair,previous or {},116,1,blocked,flag,today=today)
+        for kind,role,code,slots in (("隊員","隊員","休2",(8,9)),("幹部","小隊長","休4",(8,9,10,11))):
+            for top,target in (("○",""),(code,"○")):
+                with self.subTest(kind=kind,top=top):
+                    changes,blocked=preview(top,target,kind=kind,role=role)
+                    self.assertFalse(blocked)
+                    c,=changes
+                    self.assertTrue(c.future_swap)
+                    self.assertEqual((c.before,c.hours),(slots,()) if target else ((),slots))
+                    self.assertIn("未來調假",c.label())
+                    self.assertNotIn("原排",c.label())
+        for kwargs in (dict(flag=False),dict(flag=1),dict(today=20270103),dict(today=20270104),
+                       dict(blocked=[3]),dict(lower="停1"),dict(role="分隊長"),
+                       dict(previous={"3":["△","△",[]]}),dict(previous={"3":[]}),
+                       dict(rests=[rt.build_entry(3,10,12,31)]),dict(rests=[])):
+            with self.subTest(kwargs=kwargs):
+                self.assertFalse(preview("○","",**kwargs)[0])
+        for top,target in (("△",""),("連△",""),("○","△"),("休4","○"),("","○"),("休2","⊙"),
+                           ("休2","連○"),("○","連○"),("⊙",""),("休2","△"),("○停1","")):
+            with self.subTest(top=top,target=target):
+                self.assertFalse(preview(top,target)[0])
+        regular,_=preview("○","",previous={"3":["○","○",[]]})
+        self.assertFalse(regular[0].future_swap)
+        self.assertIn("原排",regular[0].label())
+
     def test_office_initial(self):
         rule=dict(month="116-01",red=[1,2,3,9,10,16,17,23,24,30,31],minimum=7)
         symbols=dict.fromkeys(range(1,32),"")
@@ -75,6 +107,23 @@ class TestTeam(unittest.TestCase):
         self.assertEqual(team.office_initial(jan,116,1,dict(rule,previous=["休2"]*31)),jan)
         self.assertEqual(team.office_initial(jan,116,1,dict(rule,previous=past[:-1]+["休4"])),jan)
         self.assertEqual(team.office_initial(jan,116,1,dict(month="116-01",red=[1,2,3])),jan)
+
+    def test_office_following_not_scheduled(self):
+        symbols=dict.fromkeys(range(1,32),"")
+        symbols[31]="△"
+        def preview(following):
+            rule=dict(month="116-01",red=[25,30,31],following=following)
+            pending=set()
+            return team.office_initial(symbols,116,1,rule,pending=pending),pending
+        for following in (None,[],[""]*28,[" 　"]*28):
+            self.assertEqual(preview(following),(symbols,set()))
+        for following in ([""]+["休2"]*27,["月補"]+[""]*27,["△"]*2+[""]*26):
+            self.assertEqual(preview(following),(symbols,{31}))
+        symbols.update(dict.fromkeys(range(25,32),"△"))
+        planned,pending=preview(None)
+        self.assertFalse(pending)
+        self.assertEqual(planned[31],"連○")
+        self.assertEqual(planned[29],"連△")
 
     def test_office_pending_edges(self):
         jan=dict.fromkeys(range(1,32),"")
@@ -264,10 +313,10 @@ class TestTeam(unittest.TestCase):
             task["officeRule"]=dict(month="116-01",red=[1,2,3],adjacent={"乙":{"previous":["△"]*31}})
             preview=run("preview")
             self.assertIn("跨月",preview["text"])
-            self.assertEqual([r[2] for r in preview["auditCells"]],list(range(5,31)))
+            self.assertEqual([r[2] for r in preview["auditCells"]],list(range(5,32)))
             task["officeRule"]["adjacent"]["甲"]={"previous":["休2"]*28+["△"]*3}
             preview=run("preview")
-            self.assertEqual([r[2] for r in preview["auditCells"]],list(range(1,31)))
+            self.assertEqual([r[2] for r in preview["auditCells"]],list(range(1,32)))
             self.assertEqual([r[3] for r in preview["auditTargets"][:4]],["連○","連○","連○","連△"])
             task["officeRule"]["adjacent"]["甲"]["previous"][-1]="休2"
             run("confirm")
@@ -685,7 +734,7 @@ class TestTeam(unittest.TestCase):
         for d in range(1,32):
             sheet.cell(5+d,3).value = d
         sheet["E32"] = "休"
-        for case in ("swap","revision","only26","only27","stale","conflict","excel","lost","wrong","other"):
+        for case in ("swap","revision","future_swap","only26","only27","stale","conflict","excel","lost","wrong","other"):
             with self.subTest(case=case), TemporaryDirectory() as tmp, ExitStack() as stack:
                 sheet["E32"] = None if case=="stale" else "休"
                 buf = BytesIO()
@@ -744,6 +793,51 @@ class TestTeam(unittest.TestCase):
                 save = stub(rt,"click_person_row_save")
                 stub(rt,"fill_and_insert_entry",side_effect=insert)
                 verified = []
+                if case=="future_swap":
+                    from qt_app import overtime_dialog as q
+                    stub(q,"__file__",new=str(Path(tmp)/"worker/qt_app/mod.py"))
+                    table=[["115年12月份"],["","","28"],["日","星期","甲"]]+[
+                        [str(i),"五","休" if i==27 else ""] for i in range(1,32)]
+                    stub(q,"current_sheet",return_value=table)
+                    original=team.revision_items
+                    stub(team,"revision_items",side_effect=lambda *a:original(*a,today=20261201))
+                    task=dict(job="future-test",mode="revision",smart=True,month="115-12",leader="乙",
+                              lease="test",nasBook=False,revisionBook="",baseline={},officeRule={})
+                    def send_task(selected=None):
+                        send=Mock(return_value={"revisionBook":""})
+                        q.run_web_team(send,dict(task,action="confirm" if selected else "preview",selected=selected),
+                                       {"乙":("fake","fake")},lambda:False)
+                        return send.call_args.args[0]
+                    self.assertFalse(send_task()["ready"])
+                    task["officeRule"]["allowFutureSwap"]=True
+                    def choices():
+                        preview=send_task()
+                        self.assertTrue(preview["ready"],preview["text"])
+                        self.assertNotIn("不能覆寫",preview["text"])
+                        return {v["day"]:k for k,v in preview["smartRows"].items() if v["futureSwap"]}
+                    picked=choices()
+                    self.assertEqual(set(picked),{26,27})
+                    rests[27]=rt.build_entry(27,10,12,31)
+                    send_task([picked[27]])
+                    self.assertEqual(set(choices()),{26})
+                    rests[27]=rt.build_entry(27,8,10,31)
+                    picked=choices()
+                    task["officeRule"]["allowFutureSwap"]=False
+                    send_task([picked[27]])
+                    self.assertEqual(writes,[])
+                    task["officeRule"]["allowFutureSwap"]=True
+                    picked=choices()
+                    result=send_task([picked[26]])
+                    self.assertEqual(result.get("confirmedDays"),[["甲",26,[8,9]]],result["text"])
+                    self.assertEqual((cells[26],cells[27]),("休2","休2"))
+                    count=len(writes)
+                    send_task([picked[27]])
+                    self.assertEqual(len(writes),count)
+                    result=send_task([choices()[27]])
+                    self.assertEqual(result.get("confirmedDays"),[["甲",27,[]]],result["text"])
+                    self.assertEqual((cells[20],cells[26],cells[27]),("休2","休2","○"))
+                    self.assertEqual(save.call_count,2)
+                    continue
                 if case=="revision":
                     original=team.revision_items
                     stub(team,"revision_items",side_effect=lambda *a:original(*a,today=20261201))

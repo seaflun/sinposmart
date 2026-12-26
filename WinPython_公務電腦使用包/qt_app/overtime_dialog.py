@@ -860,6 +860,8 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
         year, month = map(int, task["month"].split("-"))
         sheet_mode = task["mode"]=="sheetInitial" or (revision and not task["nasBook"])
         if revision:
+            if (task.get("officeRule") or {}).get("allowFutureSwap") is True and task.get("smart") is not True:
+                raise ValueError("invalid")
             if bool(task["nasBook"])!=bool(task["revisionBook"]):
                 raise ValueError("book")
             extra["source"] = "GSheet" if sheet_mode else "Excel"
@@ -971,7 +973,8 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                     changes = {secrets.token_hex(16):(person,c) for person,items in changes.items() for c in items}
                     if revision and task.get("smart"):
                         extra.update(smartDigest="" if sheet_mode else digest.hex(),smartBlocked=notes,smartObserved=observed,
-                                     smartRows={token:dict(no=no,name=name,day=c.day,top=c.top,target=c.symbol,before=list(c.before),hours=list(c.hours))
+                                     smartRows={token:dict(no=no,name=name,day=c.day,top=c.top,target=c.symbol,
+                                                           before=list(c.before),hours=list(c.hours),futureSwap=c.future_swap)
                                                 for token,((no,name),c) in changes.items()})
                     extra["choices"] = {token:f"{no} 番 {name}　{c.label()}"
                                         for token,((no,name),c) in changes.items()}
@@ -1427,7 +1430,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.26.2248"
+WORKER_VERSION = "2026.12.26.2326"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

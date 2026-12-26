@@ -16,6 +16,9 @@ from duty_rehearsal import login
 
 def office_edge(values, expected, reverse):
     """Read only contiguous leave at the neighbouring edge of the duty first row."""
+    if not reverse and (values is None or
+                        isinstance(values,list) and all(isinstance(v,str) and not v.strip() for v in values)):
+        return [],False
     if not isinstance(values,list) or len(values)!=expected:
         return [],True
     result = []
@@ -658,16 +661,20 @@ class Revision:
     hours: tuple
     role: str
     original: str
+    future_swap: bool = False
 
     def label(self):
         def span(hours):
             return f"休息 {hours[0]%24:02d}–{(hours[-1]+1)%24:02d}"
         before = span(self.before) if self.before else self.top
+        if self.future_swap:
+            after = self.symbol or "上班，"+span(self.hours)
+            return f"{self.day:02d}日　{before} → {after}（未來調假）"
         after = self.symbol or "上班，恢復"+span(self.hours)
         return f"{self.day:02d}日　{before} → {after}（原排 {self.original or '上班'}）"
 
 
-def revision_items(plan,pair,baseline,year,month,protected,*,today=None):
+def revision_items(plan,pair,baseline,year,month,protected,allow_future_swap=False,*,today=None):
     from datetime import datetime,timedelta,timezone
     if today is None:
         today = int(datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d"))
@@ -685,11 +692,23 @@ def revision_items(plan,pair,baseline,year,month,protected,*,today=None):
         proof = baseline.get(str(d))
         slots = rest_slots(by_day.get(d,[]))
         reason = ""
-        if (year+1911)*10000+month*100+d<today:
+        date = (year+1911)*10000+month*100+d
+        if date<today:
             reason = "已過日期"
         elif lower[d-1].strip() or d in protected:
             reason = "差勤、停休或人工異動"
         elif not proof:
+            # A legacy month has no proof of ownership. Never infer an exception for
+            # a stale snapshot, an ordinary leave, or a different shift/time.
+            if allow_future_swap is True and date>today and str(d) not in baseline:
+                entry = provisional(year,kind,d)
+                hours = tuple(rest_slots([entry]))
+                if actual=="○" and target=="" and by_day.get(d)==[entry]:
+                    choices.append(Revision(d,actual,target,(),hours,role,"",future_swap=True))
+                    continue
+                if actual==f"休{entry.hours}" and target=="○" and not by_day.get(d):
+                    choices.append(Revision(d,actual,target,hours,(),role,"",future_swap=True))
+                    continue
             reason = "無已驗證預排快照"
         elif proof[1]!=actual:
             reason = "勤務與上次回查不同，可能已人工修改"
@@ -867,6 +886,7 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 plans.append((no,name,kind,symbols,rests))
         original_plans = plans
         pending_days = {}
+        allow_future_swap = revision and (office_rule or {}).get("allowFutureSwap") is True
         if correction is False or revision:
             initial = []
             for no,name,kind,symbols,rests in plans:
@@ -913,7 +933,7 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 candidates = {d:s for d,s in symbols.items() if d not in pending_days.get(name,())}
                 review_plan = (no,name,plan[2],candidates,plan[4])
                 options,blocked = revision_items(review_plan,pair,(baseline or {}).get(name,{}),year,month,
-                                                 (protected or {}).get(name,[]))
+                                                 (protected or {}).get(name,[]),allow_future_swap)
                 if options:
                     records = popup(driver,name,year,month)
                     raw = table_rows(driver)
@@ -1048,7 +1068,8 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
         if revision and approved is None:
             heading = f"預排異動 {len(preview)} 人，共 {sum(map(len,preview.values()))} 筆可選"
             if not baseline:
-                lines.insert(0,"沒有已驗證的預排快照，僅列出差異，不能覆寫既有勤務。")
+                lines.insert(0,"無預排快照，只能勾選已核對的未來輪休與上班互換。" if allow_future_swap else
+                             "沒有已驗證的預排快照，僅列出差異，不能覆寫既有勤務。")
         if readback is not None and approved is None:
             readback["checkedPeople"] = checked_people
         if readback is not None and approved and (completed or revision):
