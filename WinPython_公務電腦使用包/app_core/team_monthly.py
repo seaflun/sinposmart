@@ -14,7 +14,25 @@ from app_core.overtime_browser import background_driver, excel_rotation, revisio
 from duty_rehearsal import login
 
 
-def office_initial(symbols, year, month, rule):
+def office_edge(values, expected, reverse):
+    """Read only contiguous leave at the neighbouring edge of the duty first row."""
+    if not isinstance(values,list) or len(values)!=expected:
+        return [],True
+    result = []
+    uncertain = False
+    for raw in reversed(values) if reverse else values:
+        value = compact(raw).replace("請","△") if isinstance(raw,str) else ""
+        if value not in ("△","○","連△","連○"):
+            if not re.fullmatch(r"(休\d+)+",value):
+                uncertain = True
+            break
+        # A converted red day can conceal the original leave endpoint.
+        uncertain = value=="連○"
+        result.append(value.removeprefix("連"))
+    return result[::-1] if reverse else result,uncertain
+
+
+def office_initial(symbols, year, month, rule, *, pending=None):
     """Use leave endpoints only. Never infer a different type of leave from a mixed run."""
     days = calendar.monthrange(year+1911,month)[1]
     result = symbols.copy()
@@ -22,24 +40,49 @@ def office_initial(symbols, year, month, rule):
     minimum = rule.get("minimum",7)
     if type(minimum)!=int or not 1<=minimum<=31:
         raise ValueError("內勤連假門檻待核")
-    start = 1
-    for end in range(1,days+2):
-        if symbols.get(end):
+    codes = symbols.copy()
+    left = right = False
+    if "previous" in rule or "following" in rule:
+        prev_days = calendar.monthrange(year+1911-(month==1),month-1 or 12)[1]
+        next_days = calendar.monthrange(year+1911+(month==12),month%12+1)[1]
+        previous,left = office_edge(rule.get("previous"),prev_days,True)
+        following,right = office_edge(rule.get("following"),next_days,False)
+        codes.update(enumerate(previous,1-len(previous)))
+        codes.update(enumerate(following,days+1))
+    start = min(1,min(codes,default=1))
+    last = max(days,max(codes,default=days))
+    for end in range(start,last+2):
+        if codes.get(end):
             continue
-        anchors = [day for day in range(start,end) if symbols[day] not in ("○","⊙","消")]
-        start = end+1
-        if not anchors or anchors[-1]-anchors[0]+1<minimum:
+        begin,start = start,end+1
+        if end<=1 or begin>days:
             continue
-        span = range(anchors[0],anchors[-1]+1)
-        if not any(symbols[d]=="△" for d in span):
+        anchors = [day for day in range(begin,end) if codes[day] not in ("○","⊙","消")]
+        if not anchors:
             continue
-        if any(symbols[d] not in ("△","○") for d in span):
+        first,finish = anchors[0],anchors[-1]
+        enough = finish-first+1>=minimum
+        unsure = set()
+        if left and begin<=1 and begin==min(codes):
+            unsure.update(range(1,min(days+1,first if enough else finish+1)))
+        if right and end==last+1:
+            unsure.update(range(max(1,finish+1 if enough else first),days+1))
+        if unsure:
+            if pending is None:
+                raise ValueError("跨月內勤連假待核")
+            pending.update(unsure)
+        if not enough:
+            continue
+        span = range(first,finish+1)
+        if not any(codes[d]=="△" for d in span):
+            continue
+        if any(codes[d] not in ("△","○") for d in span):
             raise ValueError("內勤連假含其他假別，請人工核對")
         red = rule.get("red")
         if (rule.get("month")!=f"{year}-{month:02d}" or not isinstance(red,list) or not red
                 or not all(type(d)==int and 1<=d<=days for d in red) or len(set(red))!=len(red)):
             raise ValueError("內勤連假缺有效辦公日曆")
-        for day in span:
+        for day in range(max(1,first),min(days,finish)+1):
             result[day] = "連○" if day in red else "連△"
     return result
 
@@ -157,6 +200,9 @@ class Change:
     top: str
     lower: str
 
+    def target_hours(self):
+        return rest_slots(self.entries)
+
     def label(self):
         def span(e):
             return (("翌日 " if e.start_day!=e.duty_day else "") + f"{e.start_hour:02}–" +
@@ -248,7 +294,7 @@ def compare(plan, pair, actual, saved, correction, protected=(), *, review=()):
     changes, conflicts = [], []
     for d, symbol in symbols.items():
         top, lower = compact(pair[1][d-1]), compact(pair[2][d-1])
-        if correction and symbol:
+        if (correction and symbol) or (correction is False and d in protected):
             continue
         entries = tuple(rests.get(d, ()))
         prior = tuple(r.key for r in actual if r.entry.duty_day == d)
@@ -796,6 +842,7 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
     driver = None
     preview = {}
     completed = 0
+    checked_people = 0
     try:
         db.execute("CREATE TABLE IF NOT EXISTS provisional(id TEXT PRIMARY KEY,hours INTEGER)")
         check()
@@ -819,16 +866,28 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 rests = {d:[provisional(year,kind,d)] for d,symbol in symbols.items() if not symbol}
                 plans.append((no,name,kind,symbols,rests))
         original_plans = plans
+        pending_days = {}
         if correction is False or revision:
             initial = []
             for no,name,kind,symbols,rests in plans:
                 try:
-                    planned = office_initial(symbols,year,month,office_rule)
+                    rule = office_rule or {}
+                    if "adjacent" in rule:
+                        edges = rule["adjacent"].get(name,{})
+                        rule = dict(rule,previous=edges.get("previous"),following=edges.get("following"))
+                    pending = set()
+                    planned = office_initial(symbols,year,month,rule,pending=pending)
                 except ValueError as exc:
                     if smart_notes is not None:
                         smart_notes.append(dict(name=name,day=0,reason=str(exc)))
                     lines.append(f"{no} 番 {name}　{exc}，該員跳過")
                     continue
+                if pending:
+                    pending_days[name] = pending
+                    dates = "、".join(map(str,sorted(pending)))
+                    lines.append(f"{no} 番 {name}　{dates} 日 跨月內勤連假待核，略過這些日期")
+                    if smart_notes is not None:
+                        smart_notes.extend(dict(name=name,day=d,reason="跨月內勤連假待核") for d in sorted(pending))
                 initial.append((no,name,kind,planned,rests))
             plans = initial
         if approved is not None and not set(approved).issubset({(p[0], p[1]) for p in plans}):
@@ -843,12 +902,17 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 rt.select_base_month(driver, year, month, acknowledge_alerts=True)
                 pairs = page_rows(driver, year, month)
             pair = pairs.get(name)
+            if approved is None and pair and (pair[0] in ("分隊長","副分隊長","小隊長","副小隊長")
+                                              if plan[2]=="幹部" else pair[0]=="隊員"):
+                checked_people += 1
             if revision:
                 from app_core.overtime_browser import table_rows
                 if smart_observed is not None and pair and (pair[0]=="隊員")==(plan[2]!="幹部"):
                     smart_observed[name]=[no,pair[0],list(pair[1]),list(pair[2]),
                                           [symbols[d] for d in range(1,len(symbols)+1)]]
-                options,blocked = revision_items(plan,pair,(baseline or {}).get(name,{}),year,month,
+                candidates = {d:s for d,s in symbols.items() if d not in pending_days.get(name,())}
+                review_plan = (no,name,plan[2],candidates,plan[4])
+                options,blocked = revision_items(review_plan,pair,(baseline or {}).get(name,{}),year,month,
                                                  (protected or {}).get(name,[]))
                 if options:
                     records = popup(driver,name,year,month)
@@ -917,7 +981,7 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 rows = popup(driver, name, year, month)
                 rt.close_current_popup(driver, main)
             saved = saved_entries(db, year, month, name, len(symbols))
-            blocked = (protected or {}).get(name,[])
+            blocked = pending_days.get(name,()) if correction is False else (protected or {}).get(name,[])
             reviewed=approved[no,name] if correction=="rest" and approved is not None else ()
             changes, line = compare(plan, pair, rows, saved, correction, blocked, review=reviewed)
             if correction is False:
@@ -985,21 +1049,31 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
             heading = f"預排異動 {len(preview)} 人，共 {sum(map(len,preview.values()))} 筆可選"
             if not baseline:
                 lines.insert(0,"沒有已驗證的預排快照，僅列出差異，不能覆寫既有勤務。")
+        if readback is not None and approved is None:
+            readback["checkedPeople"] = checked_people
         if readback is not None and approved and (completed or revision):
             try:
                 check()
                 status("重新讀取勤務基準表第一列…")
                 rt.select_base_month(driver, year, month, acknowledge_alerts=True)
                 pairs = page_rows(driver, year, month)
-                first = [[no,name,list(pairs[name][1])] for no,name,*_ in original_plans]
-                reference = [[no,name,[symbols[i] for i in range(1,len(top)+1)]]
-                             for (_,_,_,symbols,_),(_,_,top) in zip(original_plans,first)]
+                # The roster includes skipped members. Only a uniquely matched duty row is observed.
+                roster = path if from_sheet else [(no,name,symbols) for no,name,_,symbols,_ in original_plans]
+                reference = [[no,name,[symbols[i] for i in range(1,len(symbols)+1)]]
+                             for no,name,symbols in roster]
+                first = []
+                for no,name,kind,_,_ in original_plans:
+                    pair = pairs.get(name)
+                    if pair and (pair[0] in ("分隊長","副分隊長","小隊長","副小隊長")
+                                 if kind=="幹部" else pair[0]=="隊員"):
+                        first.append([no,name,list(pair[1])])
                 observed = {name:top for _,name,top in first}
                 targets = {name:symbols for _,name,_,symbols,_ in plans}
-                if any(observed[name][day-1]!=(targets[name][day] or f"休{len(hours)}")
-                       for name,day,hours in confirmed_days):
-                    raise ValueError("回查與預排不符")
-                readback.update(firstRows=first,reference=reference,confirmedDays=confirmed_days)
+                verified_days = [[name,day,hours] for name,day,hours in confirmed_days if name in observed
+                                 and observed[name][day-1]==(targets[name][day] or f"休{len(hours)}")]
+                if len(verified_days)!=len(confirmed_days):
+                    lines.append("部分日期回讀未確認，請使用查詢勤務系統，勿重送。")
+                readback.update(firstRows=first,reference=reference,confirmedDays=verified_days)
             except Exception:
                 lines.append("第一列回讀未確認，請使用查詢勤務系統，勿重送。")
         return preview, "\n".join([heading, *lines])

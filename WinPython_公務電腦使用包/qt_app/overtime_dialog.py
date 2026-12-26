@@ -803,6 +803,9 @@ def run_smart(send,task,auth,cancelled,workbook,directory):
     except Exception:
         summaries.append("來源、身分或回查範圍未確認，後續校正已停止。請先核對，勿重送。")
     result["text"]="\n".join(summaries)
+    count=len(task["selected"])+sum(len(items) for items in task["batches"].values())
+    result["outcome"]=("verified" if count and len(result["verified"])==count else
+                       "partial" if result["verified"] else "failed")
     send(result)
 
 
@@ -841,9 +844,11 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
 
     ready = False
     extra = {}
+    outcome = "failed"
     try:
         direct = task["mode"] in ("rest","rotation","schedule")
-        if task["mode"]=="schedule" and (task["action"]!="confirm" or not task.get("_staff")
+        board = task["mode"]=="schedule" or (revision and bool(task.get("review")))
+        if board and (task["action"]!="confirm" or not task.get("_staff")
                 or any(not i.get("personId") or task["_staff"].get(i["name"])!=i["personId"] for i in task["review"])):
             raise ValueError("identity")
         if direct:
@@ -878,7 +883,7 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
         if direct and any(i.get("settled") or i.get("byName") for i in task["review"]):
             if task["mode"]!="rest" or not task.get("restSheet") or "_staff" not in task:
                 raise ValueError("identity")
-        if direct and (task.get("restSheet") or any(i.get("changes") for i in task["review"])):
+        if (direct or board) and (task.get("restSheet") or any(i.get("changes") for i in task["review"])):
             from app_core.overtime_browser import read_changes, read_schedule
             progress("重新核對休息異動表")
             days = calendar.monthrange(year+1911,month)[1]
@@ -889,7 +894,7 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
             read_changes(task["restSheet"],list(members.values()),year,month,task.get("restEdges"),task.get("rule"))
             for item in task["review"]:
                 p = members[item["name"]]
-                if task["mode"]=="schedule" and any(item["day"] in (r[0],r[3]) for r in p.rest_sheet):
+                if board and any(item["day"] in (r[0],r[3]) for r in p.rest_sheet):
                     raise ValueError("restSheet")
                 if p.warnings or [r for r in p.rest_changes if r[0]==item["day"]]!=item.get("changes",[]):
                     raise ValueError("restSheet")
@@ -953,7 +958,7 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                                          **({"office_rule":task["officeRule"]} if "officeRule" in task else {}),
                                          **({"smart_notes":notes,"smart_observed":observed} if revision and task.get("smart") and preview else {}),
                                          **({"baseline":task["baseline"],"check_source":check_source} if revision else {}),
-                                         **({"readback":extra} if not preview and task["mode"] in ("initial","sheetInitial","revision") else {}),
+                                         **({"readback":extra} if task["mode"] in ("initial","sheetInitial","revision") else {}),
                                          **({"check_duty":task["_check_duty"]} if "_check_duty" in task else {}),
                                          **({"protected":task["protected"]}
                                          if "protected" in task else {}))
@@ -971,21 +976,37 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                     extra["choices"] = {token:f"{no} 番 {name}　{c.label()}"
                                         for token,((no,name),c) in changes.items()}
             if preview and changes and task["mode"] in ("initial","sheetInitial","correct"):
+                if task["mode"] in ("initial","sheetInitial"):
+                    extra["auditTargets"]=[
+                        [no,name,c.day,c.symbol,c.target_hours()] for (no,name),days in changes.items() for c in days]
                 extra["auditCells"]=[
                     [no,name,c.day,c.top,c.lower,c.label()] for (no,name),days in changes.items() for c in days]
-            if preview and changes and not cancelled():
-                _team_cache[key] = (time.monotonic(), changes, digest)
-                ready = True
+            if preview:
+                check()
+                if changes:
+                    _team_cache[key] = (time.monotonic(), changes, digest)
+                    ready = True
+                    outcome = "ready"
+                elif extra.get("checkedPeople"):
+                    outcome = "unchanged"
+            else:
+                count=len(task["review"]) if direct else sum(len(days) for days in approved.values()) if isinstance(approved,dict) else 0
+                receipts=extra.get("confirmedDays",extra.get("verified",[]))
+                if receipts:
+                    outcome="verified" if len(receipts)==count else "partial"
     except Exception as exc:
+        if not preview and (extra.get("verified") or extra.get("confirmedDays")):
+            outcome = "partial"
         text = (f"{stage} · 休息明細格式無法確認，本筆未執行。請回查先前項目。" if
                 str(exc)=="網站休息時間清單格式無法確認，已停止變更。" and stage.endswith("日輪休明細") else
+                "身分無法核對，未登打。" if str(exc)=="identity" and stage=="讀取勤務表" else
                 "休息異動表已變更或讀取失敗，未登打。請更新全隊查核後重新預覽。" if stage=="重新核對休息異動表" and str(exc)!="book" else
                 "GSheet 名冊或班表已變動，未登打，請重新預覽。" if str(exc)=="sheet_changed" else
                 "GSheet 月份、日期、姓名或假別無法核對，未登打。請檢查當月基準表。" if stage=="核對 GSheet" else
                 "NAS 勤務表讀取失敗或已變動，請重新選檔並預覽。" if str(exc) == "book" else
                 f"{stage} · {type(exc).__name__} · " + ("預覽未完成，未登打。" if preview else
                 "作業中斷。請先回查已送出的資料，勿重送。"))
-    send(dict(ticket, action="team_result", text=text, ready=ready, **extra))
+    send(dict(ticket, action="team_result", text=text, ready=ready, outcome=outcome, **extra))
 
 
 def notice_fields(text,month):
@@ -1283,7 +1304,9 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
                 extra.clear()
                 text = ("勤務基準表無法核對，請確認登入、月份及姓名。" if task["mode"]=="dutyView"
                         else "無法讀取 GSheet 輪休基準表，請稍後再試。")
-            send(dict(action="team_result",job=task["job"],lease=task["lease"],ready=False,text=text,**extra))
+            success=extra.get("firstRows" if task["mode"]=="dutyView" else "reference")
+            send(dict(action="team_result",job=task["job"],lease=task["lease"],ready=False,
+                      outcome="read" if success else "failed",text=text,**extra))
         return
     if task.get("mode") in ("sheetInitial","revision") and channel!="independent":
         return
@@ -1298,7 +1321,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
             bind_task(task,directory)
         except (ValueError,KeyError,IndexError):
             ticket = dict(job=task["job"],lease=task["lease"])
-            send(dict(ticket,action="team_result",ready=False,text="固定身分無法核對，未登打，請重查全隊。")
+            send(dict(ticket,action="team_result",ready=False,outcome="failed",text="固定身分無法核對，未登打，請重查全隊。")
                  if team else dict(ticket,action="failed",code="identity"))
             return
     if team:
@@ -1404,7 +1427,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.26.1737"
+WORKER_VERSION = "2026.12.26.2248"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
