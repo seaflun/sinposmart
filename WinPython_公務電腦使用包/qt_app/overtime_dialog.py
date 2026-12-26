@@ -1012,50 +1012,97 @@ def process_notice_ocr(send,ticket,cancelled):
         send(dict(ticket,action="ocrResult",fields=fields))
 
 
-def sheet_preview(month, roster):
+def grouped_days(cells):
+    groups = {}
+    for day,cell in enumerate(cells,1):
+        symbol = cell.strip()
+        if symbol:
+            groups.setdefault(symbol,[]).append(f"{day:02d}")
+    return "　".join(f"{key} {'、'.join(values)}" for key,values in groups.items()) or "全月空白"
+
+
+def duty_view(month, credentials, cancelled):
+    from app_core.overtime_browser import collect
+    year, number = map(int,month.split("-"))
+    people = collect(year,number,credentials,None,lambda _:None,cancelled,base_only=True)
+    if not people:
+        return "勤務基準表無法核對，未取得人員。"
+    try:
+        rows = current_sheet(year,number)
+        columns = sheet_columns(rows)
+        numbers = {name:no for _,no,name in columns}
+    except Exception:
+        numbers = {}
+    filled = sum(any(cell.strip() for cell in p.top) for p in people)
+    lines = [f"{month} 勤務基準表第一列（唯讀）｜{len(people)} 人，{filled} 人有內容，{len(people)-filled} 人全月空白。尚未比對 Excel。"]
+    for person in sorted(people,key=lambda p:numbers.get(p.name,999)):
+        no = numbers.get(person.name)
+        label = f"{no:02d} 番" if no is not None else "番號待核"
+        lines.append(f"{label} {person.name}｜"+grouped_days(person.top))
+    return "\n".join(lines)
+
+
+def current_sheet(year,number):
     import csv
     import io
     import rest_time_automation as rt
-    year, number = map(int,month.split("-"))
     rows = list(csv.reader(io.StringIO(rt.download_monthly_base_csv())))
     if rt.monthly_base_source_month(rows)!=(year,number):
-        return "GSheet 輪休基準表月份不符，請核對當月工作表。"
+        raise ValueError("月份不符")
+    return rows
+
+
+def sheet_name(name):
+    return "".join(name.replace("\u200b","").replace("\ufeff","").split())
+
+
+def sheet_columns(rows):
+    result = []
+    names, numbers = set(), set()
+    for i in range(2,len(rows[1])):
+        no = rows[1][i].strip()
+        if not no.isdigit():
+            break
+        name = sheet_name(rows[2][i]) if i<len(rows[2]) else ""
+        if not name or name.isdigit():
+            raise ValueError("姓名缺漏")
+        no = int(no)
+        if no in numbers or name in names:
+            raise ValueError("人員欄位重複")
+        result.append((i,no,name))
+        names.add(name)
+        numbers.add(no)
+    return result
+
+
+def sheet_preview(month, roster):
+    year, number = map(int,month.split("-"))
+    try:
+        rows = current_sheet(year,number)
+        columns = sheet_columns(rows)
+    except ValueError as exc:
+        if str(exc) in ("月份不符","人員欄位重複","姓名缺漏"):
+            return f"GSheet 輪休基準表{exc}，請核對當月工作表。"
+        raise
     days = calendar.monthrange(year+1911,number)[1]
     dated = [row for row in rows[3:] if row and row[0].strip().isdigit()]
     if [int(row[0]) for row in dated]!=list(range(1,days+1)):
         return "GSheet 日期不完整或順序異常，請檢查當月基準表。"
     lines = [f"{month} GSheet 輪休基準表（唯讀）｜空白格未列出，不代表已確認上班。"]
-    def normalize(name):
-        return "".join(name.replace("\u200b","").replace("\ufeff","").split())
     prior = {}
     for name,no in roster:
-        prior.setdefault(normalize(name),[]).append(str(no))
-    names, numbers = set(), set()
-    for i in range(2,len(rows[1])):
-        no = rows[1][i].strip()
-        if not no.isdigit():
-            break  # The summary columns also contain numbers.
-        name = normalize(rows[2][i]) if i<len(rows[2]) else ""
-        if not name or name.isdigit():
-            return "GSheet 姓名缺漏，請核對名冊。"
-        no = int(no)
-        if no in numbers or name in names or any(len(row)<=i for row in dated):
-            return "GSheet 人員欄位重複或不完整，請核對名冊。"
-        names.add(name)
-        numbers.add(no)
-        groups = {}
-        for day,row in enumerate(dated,1):
-            symbol = row[i].strip()
-            if symbol:
-                groups.setdefault(symbol,[]).append(f"{day:02d}")
-        detail = "　".join(f"{key} {'、'.join(values)}" for key,values in groups.items())
+        prior.setdefault(sheet_name(name),[]).append(str(no))
+    for i,no,name in columns:
+        if any(len(row)<=i for row in dated):
+            return "GSheet 人員欄位不完整，請核對名冊。"
+        detail = grouped_days(row[i] for row in dated)
         matches = prior.get(name,[])
         note = "（姓名待核）"
         if len(matches)==1 and matches[0].isdigit():
             old = int(matches[0])
             note = "" if old==no else f"（上月 {old:02d} 番）"
-        lines.append(f"{no:02d} 番 {name}{note}｜"+(detail or "全月空白"))
-    return "\n".join(lines) if names else "GSheet 未找到番號及姓名，請核對名冊。"
+        lines.append(f"{no:02d} 番 {name}{note}｜"+detail)
+    return "\n".join(lines) if columns else "GSheet 未找到番號及姓名，請核對名冊。"
 
 
 def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directory=None):
@@ -1068,7 +1115,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
         if directory is None and root:
             directory = staff_directory(root)
         claim.update(pid=os.getpid(), version=WORKER_VERSION, teamWriter=True, noticeOcr=True, noticeSearch=True,
-                     team=True, directReview=True, cleanup=True, scheduleReview=True, excelOnly=True, sheetPreview=True)
+                     team=True, directReview=True, cleanup=True, scheduleReview=True, excelOnly=True, sheetPreview=True, dutyView=True)
     if directory is not None:
         directory = dict(directory)
         claim["staffSupport"] = True
@@ -1086,12 +1133,16 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
     task = reply.get("task")
     if not task:
         return
-    if task.get("mode")=="sheet":
+    if task.get("mode") in ("sheet","dutyView"):
         if channel=="independent" and task["action"]=="preview" and task.get("leader") in auth and not cancelled():
             try:
-                text = sheet_preview(task["month"],task.get("sheetRoster",[]))
+                if task["mode"]=="dutyView":
+                    text = duty_view(task["month"],auth[task["leader"]],cancelled)
+                else:
+                    text = sheet_preview(task["month"],task.get("sheetRoster",[]))
             except Exception:
-                text = "無法讀取 GSheet 輪休基準表，請稍後再試。"
+                text = ("勤務基準表無法核對，請確認登入、月份及姓名。" if task["mode"]=="dutyView"
+                        else "無法讀取 GSheet 輪休基準表，請稍後再試。")
             send(dict(action="team_result",job=task["job"],lease=task["lease"],ready=False,text=text))
         return
     team = task["action"] in ("preview","confirm")
@@ -1209,7 +1260,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.26.0939"
+WORKER_VERSION = "2026.12.26.0948"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

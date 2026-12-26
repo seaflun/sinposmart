@@ -692,7 +692,7 @@ def base_failure(driver, selected, stage):
     return BaseReadError(stage)
 
 
-def collect(year, month, credentials, path, progress, cancelled, selected=None, *, include_stats=False, sync=None):
+def collect(year, month, credentials, path, progress, cancelled, selected=None, *, include_stats=False, sync=None, base_only=False):
     import rest_time_automation as rt
     from duty_rehearsal import login
     progress("啟動背景瀏覽器")
@@ -731,6 +731,8 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None, 
             rows = driver.execute_script(BASE_ROWS_SCRIPT,target)
             stage = "pairs"
             people = parse_base(rows, days)
+            if base_only:
+                return people
             if selected is not None:
                 people = [p for p in people if p.name in selected]
                 if len(people)!=len(selected):

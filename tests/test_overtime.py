@@ -7,6 +7,36 @@ from app_core.overtime import audit, defaults, Person, classify
 
 
 class TestOvertime(unittest.TestCase):
+    def test_duty_view_without_excel(self):
+        from unittest.mock import Mock,patch
+        from qt_app import overtime_dialog as q
+        from app_core import overtime_browser as app
+        task=dict(job="a",lease="b",mode="dutyView",leader="甲",month="116-01",action="preview")
+        driver=Mock()
+        driver.execute_script.return_value=[
+            (["新坡分隊","職員","乙","1","0"],["","休2"]+[""]*29),([],["停1"]+[""]*30),
+            (["新坡分隊","職員","甲","0","0"],[""]*31),([],["公"]*31)]
+        def run():
+            send=Mock(side_effect=[dict(task=task),{}])
+            with patch.object(app,"background_driver",return_value=driver),patch("duty_rehearsal.login"),patch(
+                    "rest_time_automation.open_duty_base_table"),patch("rest_time_automation.current_page_text",return_value=""),patch(
+                    "rest_time_automation.extract_base_month_from_text",return_value=(116,1)),patch(
+                    "rest_time_automation.download_monthly_base_csv",return_value="116年1月份\n,,9,10\n日,星期,甲,乙\n1,五,休,休"),patch.object(
+                    app,"query_statistics") as stats,patch.object(q,"run_web_team") as write:
+                q.execute_one(send,{"甲":("demo","demo")},None,None,lambda:False,channel="independent")
+                stats.assert_not_called()
+                write.assert_not_called()
+            msg=send.call_args.args[0]
+            self.assertFalse(msg["ready"])
+            return msg["text"]
+        text=run()
+        self.assertIn("10 番 乙｜休2 02",text)
+        self.assertIn("09 番 甲｜全月空白",text)
+        self.assertNotIn("停1",text)
+        driver.quit.assert_called_once()
+        driver.execute_script.return_value*=2
+        self.assertIn("無法核對",run())
+
     def test_sheet_preview(self):
         from unittest.mock import Mock,patch
         from qt_app import overtime_dialog as q
