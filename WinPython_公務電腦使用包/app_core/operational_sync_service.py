@@ -122,6 +122,9 @@ class GuiHeartbeatReporter:
               update_request_id: str | None = None, target_version: str | None = None,
               result_code: str = "", exit_code: int | None = None,
               progress_percent: int | None = None) -> bool:
+        if self._base["component"] == "gui" and (state != "idle" or login_state != "logged_in" or update_request_id):
+            from app_core import site_observation
+            site_observation.background_cancel()
         if getattr(self._service, "heartbeat_enabled", False) is not True:
             return False
         with self._condition:
@@ -415,6 +418,13 @@ class OperationalSyncService:
                         or type(response.get("accepted")) is not bool
                         or not isinstance(response.get("received_at"), str)):
                     raise ValueError("心跳伺服器身分或確認不符。")
+            if payload["component"] == "gui":
+                from app_core import site_observation
+                site_observation.background_tick(
+                    payload["workstation"], self._heartbeat_server_id, payload["app_version"],
+                    lambda: response["accepted"] and payload["state"] == "idle"
+                    and payload["login_state"] == "logged_in" and not payload["update_request_id"],
+                    lambda item: self._heartbeat_request("/background", item))
             self._record_sync_status("heartbeat", "ok" if response["accepted"] else "failed",
                                      "值班台心跳已同步。" if response["accepted"] else "值班台心跳未被採用。")
             return response
