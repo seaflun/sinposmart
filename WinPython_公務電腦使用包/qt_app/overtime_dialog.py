@@ -378,6 +378,9 @@ def rest_sheet_only(task,old,workbook,year,month,rule,progress,cancelled):
         raise ValueError("book")
     read_changes(task["restSheet"],roster,year,month,task.get("restEdges"),rule)
     for p,source in zip(people,roster):
+        if str(p.number)!=str(source.number):
+            raise ValueError("book")
+        p.plan,p.duty_slots=source.plan,source.duty_slots
         p.rest_changes,p.rest_sheet=source.rest_changes,source.rest_sheet
         p.warnings=[w for w in p.warnings if not w.startswith("休息異動表")]+source.warnings
     return dict(month=task["month"],queried=old["queried"],rule=rule,
@@ -1473,7 +1476,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.27.0210"
+WORKER_VERSION = "2026.12.27.0935"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

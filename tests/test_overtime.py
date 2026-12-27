@@ -987,11 +987,14 @@ class TestOvertime(unittest.TestCase):
         task=dict(action="restSheet",month="115-12",nasBook=True,restSheet="x"*44,previous=dict(people=[raw],queried="old"))
         def schedule(people,*args):
             people[0]._rest_slots={1:[8,9]}
+            people[0].number="2"
+            people[0].plan={1:2}
         def read(key,people,*args):
             people[0].rest_sheet=[[1,2,"勤務",0]]
         with patch.object(q,"personal") as login,patch.object(q,"collect") as duty,                 patch("app_core.overtime_browser.read_schedule",side_effect=schedule),                 patch("app_core.overtime_browser.read_changes",side_effect=read):
             out=q.process(task,{},None,lambda *_:b"book",lambda *_:None,lambda:False)
             self.assertEqual(out["people"][0]["rest_sheet"],[[1,2,"勤務",0]])
+            self.assertEqual(out["people"][0]["plan"],{1:2})
             self.assertEqual(out["queried"],"old")
             self.assertFalse(out["people"][0]["warnings"])
             login.assert_not_called()

@@ -358,7 +358,8 @@ def calendar_change(plan,pair,rows,item):
                                                        rt.duty_relative_hour(e.start_hour)+e.hours))
     prior = tuple(r.key for r in rows if r.entry.duty_day==d)
     original = slots(plan[4].get(d,()))
-    restore = item.get("restore",False)
+    repayment = item.get("repayment",False)
+    restore = item.get("restore",False) or repayment
     if (not prior or any(not ok or e.hours!=h or h<0 for e,h,ok in prior)
             or original!=item["original"] or len(set(original))!=len(original)
             or sum(map(int,re.findall(r"\d+",item["top"])))!=item["old"]):
@@ -368,7 +369,11 @@ def calendar_change(plan,pair,rows,item):
         if day!=d or seen.intersection(span) or not set(span)<=set(original):
             return
         seen.update(span)
-        if restore:
+        if repayment:
+            if kind!="paid" or not dest or len(item["changes"])!=1 or not item["old"]:
+                return
+            cut.update(span)
+        elif restore:
             if kind!="away" and not (kind=="missed" and not dest):
                 return
             cut.update(span)
@@ -1021,6 +1026,9 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                         candidate = calendar_change(plan,pair,rows,item)
                         if candidate:
                             changes += (candidate,)
+                if any(v.get("partner") and chosen.get(v["partner"],{}).get("partner")!=v["day"] for v in reviewed):
+                    raise ValueError("未休及補回須一併校正")
+                changes=tuple(sorted(changes,key=lambda c:not chosen[c.day].get("repayment")))
                 if len(changes)!=len(chosen) or not month_safe(reviewed,pair,year,month):
                     lines.append(f"{no} 番　時段、假別或來源已變動，該員已跳過")
                     continue

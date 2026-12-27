@@ -602,6 +602,16 @@ class TestTeam(unittest.TestCase):
         self.assertFalse(team.month_safe([item],pair,115,12,before))
         self.assertTrue(team.month_safe([item],pair,115,12,after))
 
+    def test_paid_rest_extension(self):
+        plan=(23,"甲","隊員",{28:""},{28:[rt.RestEntry(28,28,16,28,19)]})
+        item=dict(day=28,role="隊員",top="休2",lower="",old=2,hours=[16,17,18],original=[16,17,18],
+                  repayment=True,changes=[[28,[18],"paid","救護","2026-12-22","2026-12-28"]])
+        pair=("隊員",[""]*27+["休2"],[""]*28)
+        rows=[rt.RestPopupRow(rt.RestEntry(28,28,16,28,18),2,Mock())]
+        self.assertEqual(team.calendar_change(plan,pair,rows,item).entries,tuple(plan[4][28]))
+        item["changes"][0][1]=[17]
+        self.assertIsNone(team.calendar_change(plan,pair,rows,item))
+
     def test_restore_closed_calendar(self):
         src=rt.RestEntry(1,2,6,2,8)
         plan=(1,"甲","隊員",{1:""},{1:[src]})
