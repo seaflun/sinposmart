@@ -16,6 +16,7 @@ import urllib.request
 from uuid import uuid4
 
 from app_core.diagnostics_service import diagnostic_exception, sanitize_diagnostic_value
+from app_core.login_verifier import OA_ACCESS_MESSAGES, oa_access_paused
 from app_core.operational_sync_service import normalize_duty_board_day
 
 
@@ -42,6 +43,7 @@ NOTICE_NAVIGATION_NET_ERROR_CODES = frozenset({
     "ERR_CERT_COMMON_NAME_INVALID", "ERR_EMPTY_RESPONSE", "ERR_HTTP_RESPONSE_CODE_FAILURE", "ERR_ABORTED",
 })
 NOTICE_ERROR_CODES = frozenset({
+    *OA_ACCESS_MESSAGES,
     *NOTICE_BROWSER_STARTUP_CODES.values(),
     "browser_start_failed", "browser_window_closed", "snapshot_failed", "snapshot_invalid",
     "origin_mismatch", "account_mismatch", "login_target_mismatch", "login_page_failed",
@@ -77,7 +79,7 @@ class NoticeLoginGuard:
     """A credential-free, durable gate for the fixed notice account."""
 
     REASONS = {"", "oa_login_unconfirmed", "oa_credentials_rejected", "oa_account_locked",
-               "oa_password_change_required", "oa_password_expired"}
+               "oa_password_change_required", "oa_password_expired", "mfa_required", "mfa_unconfirmed"}
 
     def __init__(self, package_root: Path):
         self.path = Path(package_root) / "runtime_outputs" / "notice_collection" / "login_guard.json"
@@ -132,6 +134,7 @@ class NoticeLoginGuard:
         message = (f"密碼 {expiry.replace('-', '/')} 到期，{stop:%m/%d %H:%M} 停止自動收取。" if stop else "到期日尚未取得。")
         if code:
             message = ((message + " 請儲存新密碼以自動驗證。") if expired else
+                       "入口網二階段認證未完成，通報自動登入已暫停，請先人工收取通報。" if code.startswith("mfa_") else
                        "通報帳號已鎖定或停用，請人工處理後儲存密碼重新驗證。" if code == "oa_account_locked" else
                        "通報自動登入已暫停，請確認密碼並儲存以自動驗證。")
         return {"paused": bool(code), "expired": expired, "expiry_date": expiry, "code": code, "message": message}
@@ -177,6 +180,8 @@ class NoticeLoginGuard:
         self.require_allowed(now)
 
     def pause(self, code="oa_login_unconfirmed") -> None:
+        if code == "oa_access_paused":
+            return  # Remote policy never replaces a saved account lock.
         state = self._load()
         state["pause_reason"] = code if code in self.REASONS and code else "oa_login_unconfirmed"
         self._save(state)
@@ -677,6 +682,7 @@ class NoticeCollectionService:
 
     def verify_login(self, password: str, cancel=None) -> NoticeCollectionResult:
         """Verify a fresh fixed-account login without collecting or changing counts."""
+        self._require_oa_access()
         self._check_cancel(cancel, verification=True)
         if not isinstance(password, str) or not password:
             raise NoticeLoginRequired("請先設定通報帳號 tyfd01214 的密碼。")
@@ -716,6 +722,7 @@ class NoticeCollectionService:
     def collect(self, password: str, received_at: datetime, cancel=None, *, responsibility=None,
                 signing_backfill=None) -> NoticeCollectionResult:
         try:
+            self._require_oa_access()
             self.login_guard.require_allowed(self._now())
         except Exception:
             self._consecutive_scan_browser_failures = 0
@@ -1414,8 +1421,16 @@ class NoticeCollectionService:
         if cancel is not None and cancel():
             raise NoticeCollectionError("通報收取已停止，未開始新的寫入或已讀操作。", code="cancelled")
 
+    def _require_oa_access(self) -> None:
+        if oa_access_paused(self.package_root):
+            raise NoticeLoginRequired(OA_ACCESS_MESSAGES["oa_access_paused"], code="oa_access_paused")
+
     def login_protection(self, now: datetime) -> dict:
-        return self.login_guard.status(now)
+        status = self.login_guard.status(now)
+        if oa_access_paused(self.package_root):
+            status.update(paused=True, code="oa_access_paused",
+                          message=OA_ACCESS_MESSAGES["oa_access_paused"] + " 請人工收取通報。")
+        return status
 
     def pause_expired_login(self, now: datetime) -> None:
         self.login_guard.latch_expiry(now)

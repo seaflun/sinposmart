@@ -93,6 +93,33 @@ class FakeDriver:
 
 
 class NoticeBrowserTests(unittest.TestCase):
+    def test_oa_mfa_stops_notice_retries_without_a_password_rejection(self):
+        from datetime import datetime
+        from app_core.login_verifier import LoginVerificationError
+        from app_core.notice_collection_browser import NoticeBrowser, OA_LOGIN_URL
+        from app_core.notice_collection_service import NoticeLoginGuard, NoticeLoginRequired
+
+        driver = FakeDriver([snapshot(login=True)])
+        driver.on_get = lambda current: setattr(current, "current_url", OA_LOGIN_URL)
+        submissions = []
+
+        def login(_driver, _account, _password, **options):
+            options["before_submit"]()
+            submissions.append(1)
+            raise LoginVerificationError("private error", reason_code="mfa_required")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for _ in range(2):
+                browser = NoticeBrowser(root, driver_factory=lambda: driver, login_runner=login)
+                with self.assertRaises(NoticeLoginRequired) as caught:
+                    browser.scan_unread("synthetic-password")
+                self.assertEqual(caught.exception.code, "mfa_required")
+                self.assertIn("二階段認證", str(caught.exception))
+                self.assertNotIn("private error", str(caught.exception))
+            self.assertTrue(NoticeLoginGuard(root).status(datetime(2026, 12, 28))["paused"])
+            self.assertEqual(submissions, [1])
+
     def test_navigation_diagnostic_identifies_step_and_allowlisted_failure_without_raw_text(self):
         from selenium.common.exceptions import TimeoutException, WebDriverException
         from app_core.notice_collection_service import NoticeCollectionError

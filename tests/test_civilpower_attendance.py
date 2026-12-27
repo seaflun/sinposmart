@@ -21,6 +21,91 @@ MEMBER = {"member_id": "m1", "name": "測試義消", "title": "隊員", "unit": 
 
 
 class OALoginTests(unittest.TestCase):
+    def test_second_factor_page_signals_do_not_read_or_return_codes(self):
+        import shutil
+        import subprocess
+        from app_core.login_verifier import _MFA_STATE_SCRIPT
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node.js not installed")
+        script = """
+        const probe = new Function(process.argv[1]);
+        global.getComputedStyle = e => ({visibility: e.hidden ? 'hidden' : 'visible'});
+        const states = JSON.parse(process.argv[2]).map(([text, fields, captcha]) => {
+            global.document = {
+                body: {innerText: text}, readyState: 'complete',
+                getElementById: id => id === 'checkcodeImg' && captcha,
+                querySelectorAll: () => fields.map(f => ({
+                    getClientRects: () => [1], get value() { throw new Error('unexpected read'); }, ...f
+                }))
+            };
+            return probe();
+        });
+        console.log(JSON.stringify(states));
+        """
+        cases = [
+            ("請輸入圖形驗證碼", [{"id": "verify_code", "autocomplete": "one-time-code"},
+                            {"type": "password"}], True, "login"),
+            ("明日啟用二階段認證，請確認公告。", [], False, "clear"),
+            ("登入成功", [{"id": "otp", "hidden": True}], False, "clear"),
+            ("", [], False, "loading"),
+            ("", [{"autocomplete": "one-time-code"}], False, "challenge"),
+            ("", [{"name": "txtOTP_Code"}], False, "challenge"),
+            ("雙因素驗證，請在手機上核准登入", [], False, "challenge"),
+            ("請輸入一次性密碼", [{"type": "password"}], False, "challenge"),
+            ("請輸入驗證碼", [{"name": "captcha"}], False, "clear"),
+            ("OTP 驗證碼已過期", [{"name": "totp"}], False, "rejected"),
+            ("二階段驗證失敗", [], False, "rejected"),
+            ("動態密碼綁定 行動裝置下載 APP 綁定裝置 綁定完成 繼續", [], False, "challenge"),
+            ("新增 TOTP 動態密碼 掃描完畢請輸入動態碼", [{}], False, "challenge"),
+            ("動態密碼綁定 綁定完成，即將導向主頁...", [], False, "loading"),
+            ("請輸入 Google Authenticator 的 6 位數動態碼", [{}], False, "challenge"),
+            ("請輸入動態碼", [{"type": "password"}], False, "challenge"),
+            ("動態碼錯誤", [], False, "rejected"),
+            ("首頁 進階認證設定 Google Authenticator 目前有效裝置", [], False, "clear"),
+        ]
+        result = subprocess.run([node, "-e", script, _MFA_STATE_SCRIPT, json.dumps(cases)],
+                                text=True, capture_output=True, timeout=10, check=True)
+        self.assertEqual(json.loads(result.stdout), [case[-1] for case in cases])
+
+    def test_oa_access_checked_before_opening_and_again_before_submit(self):
+        from app_core.login_verifier import LoginVerificationError, run_oa_login
+        for paused in (True, False):
+            driver, elements, wait = self.make_login()
+            recognizer, gate = Mock(), Mock()
+            recognizer.classification.return_value = "abcd"
+            with patch("selenium.webdriver.support.ui.WebDriverWait", wait), \
+                    patch("app_core.login_verifier.oa_access_paused", side_effect=lambda: (
+                        paused or elements["verify_code"].send_keys.called)), \
+                    self.assertRaises(LoginVerificationError) as caught:
+                run_oa_login(driver, "test", "synthetic-password", recognizer, before_submit=gate)
+            self.assertEqual(caught.exception.reason_code, "oa_access_paused")
+            self.assertIsInstance(caught.exception, InterruptedError)  # Stop older overtime batches.
+            if paused:
+                driver.get.assert_not_called()
+            gate.assert_not_called()
+            elements["loginBtn"].click.assert_not_called()
+
+    def test_oa_mfa_on_entry_or_after_submit_never_retries_or_reads_diagnostics(self):
+        from app_core.login_verifier import LoginVerificationError, run_oa_login
+        for first, state in ((True, "challenge"), (False, "challenge"), (False, "rejected")):
+            driver, elements, wait = self.make_login()
+            recognizer = Mock()
+            recognizer.classification.return_value = "abcd"
+            driver.execute_script.side_effect = lambda script, *_: (
+                (state if first or elements["loginBtn"].click.called else "login")
+                if "sinposmart-mfa" in script else True)
+            with patch("selenium.webdriver.support.ui.WebDriverWait", wait), \
+                    patch("app_core.login_verifier._login_page_probe") as probe, \
+                    self.assertRaises(LoginVerificationError) as caught:
+                run_oa_login(driver, "test", "synthetic-password", recognizer, attempts=3)
+            self.assertEqual(caught.exception.reason_code, "mfa_required")
+            self.assertIsInstance(caught.exception, InterruptedError)
+            self.assertEqual(driver.get.call_count, 1)
+            self.assertEqual(elements["loginBtn"].click.call_count, int(not first))
+            self.assertNotIn("synthetic-password", str(caught.exception))
+            probe.assert_not_called()
+
     def test_password_expiry_parser_accepts_only_explicit_valid_unambiguous_dates(self):
         from app_core.login_verifier import oa_password_expiry_date
         cases = {
@@ -83,6 +168,46 @@ class OALoginTests(unittest.TestCase):
                     run_oa_login(driver, "tyfd01214", "synthetic-password", recognizer,
                                  attempts=3, submit_limit=1, before_submit=Mock())
                 elements["loginBtn"].click.assert_called_once()
+
+    def test_oa_unknown_result_after_possible_submit_stops_on_first_attempt(self):
+        from selenium.common.exceptions import TimeoutException
+        from app_core.login_verifier import LoginVerificationError, run_oa_login
+
+        for outcome in ("click_timeout", "still_on_login", "unknown_redirect", "loading"):
+            with self.subTest(outcome=outcome):
+                driver, elements, wait = self.make_login()
+                if outcome == "click_timeout":
+                    elements["loginBtn"].click.side_effect = TimeoutException("synthetic-password")
+                elif outcome == "still_on_login":
+                    elements["loginBtn"].click.side_effect = None
+                elif outcome == "unknown_redirect":
+                    driver.find_elements.return_value = []
+                    driver.find_elements.side_effect = None
+                    elements["loginBtn"].click.side_effect = lambda: setattr(
+                        driver, "current_url", "https://oa.tyfd.gov.tw/verification.php")
+                else:
+                    driver.execute_script.side_effect = lambda script, *_: (
+                        "loading" if "sinposmart-mfa" in script and elements["loginBtn"].click.called else True)
+                gate = Mock()
+                with patch("selenium.webdriver.support.ui.WebDriverWait", wait), \
+                        self.assertRaises(LoginVerificationError) as caught:
+                    run_oa_login(driver, "test", "synthetic-password", Mock(), attempts=3, before_submit=gate)
+                self.assertEqual(caught.exception.reason_code, "mfa_unconfirmed")
+                self.assertIsInstance(caught.exception, InterruptedError)
+                self.assertNotIn("synthetic-password", str(caught.exception))
+                elements["loginBtn"].click.assert_called_once()
+                gate.assert_called_once()
+                driver.get.assert_called_once()
+
+    def test_explicit_oa_captcha_rejection_can_still_retry_within_submit_limit(self):
+        from app_core.login_verifier import run_oa_login
+        driver, elements, wait = self.make_login()
+        driver.execute_script.side_effect = lambda script, *_: (
+            "oa_captcha_rejected" if "const text = Array.from" in script
+            and elements["loginBtn"].click.call_count == 1 else True)
+        with patch("selenium.webdriver.support.ui.WebDriverWait", wait):
+            run_oa_login(driver, "test", "synthetic-password", Mock(), attempts=3, submit_limit=2)
+        self.assertEqual(elements["loginBtn"].click.call_count, 2)
 
     def make_password_warning_login(self, *, state="oa_password_expiring", dismisses=True, visible=True):
         driver, elements, wait = self.make_login()
@@ -329,6 +454,18 @@ class OALoginTests(unittest.TestCase):
 
 
 class AttendanceTests(unittest.TestCase):
+    def test_oa_access_pause_blocks_attendance_before_starting_runner(self):
+        from app_core.login_verifier import apply_oa_access
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = Mock()
+            service = CivilpowerService(root, runner=runner)
+            apply_oa_access(root, {"revision": "c3adb406-e14c-4098-9155-174b68e2c720", "paused": True})
+            with self.assertRaises(CivilpowerError) as caught:
+                service.execute(self.request())
+            self.assertEqual(caught.exception.error_code, "oa_access_paused")
+            runner.assert_not_called()
+
     @classmethod
     def setUpClass(cls):
         from PySide6.QtWidgets import QApplication

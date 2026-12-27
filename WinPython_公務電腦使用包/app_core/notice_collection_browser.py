@@ -15,7 +15,7 @@ from uuid import uuid4
 from selenium.common.exceptions import InvalidSessionIdException, NoSuchWindowException, TimeoutException
 from selenium.webdriver.common.by import By
 
-from app_core.login_verifier import LoginVerificationError, OASessionExpiredError, OA_LOGIN_FAILURE_MESSAGES
+from app_core.login_verifier import LoginVerificationError, OASessionExpiredError, OA_LOGIN_FAILURE_MESSAGES, oa_access_paused
 from app_core.notice_collection_service import (
     FIXED_NOTICE_ACCOUNT,
     NOTICE_BROWSER_STARTUP_CODES,
@@ -191,6 +191,8 @@ class NoticeBrowser:
         return rows
 
     def _scan_with_login(self, password: str, cancel=None, **filters) -> list[dict]:
+        if oa_access_paused(self.package_root):
+            raise NoticeLoginRequired(OA_LOGIN_FAILURE_MESSAGES["oa_access_paused"], code="oa_access_paused")
         if self._login_guard:
             self._login_guard.require_allowed(self._now(), verification=self._verifying_password)
         self._check_cancel(cancel)

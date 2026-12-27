@@ -7,6 +7,48 @@ from app_core.overtime import audit, defaults, Person, classify
 
 
 class TestOvertime(unittest.TestCase):
+    def test_oa_access_pause_blocks_personal_and_signed_document_lookups(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock, patch
+        from app_core.login_verifier import apply_oa_access
+        from app_core import overtime_browser as browser
+
+        with TemporaryDirectory() as directory, patch.object(browser, "notice_root", Path(directory)), \
+                patch.object(browser, "worker_login") as login, patch.object(browser, "background_driver") as driver, \
+                patch("app_core.credential_repository.create_default_credential_repository") as repository:
+            apply_oa_access(Path(directory), {"revision": "c3adb406-e14c-4098-9155-174b68e2c720", "paused": True})
+            with self.assertRaisesRegex(browser.LoginFailure, "暫停"):
+                browser.personal("separate-worker-root", "甲", 115, 12, {1}, Mock(), lambda: False)
+            person = Mock(notices={1: [{"state": "工時待確認", "hours": ""}]})
+            browser.supplement_signed_hours([(person, 1, [("公假",)])], 115, 12, lambda: False)
+            login.assert_not_called()
+            driver.assert_not_called()
+            repository.assert_not_called()
+
+    def test_portal_pause_or_challenge_stops_batch_without_publishing_empty_periods(self):
+        from copy import deepcopy
+        from unittest.mock import Mock, patch
+        from app_core import overtime_browser as browser
+        from qt_app import overtime_dialog as q
+
+        people = [Person(name,"隊員",["公2"],["公2"],number,public_leave={1:["08-10"]},
+                         attendance_checked={"public_leave:1":"2026-12-12"})
+                  for name,number in (("甲","2"),("乙","8"))]
+        old = {"people":[q.snapshot(p,12,defaults(115)) for p in people]}
+        for reason in ("oa_access_paused","mfa_required","mfa_unconfirmed","oa_login_verification_timeout"):
+            task = dict(action="missing",month="115-12",job="j",lease="l",targets=[["2","甲"],["8","乙"]],
+                        previous=deepcopy(old))
+            send = Mock(return_value={"task":task})
+            error = browser.login_failure(Mock(reason_code=reason))
+            with self.subTest(reason=reason), patch.object(q,"personal",side_effect=error) as login, \
+                    patch.object(browser,"check_notices") as notices:
+                q.execute_one(send,None,"",None,lambda:False)
+                login.assert_called_once()
+                notices.assert_not_called()
+                self.assertEqual(send.call_args.args[0]["action"],"failed")
+                self.assertFalse(any("result" in call.args[0] for call in send.call_args_list))
+                self.assertEqual(task["previous"],old)
+
     def test_stats_sync_range(self):
         from app_core.overtime_browser import stats_range
         from datetime import date

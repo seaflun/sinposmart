@@ -24,6 +24,41 @@ TAIPEI = timezone(timedelta(hours=8))
 
 
 class NoticeCollectionControllerTests(unittest.TestCase):
+    def test_remote_oa_pause_blocks_poll_and_verification_resume_preserves_guard(self):
+        from app_core.login_verifier import apply_oa_access
+        from app_core.notice_collection_service import NoticeCollectionService
+        from tests.test_notice_collection import FakeBrowser
+
+        self.controller.shutdown()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            browser = FakeBrowser()
+            service = NoticeCollectionService(root, browser=browser, now_factory=lambda: self.now)
+            self.controller = NoticeCollectionController(service, self.lookup, self.busy,
+                                                         now_factory=lambda: self.now, timer_start=False)
+            self.enable_saved_account()
+            pause = {"revision": "c3adb406-e14c-4098-9155-174b68e2c720", "paused": True}
+            resume = {"revision": "3bcb267a-7d97-4a7c-950f-9abd5990ff8a", "paused": False}
+            service.login_guard.pause("oa_credentials_rejected")
+            apply_oa_access(root, pause)
+            self.controller.check_due()
+            self.controller.collectNow()
+            self.controller.verifyLogin()
+            self.wait_for(lambda: not self.controller.isRunning)
+            self.assertIn("入口網自動作業已暫停", self.controller.statusText)
+            self.assertEqual(self.controller.verificationState, "error")
+            self.assertEqual(browser.events, [])
+            self.lookup.assert_not_called()
+            apply_oa_access(root, resume)
+            self.controller.check_due()
+            self.assertEqual(service.login_protection(self.now)["code"], "oa_credentials_rejected")
+            self.assertEqual(browser.events, [])
+            service.login_guard.finish_attempt(self.now)
+            self.controller.check_due()
+            self.wait_for(lambda: not self.controller.isRunning)
+            self.assertEqual(browser.events, ["scan"])
+            self.controller.shutdown()
+
     def test_verification_reports_known_browser_startup_stages_without_raw_errors_or_retry(self):
         from app_core.notice_collection_service import NOTICE_BROWSER_STARTUP_CODES
         from duty_rehearsal import CHROME_STARTUP_STAGE_MESSAGES

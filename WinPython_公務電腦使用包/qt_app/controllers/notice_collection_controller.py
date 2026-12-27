@@ -167,6 +167,7 @@ class NoticeCollectionController(QObject):
         self._status_text = ""
         self._status_tone = "muted"
         self._login_paused = False
+        self._oa_paused = False
         self._login_expired = False
         self._protection_text = ""
         self._shift_text = "值班時段待取得"
@@ -466,6 +467,10 @@ class NoticeCollectionController(QObject):
         except Exception:
             protection = {"paused": True, "message": "通報登入保護狀態無法確認，已停止自動登入。"}
         protection = protection if isinstance(protection, dict) else {}
+        was_oa_paused = self._oa_paused
+        self._oa_paused = protection.get("code") == "oa_access_paused"
+        if was_oa_paused and not self._oa_paused:
+            self._next_check = now
         self._login_paused = protection.get("paused") is True
         self._login_expired = protection.get("expired") is True
         self._protection_text = str(protection.get("message") or "")
@@ -536,6 +541,12 @@ class NoticeCollectionController(QObject):
             return
         now = self._now()
         verify_only = self._verification_pending
+        if self._oa_paused:
+            if verify_only:
+                self._verification_pending = False
+                self._clear_verification_report()
+                self._set_verification_status(self._protection_text, "error")
+            return
         if verify_only and not self._verification_run_id:
             self._verification_run_id = str(uuid4())
         if self._login_expired and not verify_only:

@@ -473,11 +473,11 @@ def process(task, auth, root, workbook, progress, cancelled):
             except InterruptedError:
                 raise
             except Exception as exc:
-                from app_core.overtime_browser import PortalError
+                from app_core.overtime_browser import LoginFailure, PortalError
+                # A paused or unconfirmed login must not publish an incomplete replacement snapshot.
+                if isinstance(exc,LoginFailure) and (action=="verify" or exc.stop_batch):
+                    raise
                 if action=="verify":
-                    from app_core.overtime_browser import LoginFailure
-                    if isinstance(exc,LoginFailure):
-                        raise
                     raise ValueError("attendance") from None
                 p.warnings.append("本人補查：" + (str(exc) if isinstance(exc, PortalError) else "背景查詢未完成"))
     if cancelled():

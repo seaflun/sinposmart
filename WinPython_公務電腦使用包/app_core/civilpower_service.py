@@ -12,8 +12,12 @@ from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 
+from app_core.login_verifier import OA_ACCESS_MESSAGES, oa_access_paused
+
+
 HOME_UNIT = "大園救護分隊"
 CIVILPOWER_LOGIN_MESSAGES = {
+    **OA_ACCESS_MESSAGES,
     "oa_ocr_unavailable": "民力入口網驗證碼辨識元件未就緒，未送出登入。",
     "oa_captcha_not_ready": "民力入口網驗證碼圖片尚未完整載入，未送出登入。",
     "oa_captcha_unrecognized": "民力入口網驗證碼未能辨識，未送出登入。",
@@ -177,6 +181,9 @@ class CivilpowerService:
         return payload
 
     def execute(self, request: AttendanceRequest, progress=lambda _message: None) -> str:
+        if oa_access_paused(self.package_root):
+            raise CivilpowerError(OA_ACCESS_MESSAGES["oa_access_paused"],
+                                  failure_stage="login", error_code="oa_access_paused")
         plan = self.validate(request)
         if self._runner is None:
             from app_core.civilpower_automation import run_attendance

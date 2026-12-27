@@ -800,9 +800,12 @@ LOGIN_ERRORS = {"oa_credentials":"入口網明確拒絕帳號或密碼","oa_capt
 
 
 class LoginFailure(PortalError):
-    def __init__(self, code):
-        super().__init__(LOGIN_ERRORS[code])
+    def __init__(self, code, *, oa_reason=""):
+        from app_core.login_verifier import OA_ACCESS_MESSAGES
+
+        super().__init__(OA_ACCESS_MESSAGES.get(oa_reason, LOGIN_ERRORS[code]))
         self.code = code
+        self.stop_batch = oa_reason in OA_ACCESS_MESSAGES or oa_reason == "oa_login_verification_timeout"
 
 
 def login_failure(exc):
@@ -813,7 +816,7 @@ def login_failure(exc):
             "oa_login_verification_timeout":"oa_timeout"}.get(reason, "oa_unknown")
     if str(reason).startswith("oa_captcha_") or reason=="oa_ocr_unavailable":
         code = "oa_captcha"
-    return LoginFailure(code)
+    return LoginFailure(code, oa_reason=reason)
 
 
 def _duty_parts(a,b):
@@ -1142,13 +1145,15 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
 
 @_site.observed("overtime_browser.personal", completed=True)
 def personal(root, name, year, month, wanted, progress, cancelled, leave=None, public_leave=None, warnings=None, *, check_account=None, reasons=None):
-    from app_core.login_verifier import run_oa_login
+    from app_core.login_verifier import oa_access_paused, run_oa_login
 
     def check():
         if cancelled():
             raise InterruptedError
 
     check()
+    if oa_access_paused(notice_root):
+        raise LoginFailure("oa_unknown", oa_reason="oa_access_paused")
     try:
         account, password = worker_login(root, name)
         if check_account is not None and not check_account(account):
@@ -1576,6 +1581,10 @@ const [id,title,done]=arguments;
 
 @_site.observed("overtime_browser.supplement_signed_hours")
 def supplement_signed_hours(work,year,month,cancelled):
+    from app_core.login_verifier import oa_access_paused
+
+    if oa_access_paused(notice_root):
+        return
     import base64
     from app_core.credential_repository import create_default_credential_repository
     from app_core.notice_collection_browser import NoticeBrowser, FIXED_NOTICE_ACCOUNT

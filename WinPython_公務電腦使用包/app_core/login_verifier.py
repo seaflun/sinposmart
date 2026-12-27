@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from app_core import site_observation as _site
 import base64
+import json
 import os
 import re
 import struct
@@ -13,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote, quote_plus, urlsplit, urlunsplit
+from uuid import uuid4
 
 
 DEFAULT_PAGE_LOAD_TIMEOUT_SECONDS = 45
@@ -322,7 +324,107 @@ def capture_login_diagnostic(
     return diagnostic
 
 
+_MFA_STATE_SCRIPT = r"""
+// sinposmart-mfa: return a state only, never field contents, URLs or page text.
+if (!document.body || document.readyState === 'loading') return 'loading';
+const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+const inputs = Array.from(document.querySelectorAll('input:not([type=hidden])')).filter(visible);
+const otp = /^(?:txt)?(?:otp|totp|mfa|2fa|onetimepassword)(?:code|token|input|[0-9])?$/i;
+const codeField = inputs.some(el => {
+    if (/captcha/i.test(el.id + ' ' + el.name) ||
+        (el.id === 'verify_code' && document.getElementById('checkcodeImg'))) return false;
+    return /(?:^|\s)one-time-code(?:\s|$)/i.test(el.autocomplete) ||
+        [el.name, el.id].some(key => otp.test((key || '').replace(/[-_]/g, '')));
+});
+const text = document.body.innerText.slice(0, 12000);
+const prompt = /(?:二|兩|2|雙|多)(?:階段|步驟|因子|因素|重)(?:身分|身份)?(?:驗證|認證)|動態(?:密碼|驗證碼|碼)|一次性(?:密碼|驗證碼)|\b(?:OTP|TOTP|MFA|2FA)\b|two[- ](?:factor|step) (?:authentication|verification)/i;
+const request = /請.{0,20}(?:輸入|驗證|核准|批准|確認登入|開啟驗證器)|驗證器.{0,12}(?:代碼|驗證碼)|(?:enter|approve|check).{0,32}(?:code|request|phone|app)/i;
+const login = inputs.some(el => el.type === 'password' || el.id === '_txtUsername' || el.id === 'login_name');
+// The setup wizard shows all three step names, including 綁定完成, on every step.
+const compact = text.replace(/\s+/g, '');
+if (/綁定完成[，,。]?即將導向/.test(compact)) return 'loading';
+const setup = /動態密碼綁定.*(?:行動裝置下載APP|綁定裝置)|新增TOTP動態密碼|掃描完畢請輸入動態碼/i.test(compact);
+const explicit = /請輸入.{0,20}(?:一次性密碼|動態密碼|動態碼|OTP|TOTP)|enter (?:your )?one[- ]time (?:password|code)/i.test(text);
+const challenge = codeField || setup || explicit || (!login && prompt.test(text) && request.test(text));
+if ((challenge || (!login && prompt.test(text))) &&
+    /(?:驗證碼?|認證碼?|動態密碼|動態碼|OTP).{0,8}(?:有誤|錯誤|失敗|過期|無效)|(?:invalid|incorrect|expired) (?:otp|code)/i.test(text)) return 'rejected';
+if (challenge) return 'challenge';
+if (login) return 'login';
+return text.trim() ? 'clear' : 'loading';
+"""
+
+
+OA_ACCESS_MESSAGES = {
+    "oa_access_paused": "入口網自動作業已暫停，請等候管理人員恢復。",
+    "mfa_required": "入口網要求二階段認證，已停止自動登入，請由授權人員處理。",
+    "mfa_unconfirmed": "入口網驗證畫面無法確認，已停止自動登入。",
+}
+
+
+def _valid_oa_access(value: Any) -> bool:
+    return (isinstance(value, dict) and set(value) == {"revision", "paused"}
+            and type(value["paused"]) is bool and isinstance(value["revision"], str)
+            and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+                             value["revision"]) is not None)
+
+
+def _oa_access_path(package_root: Path | None) -> Path:
+    root = Path(package_root) if package_root is not None else Path(__file__).resolve().parents[1]
+    return root / "runtime_outputs" / "oa_access.json"
+
+
+def load_oa_access(package_root: Path | None = None) -> dict | None:
+    """No setting on legacy installations. An unreadable setting must not enable OA."""
+    try:
+        with _oa_access_path(package_root).open("rb") as source:
+            raw = source.read(513)
+    except FileNotFoundError:
+        return None
+    value = json.loads(raw.decode("utf-8")) if len(raw) <= 512 else None
+    if not _valid_oa_access(value):
+        raise ValueError("入口網控制狀態無法確認。")
+    return value
+
+
+def oa_access_paused(package_root: Path | None = None) -> bool:
+    try:
+        state = load_oa_access(package_root)
+    except (ValueError, OSError):
+        return True
+    return state is not None and state["paused"]
+
+
+class OAAccessStopped(LoginVerificationError, InterruptedError):
+    """The separately installed overtime client propagates only InterruptedError across a batch."""
+
+
+def _check_oa_access() -> None:
+    if oa_access_paused():
+        raise OAAccessStopped(OA_ACCESS_MESSAGES["oa_access_paused"], reason_code="oa_access_paused")
+
+
+def _oa_second_factor_pending(driver: Any) -> bool:
+    try:
+        state = driver.execute_script(_MFA_STATE_SCRIPT)
+    except Exception:
+        raise OAAccessStopped(OA_ACCESS_MESSAGES["mfa_unconfirmed"], reason_code="mfa_unconfirmed") from None
+    if state in ("challenge", "rejected"):
+        raise OAAccessStopped(OA_ACCESS_MESSAGES["mfa_required"], reason_code="mfa_required")
+    return state == "loading"
+
+
+def apply_oa_access(package_root: Path, value: Any) -> None:
+    if not _valid_oa_access(value):
+        return
+    path = _oa_access_path(package_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name("oa-access-" + uuid4().hex + ".tmp")
+    temporary.write_text(json.dumps(value), encoding="utf-8")
+    temporary.replace(path)
+
+
 OA_LOGIN_FAILURE_MESSAGES = {
+    **OA_ACCESS_MESSAGES,
     "oa_ocr_unavailable": "通報驗證碼辨識元件未就緒，請確認公務電腦執行環境。",
     "oa_captcha_not_ready": "通報驗證碼圖片尚未完整載入，未送出登入。",
     "oa_captcha_unrecognized": "通報驗證碼未能辨識，未送出登入。",
@@ -459,6 +561,7 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
     from selenium.webdriver.support import expected_conditions as EC
     from selenium.webdriver.support.ui import WebDriverWait
 
+    _check_oa_access()
     if not user_id or not password:
         raise LoginVerificationError("請先設定入口網帳號密碼。")
     if recognizer is None:
@@ -491,16 +594,24 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
             raise LoginVerificationError("入口網登入後來源不符，已停止操作。")
         if target.path == "/sess_exceed.php":
             raise OASessionExpiredError("入口網作業逾時，請重新登入。")
+        if _oa_second_factor_pending(current):
+            return False
         _site.probe(current, "login_verifier.logged_in.1")
         rejection = current.execute_script("""
             const text = Array.from(document.querySelectorAll('.swal2-popup,.sweet-alert,.alert,[role="alert"]'))
               .map(node => node.innerText || '').join(' ');
             if (/帳號/.test(text) && /鎖定|停用|停權/.test(text)) return 'oa_account_locked';
-            if (/驗證碼/.test(text) && /錯誤|不正確|失敗/.test(text)) return 'oa_captcha_rejected';
+            if (/驗證碼/.test(text) && /錯誤|不正確|失敗/.test(text)) {
+                if (/OTP|MFA|2FA|動態|一次性|二階段|雙因素/i.test(text)) return 'mfa_required';
+                return document.getElementById('checkcodeImg') && document.getElementById('verify_code')
+                    ? 'oa_captcha_rejected' : 'mfa_unconfirmed';
+            }
             if (/帳號|密碼/.test(text) && /錯誤|不正確|失敗/.test(text)) return 'oa_credentials_rejected';
             return '';
         """)
         if isinstance(rejection, str) and rejection in OA_LOGIN_FAILURE_MESSAGES:
+            if rejection in OA_ACCESS_MESSAGES:
+                raise OAAccessStopped(OA_ACCESS_MESSAGES[rejection], reason_code=rejection)
             raise LoginVerificationError(OA_LOGIN_FAILURE_MESSAGES[rejection], reason_code=rejection)
         probe = _login_page_probe(current)
         page_text = str(probe.get("page_text") or "")
@@ -529,7 +640,7 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
                     visible[0].click()
             return False
         _site.probe(current, "login_verifier.logged_in.3", ('loginBtn', 'login_name', 'verify_code'))
-        return (target.path not in {"/login.php", "/login_main.php"}
+        return (target.path in {"/", "/index.php"}
                 and not current.find_elements(By.CSS_SELECTOR, "#login_name, #verify_code, #loginBtn"))
 
     last_code = "oa_login_page_failed"
@@ -537,9 +648,14 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
     maximum_submissions = max(1, min(int(submit_limit or attempts), 3))
     for _attempt in range(max(1, min(int(attempts), 3))):
         warning_dismissed = False
+        click_started = False
         try:
             last_code = "oa_login_page_failed"
+            _check_oa_access()
             driver.get("https://oa.tyfd.gov.tw/login.php")
+            target = urlsplit(str(driver.current_url or ""))
+            if target.scheme == "https" and target.netloc == "oa.tyfd.gov.tw":
+                _oa_second_factor_pending(driver)
             _site.probe(driver, "login_verifier.run_oa_login.open.1")
             assert_login_target()
             wait = WebDriverWait(driver, 15)
@@ -568,9 +684,13 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
             button = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "#loginBtn")))
             assert_login_target()
             last_code = "oa_login_verification_timeout"
+            _check_oa_access()
+            _oa_second_factor_pending(driver)
             if callable(before_submit):
                 before_submit()
             submissions += 1
+            # The browser may have dispatched this click even when WebDriver times out.
+            click_started = True
             button.click()
             _site.probe(wait, "login_verifier.run_oa_login.5")
             wait.until(logged_in)
@@ -583,8 +703,9 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
                 continue
             raise
         except Exception:
-            if submissions >= maximum_submissions:
-                break
+            if click_started:
+                code = "oa_password_warning_blocked" if last_code == "oa_password_warning_blocked" else "mfa_unconfirmed"
+                raise OAAccessStopped(OA_LOGIN_FAILURE_MESSAGES[code], reason_code=code) from None
             continue
     raise LoginVerificationError(OA_LOGIN_FAILURE_MESSAGES[last_code], reason_code=last_code) from None
 

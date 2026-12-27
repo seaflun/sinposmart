@@ -422,11 +422,22 @@ class OperationalSyncService:
                     self._heartbeat_server_id = identity["server"]["instance_id"]
                 outgoing = {**payload, "route": {"name": "configured", "identity_status": "verified",
                                                 "instance_id": self._heartbeat_server_id}}
+                if payload["component"] == "gui":
+                    from app_core.login_verifier import apply_oa_access, load_oa_access
+
+                    try:
+                        applied = load_oa_access(self.package_root)
+                    except (OSError, ValueError):
+                        applied = None  # Keep polling for a valid replacement without acknowledging bad data.
+                    if applied is not None:
+                        outgoing["oa_access_ack"] = applied
                 response = self._heartbeat_request("/heartbeat", outgoing)
                 if (response["server"]["instance_id"] != self._heartbeat_server_id
                         or type(response.get("accepted")) is not bool
                         or not isinstance(response.get("received_at"), str)):
                     raise ValueError("心跳伺服器身分或確認不符。")
+                if payload["component"] == "gui" and response["accepted"] and response.get("oa_access") != applied:
+                    apply_oa_access(self.package_root, response.get("oa_access"))
             if payload["component"] == "gui":
                 from app_core import site_observation
                 site_observation.background_tick(

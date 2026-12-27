@@ -14501,6 +14501,51 @@ class DiagnosticsServiceTests(unittest.TestCase):
 
 
 class OperationalSyncServiceTests(unittest.TestCase):
+    def test_oa_access_only_applies_accepted_gui_state_and_acks_saved_revision(self):
+        from app_core.login_verifier import oa_access_paused
+        from app_core.operational_sync_service import GuiHeartbeatReporter, OperationalSyncService
+
+        captured = []
+        reporter = GuiHeartbeatReporter(SimpleNamespace(heartbeat_enabled=True, send_heartbeat=captured.append),
+                                        component="gui", app_version="2026.12.27.2248")
+        reporter.pulse(state="idle")
+        reporter.stop()
+        pulse, = captured
+        identity = {"instance_id": "366be866-51b0-49df-8712-a6d4f56f592d"}
+        pause = {"revision": "c3adb406-e14c-4098-9155-174b68e2c720", "paused": True}
+        resume = {"revision": "3bcb267a-7d97-4a7c-950f-9abd5990ff8a", "paused": False}
+        response = {"accepted": True, "server": identity, "received_at": "2026-12-27T14:00:00+00:00",
+                    "oa_access": pause}
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+            "SINPOSMART_CREDENTIAL_SYNC_TOKEN": "test-only-token",
+            "SINPOSMART_BACKEND_EVENT_URL": "https://nas.invalid:8080/api/sinposmart/events",
+        }), patch.object(OperationalSyncService, "_heartbeat_request", return_value=response) as send:
+            root = Path(directory)
+            service = OperationalSyncService(root)
+            self.assertFalse(oa_access_paused(root))
+            service.send_heartbeat(pulse)
+            self.assertNotIn("oa_access_ack", send.call_args.args[1])
+            self.assertTrue(oa_access_paused(root))
+            service = OperationalSyncService(root)
+            for invalid in (None, {**resume, "paused": 0}, {**resume, "revision": resume["revision"].upper()},
+                            {**resume, "revision": "3bcb267a-7d97-1a7c-950f-9abd5990ff8a"},
+                            {**resume, "extra": "ignored"}):
+                response["oa_access"] = invalid
+                service.send_heartbeat(pulse)
+                self.assertEqual(send.call_args.args[1]["oa_access_ack"], pause)
+                self.assertTrue(oa_access_paused(root))
+            response.update(accepted=False, oa_access=resume)
+            service.send_heartbeat(pulse)
+            self.assertTrue(oa_access_paused(root))
+            response.update(accepted=True)
+            service.send_heartbeat(pulse)
+            self.assertFalse(oa_access_paused(root))
+            service.send_heartbeat(pulse)
+            self.assertEqual(send.call_args.args[1]["oa_access_ack"], resume)
+            self.assertNotIn("oa_access_ack", pulse)
+            with self.assertRaises(RuntimeError):
+                service.send_heartbeat({**pulse, "oa_access_ack": pause})
+
     def test_remote_notice_storage_failure_and_manual_override_do_not_verify_remote_request(self):
         from app_core.operational_sync_service import OperationalSyncService
         from qt_app.controllers.app_controller import AppController
