@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """
 Read-only rehearsal for the TYFD duty management automation.
 
@@ -347,7 +347,7 @@ def ensure_ap(driver: webdriver.Chrome, ap_name: str) -> bool:
 
 
 def js_click(driver: webdriver.Chrome, element_id: str) -> bool:
-    _site.probe(driver, "duty_rehearsal.js_click.1")
+    _site.probe(driver, "duty_rehearsal.js_click.1", target=element_id)
     return bool(
         driver.execute_script(
             """
@@ -389,7 +389,7 @@ def native_click(driver: webdriver.Chrome, element_id: str) -> bool:
     """Click with a genuine browser event for legacy pages that read window.event."""
 
     try:
-        _site.probe(driver, "duty_rehearsal.native_click.1")
+        _site.probe(driver, "duty_rehearsal.native_click.1", target=element_id)
         driver.find_element(By.ID, element_id).click()
     except (AttributeError, NoSuchElementException, WebDriverException):
         return False
@@ -550,7 +550,7 @@ def select_people_via_popup(driver: webdriver.Chrome, people: list[Any]) -> dict
 
     main_window = driver.current_window_handle
     before_handles = set(driver.window_handles)
-    _site.probe(driver, "duty_rehearsal.select_people_via_popup.1")
+    _site.probe(driver, "duty_rehearsal.select_people_via_popup.1", target="_btnOpenWin")
     WebDriverWait(driver, 10).until(EC.element_to_be_clickable((By.ID, "_btnOpenWin"))).click()
     _site.probe(driver, "duty_rehearsal.select_people_via_popup.2")
     WebDriverWait(driver, 10).until(lambda d: len(set(d.window_handles) - before_handles) == 1)
@@ -614,7 +614,7 @@ def select_people_via_popup(driver: webdriver.Chrome, people: list[Any]) -> dict
         people,
     )
     if result.get("ok"):
-        _site.probe(driver, "duty_rehearsal.select_people_via_popup.4")
+        _site.probe(driver, "duty_rehearsal.select_people_via_popup.4", target="_btnSure")
         WebDriverWait(driver, 10).until(EC.element_to_be_clickable((By.ID, "_btnSure"))).click()
     driver.switch_to.window(main_window)
 
@@ -816,7 +816,7 @@ def click_save_control(driver: webdriver.Chrome) -> dict[str, Any]:
 
 
 def click_entry_insert_control(driver: webdriver.Chrome) -> dict[str, Any]:
-    _site.probe(driver, "duty_rehearsal.click_entry_insert_control.1", ('_btnInsert',))
+    _site.probe(driver, "duty_rehearsal.click_entry_insert_control.1", ('_btnInsert',), target="_btnInsert")
     return driver.execute_script(
         """
         const target = document.getElementById('_btnInsert');
@@ -1770,7 +1770,7 @@ def inspect_entry_log_format(
         },
     )
     handles_before = set(driver.window_handles)
-    _site.probe(driver, "duty_rehearsal.inspect_entry_log_format.3")
+    _site.probe(driver, "duty_rehearsal.inspect_entry_log_format.3", target="_btnOpenWin")
     WebDriverWait(driver, 10).until(EC.element_to_be_clickable((By.ID, "_btnOpenWin"))).click()
     _site.probe(driver, "duty_rehearsal.inspect_entry_log_format.4")
     WebDriverWait(driver, 10).until(lambda d: len(set(d.window_handles) - handles_before) == 1)

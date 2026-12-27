@@ -1482,7 +1482,7 @@ def reconcile_rest_popup(driver, roc_year, month, entries, *, confirmed_days, st
         interrupted = False
         try:
             try:
-                _site.probe(driver, "rest_time_automation.reconcile_rest_popup.1")
+                _site.probe(driver, "rest_time_automation.reconcile_rest_popup.1", target=button)
                 button.click()
             except UnexpectedAlertPresentException:
                 pass

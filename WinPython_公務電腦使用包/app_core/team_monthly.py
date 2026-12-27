@@ -412,7 +412,7 @@ def save_person(driver, db, year, month, plan, changes, check, *, direct=False, 
                     expected.update([(entry,entry.hours,True)])
                 else:
                     try:
-                        _site.probe(driver, "team_monthly.save_person.1")
+                        _site.probe(driver, "team_monthly.save_person.1", target=old.delete_button)
                         old.delete_button.click()
                     except rt.UnexpectedAlertPresentException:
                         pass
@@ -451,7 +451,7 @@ def save_person(driver, db, year, month, plan, changes, check, *, direct=False, 
                 rows = rt.wait_for_rest_popup(driver,year,month,+expected)
                 continue
             try:
-                _site.probe(driver, "team_monthly.save_person.2")
+                _site.probe(driver, "team_monthly.save_person.2", target=old.delete_button)
                 old.delete_button.click()
             except rt.UnexpectedAlertPresentException:
                 pass
@@ -650,7 +650,7 @@ def remove_one(driver, main, year, month, item, status, check):
     status(f"逐筆核對中　{item.no} 番 {item.day} 日")
     check()
     try:
-        _site.probe(driver, "team_monthly.remove_one.1")
+        _site.probe(driver, "team_monthly.remove_one.1", target=target.delete_button)
         target.delete_button.click()
     except Exception:
         # A lost response can still mean a committed change. Never click twice.

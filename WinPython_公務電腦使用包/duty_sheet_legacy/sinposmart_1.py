@@ -2006,7 +2006,7 @@ def save_duty_number_popup(driver, wait, daily_commander, main_window):
     _site.probe(driver, "sinposmart_1.save_duty_number_popup.1")
     driver.execute_script(js_select_v2)
     time.sleep(0.5)
-    _site.probe(driver, "sinposmart_1.save_duty_number_popup.2", ('_btnSave',))
+    _site.probe(driver, "sinposmart_1.save_duty_number_popup.2", ('_btnSave',), target="_btnSave")
     driver.find_element(By.ID, "_btnSave").click()
     accept_pending_alerts(driver, timeout=3)
     wait_for_popup_close_and_return_to_main(
@@ -2066,7 +2066,7 @@ def step_config_popups(driver, wait, out_duty_names, daily_commander, main_windo
 
         time.sleep(0.5)
         stage = "等待儲存按鈕"
-        _site.probe(wait, "sinposmart_1.step_config_popups.3")
+        _site.probe(wait, "sinposmart_1.step_config_popups.3", target="_btnSave")
         save = wait.until(EC.element_to_be_clickable((By.ID, "_btnSave")))
         stage = "按下儲存，結果待核對"
         save.click()

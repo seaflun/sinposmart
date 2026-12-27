@@ -563,7 +563,7 @@ def login(driver: webdriver.Chrome, wait: WebDriverWait, username: str, password
         require_authorized_page()
         field.send_keys(value)
     require_authorized_page()
-    _site.probe(wait, "ppe_selenium_daily.login.2")
+    _site.probe(wait, "ppe_selenium_daily.login.2", target="btnSubmit")
     button = wait.until(EC.element_to_be_clickable((By.ID, "btnSubmit")))
     require_authorized_page()
     button.click()
@@ -784,7 +784,7 @@ def process_maintain_checks(driver: webdriver.Chrome, wait: WebDriverWait, today
         _site.probe(wait, "ppe_selenium_daily.process_maintain_checks.1", ('grid',))
         button = wait.until(EC.element_to_be_clickable((By.XPATH,
             f"//div[@id='grid']//tbody/tr[{index}]//button[contains(., '{TEXT_MAINTAIN}')]")))
-        _site.probe(driver, "ppe_selenium_daily.process_maintain_checks.2")
+        _site.probe(driver, "ppe_selenium_daily.process_maintain_checks.2", target=button)
         driver.execute_script("arguments[0].click();", button)
         saved = False
         previous = None
@@ -828,7 +828,7 @@ def process_maintain_checks(driver: webdriver.Chrome, wait: WebDriverWait, today
             previous = signature
             readback_retried = False
             ensure_requested_date()
-            _site.probe(driver, "ppe_selenium_daily.process_maintain_checks.5")
+            _site.probe(driver, "ppe_selenium_daily.process_maintain_checks.5", target=target_event)
             driver.execute_script("arguments[0].click();", target_event)
             diagnostic = "maintenance_detail_unavailable"
             try:
@@ -840,7 +840,7 @@ def process_maintain_checks(driver: webdriver.Chrome, wait: WebDriverWait, today
                 observe_ppe_button(submit, "maintenance_save", "SaveProc")
                 ensure_requested_date()
                 diagnostic = "maintenance_confirmation_unconfirmed"
-                _site.probe(driver, "ppe_selenium_daily.process_maintain_checks.8")
+                _site.probe(driver, "ppe_selenium_daily.process_maintain_checks.8", target=submit)
                 driver.execute_script("arguments[0].click();", submit)
                 _site.probe(wait, "ppe_selenium_daily.process_maintain_checks.9")
                 wait.until(EC.presence_of_element_located((By.XPATH,
@@ -927,7 +927,7 @@ def process_equip_checks(driver: webdriver.Chrome, wait: WebDriverWait,
         _site.probe(driver, "ppe_selenium_daily.process_equip_checks.5")
         previous_document = driver.find_element(By.TAG_NAME, "html")
         if pending:
-            _site.probe(driver, "ppe_selenium_daily.process_equip_checks.6")
+            _site.probe(driver, "ppe_selenium_daily.process_equip_checks.6", target=views[0])
             driver.execute_script("arguments[0].click();", views[0])
             wait_equipment_state(wait, EC.staleness_of(previous_document), report, vehicle,
                                  "equipment_detail_unconfirmed")
@@ -940,10 +940,10 @@ def process_equip_checks(driver: webdriver.Chrome, wait: WebDriverWait,
             _site.probe(driver, "ppe_selenium_daily.process_equip_checks.7")
             previous_document = driver.find_element(By.TAG_NAME, "html")
             ensure_requested_date()
-            _site.probe(driver, "ppe_selenium_daily.process_equip_checks.8")
+            _site.probe(driver, "ppe_selenium_daily.process_equip_checks.8", target=resume)
             driver.execute_script("arguments[0].click();", resume)
         else:
-            _site.probe(driver, "ppe_selenium_daily.process_equip_checks.9")
+            _site.probe(driver, "ppe_selenium_daily.process_equip_checks.9", target=buttons[0])
             driver.execute_script("arguments[0].click();", buttons[0])
         wait_equipment_state(wait, EC.staleness_of(previous_document), report, vehicle,
                              "equipment_detail_unconfirmed")
@@ -981,7 +981,7 @@ def process_equip_checks(driver: webdriver.Chrome, wait: WebDriverWait,
         ensure_requested_date()
         _site.probe(driver, "ppe_selenium_daily.process_equip_checks.12")
         submitted_document = driver.find_element(By.TAG_NAME, "html")
-        _site.probe(driver, "ppe_selenium_daily.process_equip_checks.13")
+        _site.probe(driver, "ppe_selenium_daily.process_equip_checks.13", target=submit)
         driver.execute_script("arguments[0].click();", submit)
         acknowledged = set()
 
@@ -1024,7 +1024,7 @@ return modal ? modal.textContent.trim() : null;
             confirm, message = confirmation
             ensure_requested_date()
             acknowledged.add(message)
-            _site.probe(driver, "ppe_selenium_daily.process_equip_checks.14")
+            _site.probe(driver, "ppe_selenium_daily.process_equip_checks.14", target=confirm)
             driver.execute_script("arguments[0].click();", confirm)
         wait_equipment_state(wait, submission_ready,
                              report, vehicle, "equipment_confirmation_unconfirmed", "save_unconfirmed")

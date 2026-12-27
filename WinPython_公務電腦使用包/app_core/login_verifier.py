@@ -564,7 +564,7 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
                 continue
             last_code = "oa_login_form_timeout"
             set_input(wait, "#verify_code", text)
-            _site.probe(wait, "login_verifier.run_oa_login.4", ('loginBtn',))
+            _site.probe(wait, "login_verifier.run_oa_login.4", ('loginBtn',), target="loginBtn")
             button = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "#loginBtn")))
             assert_login_target()
             last_code = "oa_login_verification_timeout"
