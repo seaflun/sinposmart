@@ -2738,7 +2738,7 @@ def query_visible_table(
 
 def case_query_pages(driver: webdriver.Chrome) -> list[str]:
     _site.probe(driver, "duty_rehearsal.case_query_pages.1", ('pageSelect',))
-    pages = driver.execute_script(
+    pages = _site.case_page_read(driver,
         """
         const pageSelect = document.querySelector("select[name='pageSelect']");
         if (!pageSelect) return [];
