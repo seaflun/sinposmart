@@ -94,6 +94,12 @@ def canonical_workstation_name() -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "-", socket.gethostname())[:64] or "sinposmart-duty-gui"
 
 
+def _background_update_clear(request_id, phase, target, version):
+    if not request_id:
+        return phase == "idle" and not target
+    return phase == "completed" and bool(version) and target == version
+
+
 class GuiHeartbeatReporter:
     """Coalesce producer pulses; network work never creates proof of UI liveness."""
 
@@ -122,7 +128,10 @@ class GuiHeartbeatReporter:
               update_request_id: str | None = None, target_version: str | None = None,
               result_code: str = "", exit_code: int | None = None,
               progress_percent: int | None = None) -> bool:
-        if self._base["component"] == "gui" and (state != "idle" or login_state != "logged_in" or update_request_id):
+        if self._base["component"] == "gui" and (state != "idle" or login_state != "logged_in" or not (
+                _background_update_clear(update_request_id if update_request_id is not None else self._base["update_request_id"],
+                                         phase, target_version if target_version is not None else self._base["target_version"],
+                                         self._base["app_version"]))):
             from app_core import site_observation
             site_observation.background_cancel()
         if getattr(self._service, "heartbeat_enabled", False) is not True:
@@ -423,7 +432,9 @@ class OperationalSyncService:
                 site_observation.background_tick(
                     payload["workstation"], self._heartbeat_server_id, payload["app_version"],
                     lambda: response["accepted"] and payload["state"] == "idle"
-                    and payload["login_state"] == "logged_in" and not payload["update_request_id"],
+                    and payload["login_state"] == "logged_in" and _background_update_clear(
+                        payload["update_request_id"], payload["phase"], payload["target_version"], payload["app_version"])
+                    and (not payload["update_request_id"] or response.get("background_update_clear") is True),
                     lambda item: self._heartbeat_request("/background", item))
             self._record_sync_status("heartbeat", "ok" if response["accepted"] else "failed",
                                      "值班台心跳已同步。" if response["accepted"] else "值班台心跳未被採用。")
