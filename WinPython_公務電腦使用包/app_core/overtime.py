@@ -78,7 +78,11 @@ def departure(p, d):
     top, lower = p.top[d-1], p.lower[d-1]
     match = re.fullmatch(r"\s*([補△請])(\d+)\s*休(\d+)\s*", top)
     if not match or not int(match[3]):
-        return None
+        code="".join(top.split()).replace("請","△")
+        if not re.fullmatch(r"(?:[補△休]\d+)+",code) or "休" not in code or not re.search("[補△]",code):
+            return None
+        # A mixed hourly day must never supply ordinary repayment capacity.
+        return "小時假核准時段待核"
     kind, n, rest = match[1], int(match[2]), int(match[3])
     start, end = 32-rest-n, 32-rest
     if not 8 < start < end < 32:

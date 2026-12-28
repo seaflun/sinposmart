@@ -14,6 +14,9 @@ from app_core.overtime_browser import BaseReadError, background_driver, excel_ro
 from duty_rehearsal import login
 
 
+OFFICE_CODES = ("△","○","補","公","喪","病","❤")
+
+
 def office_edge(values, expected, reverse):
     """Read only contiguous leave at the neighbouring edge of the duty first row."""
     if not reverse and (values is None or
@@ -25,7 +28,7 @@ def office_edge(values, expected, reverse):
     uncertain = False
     for raw in reversed(values) if reverse else values:
         value = compact(raw).replace("請","△") if isinstance(raw,str) else ""
-        if value not in ("△","○","連△","連○"):
+        if value.removeprefix("連") not in OFFICE_CODES:
             if not re.fullmatch(r"(休\d+)+",value):
                 uncertain = True
             break
@@ -36,7 +39,7 @@ def office_edge(values, expected, reverse):
 
 
 def office_initial(symbols, year, month, rule, *, pending=None):
-    """Use leave endpoints only. Never infer a different type of leave from a mixed run."""
+    """Keep each verified leave type. Only ordinary rest between anchors can inherit it."""
     days = calendar.monthrange(year+1911,month)[1]
     result = symbols.copy()
     rule = rule or {}
@@ -77,16 +80,26 @@ def office_initial(symbols, year, month, rule, *, pending=None):
         if not enough:
             continue
         span = range(first,finish+1)
-        if not any(codes[d]=="△" for d in span):
+        if not any(codes[d] in OFFICE_CODES and codes[d]!="○" for d in span):
             continue
-        if any(codes[d] not in ("△","○") for d in span):
+        if any(codes[d] not in OFFICE_CODES for d in span):
             raise ValueError("內勤連假含其他假別，請人工核對")
         red = rule.get("red")
         if (rule.get("month")!=f"{year}-{month:02d}" or not isinstance(red,list) or not red
                 or not all(type(d)==int and 1<=d<=days for d in red) or len(set(red))!=len(red)):
             raise ValueError("內勤連假缺有效辦公日曆")
         for day in range(max(1,first),min(days,finish)+1):
-            result[day] = "連○" if day in red else "連△"
+            kind = codes[day]
+            if kind=="○" and day not in red:
+                left_kind=next((codes[i] for i in range(day-1,first-1,-1) if codes[i]!="○"),None)
+                right_kind=next((codes[i] for i in range(day+1,finish+1) if codes[i]!="○"),None)
+                if left_kind!=right_kind:
+                    if pending is None:
+                        raise ValueError("內勤輪休前後假別不同，請核對")
+                    pending.add(day)
+                    continue
+                kind=left_kind
+            result[day] = "連○" if day in red else "連"+kind
     return result
 
 
@@ -364,13 +377,20 @@ def calendar_change(plan,pair,rows,item):
             or original!=item["original"] or len(set(original))!=len(original)
             or sum(map(int,re.findall(r"\d+",item["top"])))!=item["old"]):
         return
+    if item.get("exact"):
+        before=slots([e for e,_,_ in prior])
+        if (item.get("changes") or before!=item.get("beforeHours") or not original
+                or item["hours"]!=original or len(before)!=item["old"] or before==original
+                or any(h==0 for _,h,_ in prior) and (len(prior)!=1 or item["top"]!="休0")):
+            return
+        return Change(d,"calendar","",tuple(plan[4][d]),prior,item["top"],"")
     seen,cut = set(),set()
     for day,span,kind,_,_,dest in item["changes"]:
         if day!=d or seen.intersection(span) or not set(span)<=set(original):
             return
         seen.update(span)
         if repayment:
-            if kind!="paid" or not dest or len(item["changes"])!=1 or not item["old"]:
+            if kind!="paid" or not dest or not item["old"]:
                 return
             cut.update(span)
         elif restore:
@@ -495,7 +515,7 @@ def save_person(driver, db, year, month, plan, changes, check, *, direct=False, 
         if any(c.action=="shorten" and not any(i["day"]==c.day and matches_review(c,i) for i in review) for c in rest):
             raise ValueError("未確認休4調整")
         for c in rest:
-            if c.action=="calendar" and not any(i["day"]==c.day and i.get("changes")
+            if c.action=="calendar" and not any(i["day"]==c.day and (i.get("changes") or i.get("exact"))
                     and calendar_change(plan,current,[rt.RestPopupRow(e,h,None,ok) for e,h,ok in c.prior],i)==c
                     for i in review):
                 raise ValueError("異動時段未確認")
@@ -679,10 +699,10 @@ class Revision:
         return f"{self.day:02d}日　{before} → {after}（原排 {self.original or '上班'}）"
 
 
-def revision_items(plan,pair,baseline,year,month,protected,allow_future_swap=False,*,today=None):
+def revision_items(plan,pair,baseline,year,month,protected,allow_future_swap=False,public_days=(),*,today=None):
     from datetime import datetime,timedelta,timezone
     if today is None:
-        today = int(datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d"))
+        today = int((datetime.now(timezone(timedelta(hours=8)))-timedelta(hours=8)).strftime("%Y%m%d"))
     no,name,kind,symbols,by_day = plan
     if not pair or (pair[0] not in ("隊員","小隊長","副小隊長","分隊長","副分隊長")
                     or (pair[0]=="隊員")!=(kind!="幹部")):
@@ -698,6 +718,10 @@ def revision_items(plan,pair,baseline,year,month,protected,allow_future_swap=Fal
         slots = rest_slots(by_day.get(d,[]))
         reason = ""
         date = (year+1911)*10000+month*100+d
+        if (str(d) in public_days and target=="連公" and actual=="連補" and lower[d-1]=="公8"
+                and not slots and proof and proof[1]==actual and not proof[2]):
+            choices.append(Revision(d,actual,target,(),(),role,proof[0]))
+            continue
         if date<today:
             reason = "已過日期"
         elif lower[d-1].strip() or d in protected:
@@ -745,11 +769,14 @@ def save_schedule(driver,db,year,month,plan,review,pair,check,*,revision=False):
     edits,remove,insert = {},{},{}
     for item in review:
         d,target = item["day"],item["target"]
+        conversion=revision and target=="連公" and expected[d]=="連補" and lower[d-1]=="公8" and item["lower"]=="公8"
         if (item["no"]!=no or item["name"]!=name or (not revision and not item.get("personId")) or item["role"]!=role
-                or d in edits or target not in (("","○","⊙","△","連△","連○") if revision else ("","○")) or symbols[d]!=target
-                or expected[d]!=item["top"] or lower[d] or item["lower"] or (d not in by_day and not (revision and target))):
+                or d in edits or symbols[d]!=target or expected[d]!=item["top"]
+                or not conversion and (target not in (("","○","⊙","△","連△","連○") if revision else ("","○"))
+                                       or lower[d-1] or item["lower"])
+                or (d not in by_day and not (revision and target))):
             raise ValueError("身分、班表或勤務已變動")
-        old_leave = revision and expected[d] in ("○","⊙","△","連△","連○")
+        old_leave = conversion or revision and expected[d] in ("○","⊙","△","連△","連○")
         if old_leave and target:
             if by_day.get(d) or item["hours"] or item["before"]!="none":
                 raise ValueError("假別時段不符")
@@ -940,7 +967,8 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 candidates = {d:s for d,s in symbols.items() if d not in pending_days.get(name,())}
                 review_plan = (no,name,plan[2],candidates,plan[4])
                 options,blocked = revision_items(review_plan,pair,(baseline or {}).get(name,{}),year,month,
-                                                 (protected or {}).get(name,[]),allow_future_swap)
+                                                 (protected or {}).get(name,[]),allow_future_swap,
+                                                 (office_rule or {}).get("publicConversions",{}).get(name,[]))
                 if options:
                     records = popup(driver,name,year,month)
                     raw = table_rows(driver)
@@ -976,7 +1004,7 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 if not chosen or not all(c in options for c in chosen):
                     lines.append(f"{no} 番 {name}　勤務或保護條件已變動，該員跳過")
                     continue
-                review = [dict(no=no,name=name,role=c.role,day=c.day,target=c.symbol,top=c.top,lower="",
+                review = [dict(no=no,name=name,role=c.role,day=c.day,target=c.symbol,top=c.top,lower="公8" if c.symbol=="連公" else "",
                                before=list(c.before) if c.before else "none",hours=list(c.hours)) for c in chosen]
                 try:
                     check()
@@ -1012,21 +1040,22 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
             reviewed=approved[no,name] if correction=="rest" and approved is not None else ()
             changes, line = compare(plan, pair, rows, saved, correction, blocked, review=reviewed)
             if correction is False:
-                converted = [d for d,s in symbols.items() if s in ("連△","連○")]
+                converted = [d for d,s in symbols.items() if s.startswith("連")]
                 blanks = {c.day for c in changes if c.action=="leave"}
                 if any(d not in blanks and (not pair or compact(pair[1][d-1])!=symbols[d]) for d in converted):
                     lines.append(f"{no} 番 {name}　內勤連假與既有紀錄衝突，該員跳過")
                     continue
             if correction=="rest" and approved is not None:
                 chosen = {item["day"]:item for item in reviewed}
-                changes = tuple(c for c in changes if c.day in chosen and not chosen[c.day].get("changes") and pair[0]==chosen[c.day]["role"]
+                changes = tuple(c for c in changes if c.day in chosen and not chosen[c.day].get("changes") and not chosen[c.day].get("exact") and pair[0]==chosen[c.day]["role"]
                                 and matches_review(c,chosen[c.day]))
                 for item in reviewed:
-                    if item.get("changes") and not symbols[item["day"]]:
+                    if (item.get("changes") or item.get("exact")) and not symbols[item["day"]]:
                         candidate = calendar_change(plan,pair,rows,item)
                         if candidate:
                             changes += (candidate,)
-                if any(v.get("partner") and chosen.get(v["partner"],{}).get("partner")!=v["day"] for v in reviewed):
+                if any(d not in chosen or v["day"] not in chosen[d].get("partners",[chosen[d].get("partner")])
+                       for v in reviewed for d in v.get("partners",[v.get("partner")]) if d):
                     raise ValueError("未休及補回須一併校正")
                 changes=tuple(sorted(changes,key=lambda c:not chosen[c.day].get("repayment")))
                 if len(changes)!=len(chosen) or not month_safe(reviewed,pair,year,month):

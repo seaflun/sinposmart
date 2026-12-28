@@ -7,6 +7,38 @@ from app_core.overtime import audit, defaults, Person, classify
 
 
 class TestOvertime(unittest.TestCase):
+    def test_exact_rest_respects_live_detail_and_target(self):
+        from app_core import team_monthly as t
+        rt=t.rt
+        pair=("隊員",["休3"],[""],1,3)
+        plan=(23,"甲","A班",{1:""},{1:[rt.build_entry(1,17,19,31)]})
+        review=dict(role="隊員",top="休3",lower="",hours=[17,18],original=[17,18],day=1,exact=True,
+                    beforeHours=[16,17,18],old=3)
+        def check(h):
+            rows=[rt.RestPopupRow(rt.build_entry(1,h,h+3,31),3,None,True)]
+            return t.calendar_change(plan,pair,rows,review)
+        self.assertEqual(check(16).entries[0].start_hour,17)
+        self.assertIsNone(check(15))
+        review.update(changes=[[1,[18],"paid","出勤","2026-12-22","2026-12-28"],
+                               [1,[16],"missed","出勤","2026-12-28",""]],original=[16,17,18],exact=False)
+        plan[4][1]=[rt.build_entry(1,16,19,31)]
+        self.assertEqual(check(16).entries[0].hours,2)
+
+    def test_confirmed_office_conversion(self):
+        from app_core.team_monthly import revision_items
+        pair=("隊員",["連補"],["公8"])
+        args=((1,"甲","A班",{1:"連公"},{}),pair,{"1":["補","連補",[]]},115,12,[1])
+        self.assertFalse(revision_items(*args)[0])
+        self.assertEqual(revision_items(*args,public_days=["1"])[0][0].symbol,"連公")
+        pair[2][0]="補8"
+        self.assertFalse(revision_items(*args,public_days=["1"])[0])
+
+    def test_review_mix_initial(self):
+        from app_core.team_monthly import office_initial
+        rule=dict(month="116-01",red=[2,4,6])
+        self.assertEqual(list(office_initial(dict(enumerate(["補","○","公","○","喪","○","病"],1)),116,1,rule).values()),
+                         ["連補","連○","連公","連○","連喪","連○","連病"])
+
     def test_preview_leave_windows(self):
         from unittest.mock import Mock,patch
         from app_core import overtime_browser as app
@@ -497,6 +529,23 @@ class TestOvertime(unittest.TestCase):
         p.moves[0][2]=3
         self.assertIn("無效",audit(p,defaults(116))[0])
 
+    def test_review_installments(self):
+        import openpyxl
+        from app_core.overtime_browser import read_changes
+        from unittest.mock import patch
+        for dates,periods,expected in [("12/5\n12/8","14-15\n18-19",[5,8]),("12/5","14-15",[5,0]),
+                                        ("12/5\n12/8","14-16\n18-19",[])]:
+            wb=openpyxl.Workbook()
+            wb.active.title="115年"
+            wb.active.append(["姓名","日期","未休時段","時數","原因","補回日期","補回時段"])
+            wb.active.append(["甲","12/3","08-10",2,"救護",dates,periods])
+            p=Person("甲","隊員",[""]*31,[""]*31)
+            p._rest_slots={3:[8,9],5:[8,9,14,15],8:[8,9,18]}
+            with patch("app_core.overtime_browser.export_book",return_value=(wb,"id")):
+                read_changes("id",[p],115,12)
+            self.assertEqual([r[3] for r in p.rest_sheet],expected)
+            self.assertEqual([h for r in p.rest_changes if r[2]=="missed" for h in r[1]], [8,9] if expected else [])
+
     def test_match_fire_days_against_excel(self):
         from app_core.overtime_browser import read_changes
         from unittest.mock import patch
@@ -517,7 +566,7 @@ class TestOvertime(unittest.TestCase):
             p=read(src,to,plan)
             self.assertEqual(p.rest_sheet,[[5,2,"火警",11]])
             self.assertEqual([r[0] for r in p.rest_changes],[5,11])
-        self.assertEqual(read("12/05","12/11",{**plan,4:[30,31]}).rest_sheet,[[5,2,"火警",11]])
+        self.assertFalse(read("12/05","12/11",{**plan,4:[30,31]}).rest_sheet)
         for ambiguous in ({**plan,5:[30]},{**plan,5:[8,9]}):
             p=read("12/05","12/11",ambiguous)
             self.assertFalse(p.rest_changes)
@@ -845,6 +894,15 @@ class TestOvertime(unittest.TestCase):
         self.assertEqual(match(9,rows)["state"],"符合")
         self.assertEqual(match(9,rows[:1])["state"],"工時不符")
         self.assertEqual(match(12,rows)["state"],"查無通報")
+
+    def test_role_hours_require_explicit_assignment(self):
+        from app_core.overtime_browser import notice_match
+        source=("115-11",25,10,"a"*36,"化災搶救基礎班","12月8日\n學員工時9至12時\n教官工時8至12時")
+        def check(reason):
+            return notice_match([source],115,12,8,"化災搶救基礎班"+reason,[("公假","08–12","4","")])["state"]
+        self.assertEqual(check("教官"),"符合")
+        self.assertEqual(check(""),"工時不符")
+        self.assertEqual(check("助教"),"查無通報")
 
     def test_completed_records_with_all_forms_preselected(self):
         from unittest.mock import MagicMock, patch

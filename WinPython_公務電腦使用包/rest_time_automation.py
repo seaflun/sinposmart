@@ -83,6 +83,7 @@ MONTHLY_BASE_SYMBOLS = {
     "公": "公",
     "消": "消",
     "喪": "喪",
+    "病": "病",
     "心": "❤",
 }
 MONTHLY_BASE_HOURLY_SYMBOL = re.compile(r"[休公補消喪心❤停△⊙○][0-9０-９]+")

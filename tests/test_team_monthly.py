@@ -180,7 +180,10 @@ class TestTeam(unittest.TestCase):
         for bad in (None,dict(rule,red=[]),dict(rule,month="115-01")):
             with self.assertRaises(ValueError):
                 apply(bad)
-        for code in ("⊙","消","補","公"):
+        for code in ("補","公","病","喪","❤"):
+            symbols[20]=code
+            self.assertEqual(apply()[20],"連"+code)
+        for code in ("⊙","消"):
             symbols[20]=code
             with self.assertRaises(ValueError):
                 apply()

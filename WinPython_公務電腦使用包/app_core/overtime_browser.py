@@ -369,7 +369,7 @@ def revision_detail(code,record):
     if len(record)<7 or record[6].strip():
         return False
     label = record[1].replace("（","(").replace("）",")")
-    labels = {"○":("輪休",),"⊙":("月輪休","月休"),"△":("請假","請休","休假","請假(休假)","請假(請休)"),
+    labels = {"連補":("連休(補休)",),"連公":("連休(公假)",),"○":("輪休",),"⊙":("月輪休","月休"),"△":("請假","請休","休假","請假(休假)","請假(請休)"),
               "連△":("連休(請休)","連休(休假)","連休(請假)","連請"),"連○":("連休","連休(輪休)","連續輪休")}
     if code.startswith("休"):
         return label=="休息"
@@ -390,7 +390,7 @@ def table_rows(driver):
 
 def stats_range(year, month, today=None):
     from datetime import timezone
-    today = today or datetime.now(timezone(timedelta(hours=8))).date()
+    today = today or (datetime.now(timezone(timedelta(hours=8)))-timedelta(hours=8)).date()
     first = today.replace(day=1)
     end = today if (year+1911,month)==(today.year,today.month) else first-timedelta(days=1)
     if (year+1911,month)!=(end.year,end.month) or (end!=today and today.day>5):
@@ -811,7 +811,7 @@ def preview_leave(driver, year, month, first, check):
     result = {}
     for _,name,top in first:
         days = {d for d,value in enumerate(top,1) if value.strip() and
-                (d==1 or re.fullmatch(r"休\d+",top[d-2].strip())) and
+                (d==1 or ("休" in top[d-2] and not re.search("[○⊙消]",top[d-2]))) and
                 not re.fullmatch(r"(?:休\d+|停\d+|連?[○⊙消]|月補|消防節假?|\s)+",value)}
         if not days:
             result[name] = []
@@ -825,7 +825,18 @@ def preview_leave(driver, year, month, first, check):
             if not re.search(r"姓名[:：]?"+re.escape(name)+rf"月份[:：]?{year}{month:02}(?!\d)",header):
                 continue
             windows,seen = [],set()
-            for row in table_rows(driver):
+            records=list(table_rows(driver))
+            for d in tuple(days):
+                if d==1 or re.fullmatch(r"(?:休\d+)+","".join(top[d-2].split())):
+                    continue
+                prior=[r for r in records if len(r)>=7 and r[2].isdigit() and int(r[2])==d-1]
+                if not prior:
+                    days.remove(d)
+                    continue
+                if any(re.fullmatch(r"0?8(?::00)?|0?7:59",r[4]) and r[1] not in ("休息","停休")
+                       for r in prior):
+                    days.remove(d)
+            for row in records:
                 if len(row)<7 or not row[2].isdigit() or int(row[2]) not in days:
                     continue
                 _,kind,day,start,end = row[:5]
@@ -1678,19 +1689,22 @@ def calendar_span(date, period):
 
 
 def match_rest_day(person,written,converted,slots,local,edges,reserve=0):
-    """Prefer the date on the sheet. Only an early morning can fall back one duty day."""
+    """Accept duty or civil dates only when Excel resolves them uniquely."""
     if not reserve and not (local(written) or local(converted)):
         return converted
+    matched=[]
     for date in dict.fromkeys((written,converted)):
         if local(date):
             hours = getattr(person,"_rest_slots",{}).get(date.day,[])
         else:
             hours = edges.get(date.isoformat(),{}).get(person.name)
             if hours is None:
-                raise ValueError("相鄰月份缺少原班表")
+                continue
         if isinstance(hours,list) and set(slots)<=set(hours) and len(set(hours))-len(slots)>=reserve:
-            return date
-    raise ValueError("原班表時段或加休時數不符")
+            matched.append(date)
+    if len(matched)==1:
+        return matched[0]
+    raise ValueError("原班表時段或加休時數不符或日期不唯一")
 
 
 def read_changes(key,people,year,month,edges=None,rule=None):
@@ -1728,57 +1742,73 @@ def read_changes(key,people,year,month,edges=None,rule=None):
                 try:
                     civil = change_date(data[label],tab)
                     start,slots = calendar_span(civil,data["未休時段"])
-                    paid = data["補回日期"]
-                    dest = change_date(paid,tab) if paid else None
-                    if dest and civil.month==12 and dest.month==1 and dest.year==civil.year and re.fullmatch(r"\d{1,2}[./-]\d{1,2}",str(paid)):
-                        dest = dest.replace(year=civil.year+1)
-                    end,returned = dest,[]
-                    if dest and data.get("補回時段"):
-                        end,returned = calendar_span(dest,data["補回時段"])
-                    if not any(local(d) for d in (civil,start,dest,end)):
+                    def lines(value):
+                        if value is None or value=="":
+                            return []
+                        return value.strip().splitlines() if isinstance(value,str) else [value]
+                    dates,spans=lines(data["補回日期"]),lines(data.get("補回時段"))
+                    precise="補回時段" in header
+                    if len(dates)>24 or (precise and len(dates)!=len(spans)):
+                        raise ValueError
+                    portions=[]
+                    for j,paid in enumerate(dates):
+                        dest=change_date(paid,tab)
+                        if (civil.month==12 and dest.month==1 and dest.year==civil.year
+                                and re.fullmatch(r"\d{1,2}[./-]\d{1,2}",str(paid).strip())):
+                            dest=dest.replace(year=civil.year+1)
+                        end,returned=calendar_span(dest,spans[j]) if precise else (dest,[])
+                        portions.append((dest,end,returned))
+                    if not any(local(d) for d in (civil,start)) and not any(
+                            local(d) or local(e) for d,e,_ in portions):
                         continue
-                    if "補回時段" in header:
-                        try:
-                            side = "未休"
-                            start = match_rest_day(p,civil,start,slots,local,edges or {})
-                            if not local(start) and not (local(dest) or local(end)):
-                                continue
-                            if returned:
-                                side = "補回"
-                                end = match_rest_day(p,dest,end,returned,local,edges or {},daily(p,dest))
-                        except ValueError:
-                            p.warnings.append(f"休息異動表{tab}年第 {i} 列{side}日期、時段或可用加休與原班表不符，待核")
-                            continue
-                    if not local(start) and not local(end):
-                        continue
-                    why = str(data["原因"] or "").strip()
-                    if (not why or len(why)>40 or not why.isprintable() or (end and end<=start)
-                            or (returned and len(returned)!=len(slots))
+                    why=str(data["原因"] or "").strip()
+                    if (not why or len(why)>40 or not why.isprintable()
                             or (data.get("時數") not in (None,"") and float(data["時數"])!=len(slots))):
                         raise ValueError
-                    if "補回時段" not in header:
+                    if not precise:
+                        if len(portions)>1:
+                            raise ValueError
+                        end=portions[0][1] if portions else None
                         if local(start):
                             records[p.name].append([start.day,len(slots),why,end.day if local(end) else 0])
                             if end and not local(end):
                                 p.warnings.append(f"{start.day}日異動表跨月補回，缺補回時段待核")
                         continue
-                    if bool(dest)!=bool(returned) or (not dest and data.get("補回時段")):
-                        raise ValueError
-                    evidence = [why,civil.isoformat(),dest.isoformat() if dest else ""]
-                    if returned:
-                        credits[p.name].append((end,returned,tuple(evidence)))
-                    if local(start):
-                        cross = end and not local(end)
-                        changes[p.name].append([start.day,slots,"away" if cross else "missed",*evidence])
-                        if not cross:
-                            records[p.name].append([start.day,len(slots),why,end.day if end else 0])
-                    if local(end):
-                        changes[p.name].append([end.day,returned,"paid" if local(start) else "return",*evidence])
+                    start=match_rest_day(p,civil,start,slots,local,edges or {})
+                    pieces=[]
+                    offset=0
+                    for dest,end,returned in portions:
+                        if local(dest) or local(end) or local(start):
+                            end=match_rest_day(p,dest,end,returned,local,edges or {},daily(p,dest))
+                        if end<=start or offset+len(returned)>len(slots):
+                            raise ValueError
+                        pieces.append((end,returned,slots[offset:offset+len(returned)]))
+                        offset+=len(returned)
+                    if offset<len(slots):
+                        pieces.append((None,[],slots[offset:]))
+                    # Validate the entire row before exposing any portion to a correction.
+                    for end,returned,missed in pieces:
+                        evidence=[why,start.isoformat(),end.isoformat() if end else ""]
+                        if returned and (local(start) or local(end)):
+                            credits[p.name].append((end,returned,tuple(evidence)))
+                        if local(start):
+                            cross=end and not local(end)
+                            changes[p.name].append([start.day,missed,"away" if cross else "missed",*evidence])
+                            if not cross:
+                                records[p.name].append([start.day,len(missed),why,end.day if end else 0])
+                        if local(end):
+                            changes[p.name].append([end.day,returned,"paid" if local(start) else "return",*evidence])
                 except (ValueError,TypeError,OverflowError):
                     p.warnings.append(f"休息異動表{tab}年第 {i} 列日期、時段或時數待核")
     finally:
         book.close()
     for p in people:
+        seen=set()
+        for day,hours,*_ in changes[p.name]:
+            if any((day,h) in seen for h in hours):
+                p.warnings.append(f"休息異動表{day}日異動時段重疊，待核")
+                break
+            seen.update((day,h) for h in hours)
         by_day = defaultdict(list)
         for date,span,_ in credits[p.name]:
             by_day[date].extend(span)
@@ -1879,16 +1909,35 @@ def full_public_day(entries, slots):
 
 
 def notice_match(rows, year, month, day, reason, entries):
-    key = training_key(reason)
+    roles = r"教官|助教|講師|工作人員|器材支援|支援所需"
+    role = re.search(roles,reason)
+    key = training_key(re.sub(roles,"",reason))
     matches = []
     if len(key)>=4:
         for ym,tab,row,identifier,title,body in rows:
-            if key not in training_key(title) or re.search("教官及助教|器材支援|支援所需",title):
+            if key not in training_key(title):
+                continue
+            staff = re.search(roles,title)
+            if staff and (not role or role[0] not in title):
+                continue
+            specific=[line for line in body.splitlines() if "工時" in line and re.search(roles,line)]
+            if role and not staff and not any(role[0] in line for line in specific):
+                continue
+            if role and specific:
+                hours_text="\n".join(line for line in specific if role[0] in line)
+            elif role:
+                hours_text=body
+            else:
+                hours_text="\n".join(line for line in body.splitlines() if line not in specific)
+            if role and not hours_text:
                 continue
             ordinal = training_dates(body,year,month).get(day)
             if not ordinal:
                 continue
-            slots = notice_hours(body,ordinal)
+            slots = notice_hours(hours_text,ordinal)
+            if role and len({tuple(notice_hours(line,ordinal)) for line in hours_text.splitlines()
+                             if "工時" in line and notice_hours(line,ordinal)})>1:
+                return dict(state="通報衝突")
             if not title.strip() or re.search(r"[a-z][1289]\d{8}|tyfd\d+|https?://",title,re.I):
                 continue
             excerpt = " ".join(line.strip() for line in body.splitlines()

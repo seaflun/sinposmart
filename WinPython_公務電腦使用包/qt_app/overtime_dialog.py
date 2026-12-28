@@ -316,7 +316,7 @@ def bind_task(task, directory):
 
 
 def attendance_today():
-    return datetime.now(timezone(timedelta(hours=8))).date()
+    return (datetime.now(timezone(timedelta(hours=8)))-timedelta(hours=8)).date()
 
 
 def reuse_attendance(before,fresh):
@@ -536,7 +536,7 @@ def process(task, auth, root, workbook, progress, cancelled):
                         if len(rows)!=1 or len(rows[0])!=4 or rows[0][3].strip():
                             raise ValueError("invalid")
                         kind,span,hours,_ = rows[0]
-                        if board.get((name,day))=="revision" and cell in ("○","△","⊙","連○","連△"):
+                        if board.get((name,day))=="revision" and cell in ("○","△","⊙","連○","連△","連補","連公"):
                             from app_core.overtime_browser import revision_detail
                             if span!="08–20" or not revision_detail(cell,["",kind,str(day),"08","20",hours,""]):
                                 raise ValueError("invalid")
@@ -1478,7 +1478,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.28.0930"
+WORKER_VERSION = "2026.12.28.1847"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
