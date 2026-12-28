@@ -1105,6 +1105,8 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 if len(verified_days)!=len(confirmed_days):
                     lines.append("部分日期回讀未確認，請使用查詢勤務系統，勿重送。")
                 readback.update(firstRows=first,reference=reference,confirmedDays=verified_days)
+                from app_core.overtime_browser import preview_leave
+                readback["leaveAtEight"] = preview_leave(driver,year,month,first,check)
             except Exception:
                 lines.append("第一列回讀未確認，請使用查詢勤務系統，勿重送。")
         return preview, "\n".join([heading, *lines])

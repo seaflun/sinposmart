@@ -805,8 +805,56 @@ def base_failure(driver, selected, stage):
     return BaseReadError(stage)
 
 
+def preview_leave(driver, year, month, first, check):
+    """Read only relevant leave windows. Never send free-text reasons to the preview."""
+    import rest_time_automation as rt
+    result = {}
+    for _,name,top in first:
+        days = {d for d,value in enumerate(top,1) if value.strip() and
+                (d==1 or re.fullmatch(r"休\d+",top[d-2].strip())) and
+                not re.fullmatch(r"(?:休\d+|停\d+|連?[○⊙消]|月補|消防節假?|\s)+",value)}
+        if not days:
+            result[name] = []
+            continue
+        check()
+        main = driver.current_window_handle
+        try:
+            link = rt.find_person_link(driver,"",target_name=name,strict_target_name=True)
+            rt.open_person_popup(driver,link)
+            header = re.sub(r"\s+","",driver.find_element(By.TAG_NAME,"body").text)
+            if not re.search(r"姓名[:：]?"+re.escape(name)+rf"月份[:：]?{year}{month:02}(?!\d)",header):
+                continue
+            windows,seen = [],set()
+            for row in table_rows(driver):
+                if len(row)<7 or not row[2].isdigit() or int(row[2]) not in days:
+                    continue
+                _,kind,day,start,end = row[:5]
+                if not kind or kind in ("休息","停休") or "輪休" in kind or "消防節" in kind or "月補" in kind:
+                    continue
+                if not re.fullmatch(r"(?:[01]?\d|2[0-3])(?::[0-5]\d)?",start):
+                    continue
+                day = int(day)
+                if not re.fullmatch(r"0?8(?::00)?",start):
+                    seen.add(day)
+                    continue
+                if not re.fullmatch(r"(?:[01]?\d|2[0-3])(?::[0-5]\d)?|24(?::00)?",end):
+                    continue
+                seen.add(day)
+                hour,_,minute = end.partition(":")
+                windows.append([day,kind,hour.zfill(2)+(":"+minute if minute and minute!="00" else "")])
+            result[name] = windows + [[day] for day in sorted(days-seen)]
+        except InterruptedError:
+            raise
+        except Exception:
+            continue  # Missing evidence leaves this member unchecked, never a false all-clear.
+        finally:
+            if driver.current_window_handle != main:
+                rt.close_current_popup(driver,main)
+    return result
+
+
 def collect(year, month, credentials, path, progress, cancelled, selected=None, *, include_stats=False,
-            sync=None, base_only=False, sync_leader=None):
+            sync=None, base_only=False, sync_leader=None, leave_at_eight=None):
     import rest_time_automation as rt
     from duty_rehearsal import login
 
@@ -884,6 +932,12 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None, 
             stage = "pairs"
             people = parse_base(rows, days)
             if base_only:
+                if leave_at_eight is not None:
+                    def check():
+                        if cancelled():
+                            raise InterruptedError
+                    first = [(None,p.name,p.top) for p in people]
+                    leave_at_eight.update(preview_leave(driver,year,month,first,check))
                 return people
             if selected is not None:
                 people = [p for p in people if p.name in selected]

@@ -815,7 +815,7 @@ def run_smart(send,task,auth,cancelled,workbook,directory):
             raise ValueError("unexpected readback")
         result["verified"].extend(report)
         if part["mode"]=="revision":
-            for key in ("firstRows","reference","confirmedDays","source"):
+            for key in ("firstRows","reference","confirmedDays","source","leaveAtEight"):
                 if key in message:
                     result[key]=message[key]
     try:
@@ -1206,7 +1206,8 @@ def sheet_reference(extra, year, number, rows):
 def duty_view(month, credentials, cancelled, extra=None):
     from app_core.overtime_browser import collect
     year, number = map(int,month.split("-"))
-    people = collect(year,number,credentials,None,lambda _:None,cancelled,base_only=True)
+    windows = {}
+    people = collect(year,number,credentials,None,lambda _:None,cancelled,base_only=True,leave_at_eight=windows)
     if not people:
         return "勤務基準表無法核對，未取得人員。"
     try:
@@ -1218,6 +1219,7 @@ def duty_view(month, credentials, cancelled, extra=None):
         numbers = {}
     if extra is not None:
         extra["firstRows"] = [[numbers.get(p.name),p.name,list(p.top)] for p in people]
+        extra["leaveAtEight"] = windows
     filled = sum(any(cell.strip() for cell in p.top) for p in people)
     lines = [f"{month} 勤務基準表第一列（唯讀）｜{len(people)} 人，{filled} 人有內容，{len(people)-filled} 人全月空白。尚未比對 Excel。"]
     for person in sorted(people,key=lambda p:numbers.get(p.name,999)):
@@ -1476,7 +1478,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.27.0935"
+WORKER_VERSION = "2026.12.28.0930"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

@@ -7,6 +7,28 @@ from app_core.overtime import audit, defaults, Person, classify
 
 
 class TestOvertime(unittest.TestCase):
+    def test_preview_leave_windows(self):
+        from unittest.mock import Mock,patch
+        from app_core import overtime_browser as app
+        driver=Mock(current_window_handle="main")
+        driver.find_element.return_value.text="姓名：甲 月份：11601"
+        first=[[1,"甲",["休2","補","休4","公","休0","事","休2","病","休1","△","休2","❤","休2","婚","休2","消","休2","連○","休2","補","休2","事"]],
+               [2,"乙",["休0","○","⊙","消","休4","連○","○\n停1"]]]
+        rows=[["",kind,str(day),start,end,"1","私人事由"] for day,kind,start,end in [
+            (2,"補休","08","12"),(4,"公假","09","12"),(6,"事假","08:00","09:00"),
+            (8,"病假","08:30","12"),(10,"請休","08","08"),(12,"身心調適假","8","17"),
+            (14,"婚假","13","17"),(16,"消防節","08","20"),(18,"連休(輪休)","08","20"),
+            (20,"補休","08","08:30"),
+            (2,"休息","08","10"),(2,"停休","08","09")]]
+        with patch("rest_time_automation.find_person_link"),patch("rest_time_automation.open_person_popup") as opened,patch.object(
+                app,"table_rows",return_value=rows):
+            result=app.preview_leave(driver,116,1,first,lambda:None)
+            self.assertEqual(result,{"甲":[[2,"補休","12"],[6,"事假","09"],[10,"請休","08"],[12,"身心調適假","17"],
+                                           [20,"補休","08:30"],[22]],"乙":[]})
+            opened.assert_called_once()
+            driver.find_element.return_value.text="姓名：乙 月份：11601"
+            self.assertNotIn("甲",app.preview_leave(driver,116,1,first,lambda:None))
+
     def test_duty_view_without_excel(self):
         from unittest.mock import Mock,patch
         from qt_app import overtime_dialog as q
@@ -31,6 +53,8 @@ class TestOvertime(unittest.TestCase):
                 write.assert_not_called()
             msg=send.call_args.args[0]
             self.assertFalse(msg["ready"])
+            if msg.get("firstRows"):
+                self.assertEqual(msg["leaveAtEight"],{"甲":[],"乙":[]})
             return msg["text"]
         text=run()
         self.assertIn("10 番 乙｜休2 02",text)
