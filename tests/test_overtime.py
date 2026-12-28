@@ -24,6 +24,56 @@ class TestOvertime(unittest.TestCase):
         plan[4][1]=[rt.build_entry(1,16,19,31)]
         self.assertEqual(check(16).entries[0].hours,2)
 
+        review["changes"][1][-1]="2026-12-30"
+        review["original"]=[17,18]
+        plan[4][1]=[rt.build_entry(1,17,19,31)]
+        self.assertEqual(check(16).entries[0].start_hour,17)
+        self.assertIsNone(check(15))
+
+    def test_recheck_unchanged_days_of_chain(self):
+        from app_core import team_monthly as t
+        rt=t.rt
+        pair=("隊員",["休1","休3"],["",""])
+        item={"linkedHours":[[1,[11]]]}
+        def check(hour):
+            row=rt.RestPopupRow(rt.build_entry(1,hour,hour+1,31),1,None,True)
+            return t.linked_hours_match(pair,[row],item)
+        self.assertTrue(check(11))
+        self.assertFalse(check(10))
+        pair[2][0]="請8"
+        self.assertFalse(check(11))
+
+    def test_updated_sheet_chain(self):
+        from app_core.overtime_browser import read_changes
+        from unittest.mock import patch
+        import openpyxl
+        def query(plan,span="16-17"):
+            book=openpyxl.Workbook()
+            sheet=book.active
+            sheet.title="115年"
+            sheet.append(["姓名","未休日期","未休時段","時數","原因","補回日期","補回時段"])
+            sheet.append(["甲","12/28",span,1,"火警","12/30","12-13"])
+            sheet.append(["甲","12/22","10-11",1,"救護","12/28","18-19"])
+            p=Person("甲","隊員",[""]*31,[""]*31)
+            p._rest_slots={22:[10,11],28:plan,30:[10,11,12]}
+            with patch("app_core.overtime_browser.export_book",return_value=(book,"id")):
+                read_changes("id",[p],115,12)
+            return p
+        p=query([17,18])
+        self.assertFalse(p.warnings)
+        self.assertEqual(len(p.rest_changes),4)
+        self.assertEqual(p._rest_slots[28],[17,18])
+        p.top[21],p.top[27],p.top[29]="休1","休2","休3"
+        p.plan={22:2,28:2,30:3}
+        p.moves=[[22,30,1,"救護"]]
+        self.assertIn("已補足",audit(p,defaults(115))[0])
+        p.rest_changes.pop()
+        self.assertIn("遞補無效",audit(p,defaults(115))[0])
+        self.assertTrue(query([16,17]).warnings)
+        self.assertTrue(query([17,18],"18-19").warnings)
+        self.assertTrue(query([18]).warnings)
+        self.assertTrue(query([17,18],None).warnings)
+
     def test_confirmed_office_conversion(self):
         from app_core.team_monthly import revision_items
         pair=("隊員",["連補"],["公8"])

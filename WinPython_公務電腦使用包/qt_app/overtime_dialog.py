@@ -942,6 +942,11 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                     raise ValueError("restSheet")
                 if p.warnings or [r for r in p.rest_changes if r[0]==item["day"]]!=item.get("changes",[]):
                     raise ValueError("restSheet")
+                linked=item.get("linkedChanges",[])
+                if linked:
+                    linked_days={r[0] for r in linked}
+                    if [r for r in p.rest_changes if r[0] in linked_days]!=linked:
+                        raise ValueError("restSheet")
                 for proof in item.get("settled",[]):
                     missed,paid=proof["missed"],proof["paid"]
                     if ([r for r in p.rest_changes if r[0]==missed[0]]!=[missed]
@@ -1478,7 +1483,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.28.1847"
+WORKER_VERSION = "2026.12.28.1942"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

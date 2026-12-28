@@ -1774,12 +1774,19 @@ def read_changes(key,people,year,month,edges=None,rule=None):
                             if end and not local(end):
                                 p.warnings.append(f"{start.day}日異動表跨月補回，缺補回時段待核")
                         continue
-                    start=match_rest_day(p,civil,start,slots,local,edges or {})
+                    # A scheduler may have removed the missed slots from Excel already.
+                    # Defer the daily balance check until all rows (in any order) are known.
+                    plan=getattr(p,"_rest_slots",{}).get(start.day)
+                    removed=(local(start) and start==civil and plan and not set(plan).intersection(slots)
+                             and len(portions)==1 and local(portions[0][1]) and len(portions[0][2])==len(slots))
+                    if not removed:
+                        start=match_rest_day(p,civil,start,slots,local,edges or {})
                     pieces=[]
                     offset=0
                     for dest,end,returned in portions:
                         if local(dest) or local(end) or local(start):
-                            end=match_rest_day(p,dest,end,returned,local,edges or {},daily(p,dest))
+                            reserve=0 if dest==end and local(end) else daily(p,dest)
+                            end=match_rest_day(p,dest,end,returned,local,edges or {},reserve)
                         if end<=start or offset+len(returned)>len(slots):
                             raise ValueError
                         pieces.append((end,returned,slots[offset:offset+len(returned)]))
@@ -1813,14 +1820,32 @@ def read_changes(key,people,year,month,edges=None,rule=None):
         for date,span,_ in credits[p.name]:
             by_day[date].extend(span)
         conflicts = set()
+        restored={}
+        for day,span,kind,_,start,end in changes[p.name]:
+            if kind!="missed":
+                continue
+            plan=p._rest_slots.get(day,[])
+            if set(span)<=set(plan):
+                continue
+            date=datetime.fromisoformat(start).date()
+            paid=by_day.get(date,[])
+            if (not end or not plan or set(span).intersection(plan) or day in restored
+                    or sum(r[0]==day and r[2]=="missed" for r in changes[p.name])!=1
+                    or len(set(plan))+len(span)!=daily(p,date)+len(paid)):
+                conflicts.add(date)
+                p.warnings.append(f"休息異動表{day}日未休與已調整班表無法核對")
+            else:
+                restored[day]=len(span)
         for date,hours in by_day.items():
             plan = p._rest_slots[date.day] if local(date) else edges[date.isoformat()][p.name]
-            if len(set(hours))!=len(hours) or len(hours)+daily(p,date)>len(set(plan)):
+            capacity=len(set(plan))+(restored.get(date.day,0) if local(date) else 0)
+            if len(set(hours))!=len(hours) or len(hours)+daily(p,date)>capacity:
                 conflicts.add(date)
                 p.warnings.append(f"休息異動表{date:%m/%d}補回重疊或合計超過原排加休，待核")
         blocked = {key for date,_,key in credits[p.name] if date in conflicts}
         bad_days = {date.day for date in conflicts if local(date)}
-        p.rest_sheet = [r for r in records[p.name] if r[3] not in bad_days]
+        blocked.update(tuple(r[3:]) for r in changes[p.name] if r[0] in bad_days)
+        p.rest_sheet = [r for r in records[p.name] if r[0] not in bad_days and r[3] not in bad_days]
         p.rest_changes = [r for r in changes[p.name] if tuple(r[3:]) not in blocked]
 
 

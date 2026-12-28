@@ -360,6 +360,21 @@ def month_safe(items,pair,year=None,month=None,today=None):
                and type(item.get("floor"))==int and (open_month or after>=item["floor"]) for item in cuts)
 
 
+def linked_hours_match(pair,rows,item):
+    """Check the other days of a linked repayment before changing any row."""
+    for day,expected in item.get("linkedHours",[]):
+        live=[r.key for r in rows if r.entry.duty_day==day]
+        if (not live or compact(pair[2][day-1]) or not re.fullmatch(r"(休\d+)+",compact(pair[1][day-1]))
+                or sum(map(int,re.findall(r"\d+",pair[1][day-1])))!=len(expected)
+                or any(not ok or entry.hours!=hours for entry,hours,ok in live)):
+            return False
+        actual=sorted(h for entry,_,_ in live for h in range(rt.duty_relative_hour(entry.start_hour),
+                      rt.duty_relative_hour(entry.start_hour)+entry.hours))
+        if actual!=expected:
+            return False
+    return True
+
+
 def calendar_change(plan,pair,rows,item):
     """Rebuild a reviewed cut or restoration from the exact duty-day slots."""
     d = item["day"]
@@ -385,6 +400,11 @@ def calendar_change(plan,pair,rows,item):
             return
         return Change(d,"calendar","",tuple(plan[4][d]),prior,item["top"],"")
     seen,cut = set(),set()
+    missed=[r for r in item["changes"] if r[2]=="missed"]
+    if (not restore and len(missed)==1 and missed[0][5] and original and item["hours"]==original
+            and not set(missed[0][1]).intersection(original)):
+        # The live detail must still equal the exact pre-edit schedule.
+        original=sorted(original+missed[0][1])
     for day,span,kind,_,_,dest in item["changes"]:
         if day!=d or seen.intersection(span) or not set(span)<=set(original):
             return
@@ -524,6 +544,8 @@ def save_person(driver, db, year, month, plan, changes, check, *, direct=False, 
     rows = popup(driver, name, year, month)
     if direct and review:
         for item in review:
+            if not linked_hours_match(current,rows,item):
+                raise ValueError("連動日期的休息明細已變動")
             if item.get("settled"):
                 prior={d for d,v in enumerate(current[1][:item["day"]-1],1) if "休0" in compact(v)}
                 if prior!=verified_zero_days(plan,current,rows,item):

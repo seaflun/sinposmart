@@ -177,6 +177,18 @@ def sheet_credit(p):
                 paid.remove(match)
                 credit[src,dest] += amount
                 break
+    # A saved net transfer consumes both matching sheet entries just once.
+    counts=Counter(r[0] for r in p.rest_changes)
+    for src,dest,h,_ in p.moves:
+        if counts[src]!=1 or counts[dest]!=1:
+            continue
+        for a,via in list(credit):
+            if (a==src and src<via<dest and counts[via]==2
+                    and credit[src,via]==credit[via,dest]==h
+                    and not any(via in move[:2] for move in p.moves)):
+                del credit[src,via],credit[via,dest]
+                credit[src,dest]=h
+                break
     return credit
 
 
