@@ -132,6 +132,22 @@ class TestTeam(unittest.TestCase):
         changes,_=team.revision_items(plan,pair,baseline,116,1,[7],today=20270105)
         self.assertEqual([c.day for c in changes],[5,8])
 
+    def test_open_sheet_revision(self):
+        def compare(top="△",target="補",lower="",active=True,protected=(),base=None):
+            plan=(15,"甲","隊員",{20:target},{20:[] if target else [team.provisional(116,"隊員",20)]})
+            pair=("隊員",[""]*19+[top],[""]*19+[lower])
+            return team.revision_items(plan,pair,base or {},116,1,protected,True,
+                                       today=20261229,open_sheet=active)
+        for top,target in (("△","補"),("補","△"),("休2","補"),("補",""),("○","病")):
+            rows,blocked=compare(top,target,base={"20":["○","○",[]]})
+            self.assertEqual(blocked,[])
+            self.assertTrue(rows[0].open_sheet)
+            self.assertEqual(rows[0].symbol,target)
+        for opts in (dict(active=False),dict(lower="公8"),dict(protected=[20]),dict(top="停1"),dict(target="未知")):
+            self.assertFalse(compare(**opts)[0])
+        self.assertTrue(team.revision_detail("補",["","補休","20","08","20","8",""]))
+        self.assertFalse(team.revision_detail("補",["","補休","20","08","12","4",""]))
+
     def test_future_swap_candidates(self):
         def preview(top,target,*,kind="隊員",role="隊員",lower="",blocked=(),previous=None,
                     flag=True,today=20270102,rests=None):
@@ -335,11 +351,11 @@ class TestTeam(unittest.TestCase):
             stack.enter_context(patch.object(team,"sync_attendance"))
             stack.enter_context(patch.object(team,"background_driver"))
             orig=team.revision_items
-            stack.enter_context(patch.object(team,"revision_items",side_effect=lambda *a:orig(*a,today=20261231)))
+            stack.enter_context(patch.object(team,"revision_items",side_effect=lambda *a,**kw:orig(*a,today=20261231,**kw)))
             for k in ("open_duty_base_table","select_base_month","close_current_popup"):
                 stack.enter_context(patch.object(rt,k))
             stack.enter_context(patch.object(overtime_browser,"table_rows",side_effect=lambda *_:[
-                ["","輪休" if top[i-1]=="○" else "請休",str(i),"08","20","8",""] for i in (2,3)]))
+                ["",{"○":"輪休","△":"請休","補":"補休"}[top[i-1]],str(i),"08","20","8",""] for i in (2,3)]))
             stack.enter_context(patch.object(rt,"read_monthly_base_row",side_effect=lambda *_:dict(enumerate(top,1))))
             def fill(driver,name,edits,days):
                 for day,value in edits.items():
@@ -381,6 +397,25 @@ class TestTeam(unittest.TestCase):
             self.assertEqual(result.get("confirmedDays"),[["甲",2,[]]],result["text"])
             self.assertEqual(top[1:3],["△","○"])
             save.assert_called_once()
+            task["baseline"]={}
+            task["officeRule"].update(cutoff=1798646400,sheetSource="x"*30)
+            rows[4][2]="補"
+            rows[5][2]="休"
+            plan=q.sheet_initial(116,1,rows)
+            with patch.object(q,"adjustment_plan",return_value=plan) as read:
+                result=run()
+                ids=list(result["choices"])
+                self.assertEqual(len(ids),1,result["text"])
+                self.assertTrue(result["smartRows"][ids[0]]["openSheet"])
+                read.side_effect=[plan,ValueError("sheet_changed")]
+                self.assertFalse(run("confirm",ids).get("confirmedDays"))
+                self.assertEqual(top[1],"△")
+                save.assert_called_once()
+                read.side_effect=None
+                ids=list(run()["choices"])
+                self.assertEqual(run("confirm",ids)["confirmedDays"],[["甲",2,[]]])
+                self.assertEqual(top[1],"補")
+                self.assertEqual(save.call_count,2)
 
     def test_missing_staff_readback(self):
         from tempfile import TemporaryDirectory

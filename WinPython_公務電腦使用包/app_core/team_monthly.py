@@ -699,6 +699,9 @@ def rest_slots(entries):
             rt.duty_relative_hour(entry.start_hour)+entry.hours)]
 
 
+SHEET_LEAVE = {"○","⊙","△","補","公","消","喪","病","❤","連△","連○","連補","連公","連喪","連病","連❤"}
+
+
 @dataclass(frozen=True)
 class Revision:
     day: int
@@ -709,11 +712,15 @@ class Revision:
     role: str
     original: str
     future_swap: bool = False
+    open_sheet: bool = False
 
     def label(self):
         def span(hours):
             return f"休息 {hours[0]%24:02d}–{(hours[-1]+1)%24:02d}"
         before = span(self.before) if self.before else self.top
+        if self.open_sheet:
+            after = self.symbol or "上班，"+span(self.hours)
+            return f"{self.day:02d}日　{before} → {after}（結單前依 GSheet）"
         if self.future_swap:
             after = self.symbol or "上班，"+span(self.hours)
             return f"{self.day:02d}日　{before} → {after}（未來調假）"
@@ -721,7 +728,7 @@ class Revision:
         return f"{self.day:02d}日　{before} → {after}（原排 {self.original or '上班'}）"
 
 
-def revision_items(plan,pair,baseline,year,month,protected,allow_future_swap=False,public_days=(),*,today=None):
+def revision_items(plan,pair,baseline,year,month,protected,allow_future_swap=False,public_days=(),*,today=None,open_sheet=False):
     from datetime import datetime,timedelta,timezone
     if today is None:
         today = int((datetime.now(timezone(timedelta(hours=8)))-timedelta(hours=8)).strftime("%Y%m%d"))
@@ -748,6 +755,19 @@ def revision_items(plan,pair,baseline,year,month,protected,allow_future_swap=Fal
             reason = "已過日期"
         elif lower[d-1].strip() or d in protected:
             reason = "差勤、停休或人工異動"
+        elif open_sheet and date>today:
+            # In the open preplan window the sheet replaces the ownership snapshot,
+            # but only a whole leave or a verified provisional rest may be changed.
+            entry = provisional(year,kind,d)
+            hours = tuple(rest_slots([entry]))
+            if (actual not in SHEET_LEAVE and actual!=f"休{entry.hours}" or
+                    target and (target not in SHEET_LEAVE or slots) or
+                    not target and (actual not in SHEET_LEAVE or by_day.get(d)!=[entry])):
+                reason = "預排假別或休息時段待核"
+            else:
+                choices.append(Revision(d,actual,target,hours if actual.startswith("休") else (),
+                                        () if target else hours,role,actual,open_sheet=True))
+                continue
         elif not proof:
             # A legacy month has no proof of ownership. Never infer an exception for
             # a stale snapshot, an ordinary leave, or a different shift/time.
@@ -777,7 +797,7 @@ def revision_items(plan,pair,baseline,year,month,protected,allow_future_swap=Fal
     return tuple(choices),blocked
 
 
-def save_schedule(driver,db,year,month,plan,review,pair,check,*,revision=False):
+def save_schedule(driver,db,year,month,plan,review,pair,check,*,revision=False,before_write=None):
     """One person's confirmed workday/rotation changes. Never retry a write."""
     from app_core.overtime_browser import table_rows
 
@@ -791,14 +811,16 @@ def save_schedule(driver,db,year,month,plan,review,pair,check,*,revision=False):
     edits,remove,insert = {},{},{}
     for item in review:
         d,target = item["day"],item["target"]
-        conversion=revision and target=="連公" and expected[d]=="連補" and lower[d-1]=="公8" and item["lower"]=="公8"
+        sheet_edit=revision and item.get("open_sheet") is True
+        allowed=SHEET_LEAVE|{""} if sheet_edit else (("","○","⊙","△","連△","連○") if revision else ("","○"))
+        conversion=revision and not sheet_edit and target=="連公" and expected[d]=="連補" and lower[d-1]=="公8" and item["lower"]=="公8"
         if (item["no"]!=no or item["name"]!=name or (not revision and not item.get("personId")) or item["role"]!=role
                 or d in edits or symbols[d]!=target or expected[d]!=item["top"]
-                or not conversion and (target not in (("","○","⊙","△","連△","連○") if revision else ("","○"))
+                or not conversion and (target not in allowed
                                        or lower[d-1] or item["lower"])
                 or (d not in by_day and not (revision and target))):
             raise ValueError("身分、班表或勤務已變動")
-        old_leave = conversion or revision and expected[d] in ("○","⊙","△","連△","連○")
+        old_leave = conversion or revision and expected[d] in (SHEET_LEAVE if sheet_edit else ("○","⊙","△","連△","連○"))
         if old_leave and target:
             if by_day.get(d) or item["hours"] or item["before"]!="none":
                 raise ValueError("假別時段不符")
@@ -852,6 +874,8 @@ def save_schedule(driver,db,year,month,plan,review,pair,check,*,revision=False):
         return rows
 
     rows = inspect()
+    if before_write:
+        before_write()
     counts = rt.rest_row_counts(rows)
     def refresh():
         rt.wait_for_rest_popup(driver,year,month,+counts)
@@ -943,6 +967,7 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
         original_plans = plans
         pending_days = {}
         allow_future_swap = revision and (office_rule or {}).get("allowFutureSwap") is True
+        open_sheet = bool(revision and from_sheet and (office_rule or {}).get("cutoff"))
         if correction is False or revision:
             initial = []
             for no,name,kind,symbols,rests in plans:
@@ -990,7 +1015,8 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 review_plan = (no,name,plan[2],candidates,plan[4])
                 options,blocked = revision_items(review_plan,pair,(baseline or {}).get(name,{}),year,month,
                                                  (protected or {}).get(name,[]),allow_future_swap,
-                                                 (office_rule or {}).get("publicConversions",{}).get(name,[]))
+                                                 (office_rule or {}).get("publicConversions",{}).get(name,[]),
+                                                 **({"open_sheet":True} if open_sheet else {}))
                 if options:
                     records = popup(driver,name,year,month)
                     raw = table_rows(driver)
@@ -1026,12 +1052,15 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 if not chosen or not all(c in options for c in chosen):
                     lines.append(f"{no} 番 {name}　勤務或保護條件已變動，該員跳過")
                     continue
-                review = [dict(no=no,name=name,role=c.role,day=c.day,target=c.symbol,top=c.top,lower="公8" if c.symbol=="連公" else "",
+                review = [dict(no=no,name=name,role=c.role,day=c.day,target=c.symbol,top=c.top,open_sheet=c.open_sheet,
+                               lower="公8" if c.symbol=="連公" and not c.open_sheet else "",
                                before=list(c.before) if c.before else "none",hours=list(c.hours)) for c in chosen]
                 try:
                     check()
-                    check_source()
-                    save_schedule(driver,db,year,month,plan,review,pair,check,revision=True)
+                    if not open_sheet:
+                        check_source()
+                    save_schedule(driver,db,year,month,plan,review,pair,check,revision=True,
+                                  **({"before_write":check_source} if open_sheet else {}))
                 except Exception as exc:
                     lines.append(f"{no} 番 {name}　{type(exc).__name__} · 異動未確認，已停止。請先回查，勿重送。")
                     break
@@ -1128,7 +1157,7 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                    else f"回查完成 {completed}／{len(approved)} 人")
         if revision and approved is None:
             heading = f"預排異動 {len(preview)} 人，共 {sum(map(len,preview.values()))} 筆可選"
-            if not baseline:
+            if not baseline and not open_sheet:
                 lines.insert(0,"無預排快照，只能勾選已核對的未來輪休與上班互換。" if allow_future_swap else
                              "沒有已驗證的預排快照，僅列出差異，不能覆寫既有勤務。")
         if readback is not None and approved is None:

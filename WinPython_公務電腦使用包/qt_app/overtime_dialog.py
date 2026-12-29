@@ -909,7 +909,14 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
             extra["source"] = "GSheet" if sheet_mode else "Excel"
         if sheet_mode:
             stage = "核對 GSheet"
-            path,digest = sheet_initial(year,month)
+            rule = task.get("officeRule") or {}
+            def read_plan():
+                if revision and rule.get("cutoff"):
+                    if not task.get("smart"):
+                        raise ValueError("sheet_changed")
+                    return adjustment_plan(year,month,rule)
+                return sheet_initial(year,month)
+            path,digest = read_plan()
             if not preview and digest!=prior[2]:
                 raise ValueError("sheet_changed")
             stage = "核對勤務基準表"
@@ -994,7 +1001,7 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                             chosen[person] = chosen.get(person,())+(c,)
                     approved = chosen
                 def check_source():
-                    latest = sheet_initial(year,month)[1] if sheet_mode else hashlib.sha256(receive_book(send,task)).digest()
+                    latest = read_plan()[1] if sheet_mode else hashlib.sha256(receive_book(send,task)).digest()
                     current = send(dict(ticket,action="revisionSource"))
                     if latest!=digest or current.get("revisionBook")!=task["revisionBook"]:
                         raise ValueError("來源已變動")
@@ -1021,7 +1028,8 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                     if revision and task.get("smart"):
                         extra.update(smartDigest="" if sheet_mode else digest.hex(),smartBlocked=notes,smartObserved=observed,
                                      smartRows={token:dict(no=no,name=name,day=c.day,top=c.top,target=c.symbol,
-                                                           before=list(c.before),hours=list(c.hours),futureSwap=c.future_swap)
+                                                           before=list(c.before),hours=list(c.hours),futureSwap=c.future_swap,
+                                                           openSheet=c.open_sheet)
                                                 for token,((no,name),c) in changes.items()})
                     extra["choices"] = {token:f"{no} 番 {name}　{c.label()}"
                                         for token,((no,name),c) in changes.items()}
@@ -1053,7 +1061,7 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                 str(exc)=="網站休息時間清單格式無法確認，已停止變更。" and stage.endswith("日輪休明細") else
                 "身分無法核對，未登打。" if str(exc)=="identity" and stage=="讀取勤務表" else
                 "休息異動表已變更或讀取失敗，未登打。請更新全隊查核後重新預覽。" if stage=="重新核對休息異動表" and str(exc)!="book" else
-                "GSheet 名冊或班表已變動，未登打，請重新預覽。" if str(exc)=="sheet_changed" else
+                "GSheet 結單時間、名冊或班表已變動，請重新預覽。" if str(exc)=="sheet_changed" else
                 "GSheet 月份、日期、姓名或假別無法核對，未登打。請檢查當月基準表。" if stage=="核對 GSheet" else
                 "NAS 勤務表讀取失敗或已變動，請重新選檔並預覽。" if str(exc) == "book" else
                 f"{stage} · {type(exc).__name__} · " + ("預覽未完成，未登打。" if preview else
@@ -1234,6 +1242,33 @@ def duty_view(month, credentials, cancelled, extra=None):
     return "\n".join(lines)
 
 
+def adjustment_plan(year,number,rule):
+    """Read the designated roster and recheck the same H9 before any write."""
+    import csv
+    import io
+    from urllib.parse import urlencode
+    from urllib.request import urlopen
+    import rest_time_automation as rt
+    sheet=rule["sheetSource"]
+    end=rule["cutoff"]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{20,100}",sheet) or time.time()>end:
+        raise ValueError("sheet_changed")
+    def read(params):
+        url=rt.MONTHLY_BASE_EXPORT_URL.format(sheet_id=sheet,query=urlencode(dict(params,tqx="out:csv")))
+        with urlopen(url,timeout=10) as response:
+            return list(csv.reader(io.StringIO(response.read().decode("utf-8-sig"))))
+    rows=read(dict(sheet="輪休基準表"))
+    if rt.monthly_base_source_month(rows)!=(year,number):
+        raise ValueError("sheet_changed")
+    plans=sheet_initial(year,number,rows)
+    stamp=read(dict(sheet=f"{year}年{number}月",range="H9",headers=0))
+    previous=datetime.fromtimestamp(end,timezone(timedelta(hours=8)))-timedelta(days=1)
+    if (len(stamp)!=1 or len(stamp[0])!=1 or time.time()>end or
+            not re.fullmatch(fr"0?{previous.month}/0?{previous.day}\s*24:00結單",stamp[0][0].strip())):
+        raise ValueError("sheet_changed")
+    return plans
+
+
 def current_sheet(year,number):
     import csv
     import io
@@ -1328,7 +1363,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
         if directory is None and root:
             directory = staff_directory(root)
         claim.update(pid=os.getpid(), version=WORKER_VERSION, teamWriter=True, noticeOcr=True, noticeSearch=True,
-                     team=True, directReview=True, cleanup=True, scheduleReview=True, excelOnly=True, sheetPreview=True, dutyView=True, sheetInitial=True, revisionSupport=True, smartSupport=True)
+                     team=True, directReview=True, cleanup=True, scheduleReview=True, excelOnly=True, sheetPreview=True, dutyView=True, sheetInitial=True, revisionSupport=True, smartSupport=True, sheetCutoff=True)
     if directory is not None:
         directory = dict(directory)
         claim["staffSupport"] = True
@@ -1483,7 +1518,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.28.1942"
+WORKER_VERSION = "2026.12.29.1816"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
