@@ -10803,6 +10803,40 @@ class SessionControllerTests(unittest.TestCase):
             controller._repository.save.assert_not_called()
             self.assertFalse(controller.hasRunningWorkers)
 
+    def test_notice_totp_import_reports_only_the_current_safe_error(self):
+        from PySide6.QtCore import QUrl
+
+        session = self._oa_settings_controller()
+        path = PROJECT_ROOT / "測試 QR #01.png"
+        local = QUrl.fromLocalFile(str(path))
+        with (
+            patch("app_core.credential_repository.import_notice_totp_qr", return_value=False) as decode,
+            patch("app_core.credential_repository.notice_totp_error_message",
+                  return_value="無法辨識圖片裡的 QR 碼。") as reason,
+        ):
+            self.assertFalse(session.importNoticeTotpQr(local))
+            decode.assert_called_once_with(path)
+            self.assertEqual(session.takeNoticeTotpImportError(), reason.return_value)
+            self.assertEqual(session.takeNoticeTotpImportError(), "")
+            self.assertFalse(session.importNoticeTotpQr(local))
+            self.assertFalse(session.importNoticeTotpQr(QUrl("file://invalid.example/share/private.png")))
+            self.assertNotIn(reason.return_value, session.takeNoticeTotpImportError())
+            self.assertEqual(reason.call_count, 2)
+            reason.return_value = "   "
+            self.assertFalse(session.importNoticeTotpQr(local))
+            fallback = session.takeNoticeTotpImportError()
+            self.assertIn("匯入失敗", fallback)
+            reason.side_effect = RuntimeError("fixture-private")
+            self.assertFalse(session.importNoticeTotpQr(local))
+            self.assertEqual(session.takeNoticeTotpImportError(), fallback)
+            decode.side_effect = RuntimeError("fixture-private")
+            self.assertFalse(session.importNoticeTotpQr(local))
+            self.assertEqual(session.takeNoticeTotpImportError(), fallback)
+            decode.side_effect = None
+            decode.return_value = True
+            self.assertTrue(session.importNoticeTotpQr(local))
+            self.assertEqual(session.takeNoticeTotpImportError(), "")
+
     def test_notice_totp_settings_reject_unavailable_sessions_before_storage(self):
         from PySide6.QtCore import QUrl
 
@@ -10857,7 +10891,9 @@ class SessionControllerTests(unittest.TestCase):
         with (
             patch.object(session, "hasNoticeTotp", return_value=False) as load,
             patch.object(session, "saveNoticeTotp", return_value=True) as save,
-            patch.object(session, "importNoticeTotpQr", return_value=True) as decode,
+            patch("app_core.credential_repository.import_notice_totp_qr", return_value=False) as decode,
+            patch("app_core.credential_repository.notice_totp_error_message",
+                  return_value="請重新匯出分隊通報的單一帳號，並選擇完整而清楚的 QR 圖片。") as reason,
             patch.object(session, "disableNoticeTotp", return_value=True) as disable,
         ):
             invoke(account, "open")
@@ -10880,12 +10916,17 @@ class SessionControllerTests(unittest.TestCase):
             loader = item("noticeTotpPicker")
             loader.setProperty("active", True)
             picker = item("noticeTotpFileDialog")
-            # FileDialog requires an existing path. The mocked slot never opens it.
+            # FileDialog requires an existing path. The mocked decoder never opens it.
             local = QUrl.fromLocalFile(str(Path(__file__).resolve()))
             picker.setProperty("selectedFile", local)
             invoke(picker, "accepted")
             self.assertEqual(field.property("text"), "")
             self.assertTrue(confirm.property("visible"))
+            for label in ("noticeTotpLoginNotice", "noticeTotpConfirmationText"):
+                text = item(label).property("text")
+                self.assertIn("背景自動送出一次", text)
+                self.assertIn("失敗就停止", text)
+                self.assertNotIn("仍需本人確認送出", text)
             invoke(confirm, "reject")
             decode.assert_not_called()
             self.assertFalse(loader.property("active"))
@@ -10895,7 +10936,23 @@ class SessionControllerTests(unittest.TestCase):
             picker.setProperty("selectedFile", local)
             invoke(picker, "accepted")
             invoke(confirm, "accept")
-            decode.assert_called_once_with(local)
+            decode.assert_called_once_with(Path(__file__).resolve())
+            error = item("noticeTotpError")
+            self.assertTrue(error.property("visible"))
+            self.assertEqual(error.property("text"), reason.return_value)
+            self.assertGreater(error.property("height"), 0)
+            self.assertGreaterEqual(dialog.property("y"), 0)
+            self.assertLessEqual(dialog.property("y") + dialog.property("height"), account.height())
+            self.assertTrue(dialog.property("configured"))
+            loader.setProperty("active", True)
+            picker = item("noticeTotpFileDialog")
+            picker.setProperty("selectedFile", local)
+            invoke(picker, "accepted")
+            self.assertFalse(error.property("visible"))
+            decode.return_value = True
+            invoke(confirm, "accept")
+            self.assertFalse(error.property("visible"))
+            reason.assert_called_once_with()
             self.assertFalse(loader.property("active"))
             self.assertTrue(dialog.property("configured"))
             invoke(item("noticeTotpDisableButton"))

@@ -67,6 +67,7 @@ class SessionController(QObject):
         self._notice_password_configured = False
         self._notice_settings_state = "unconfigured"
         self._notice_settings_error_kind = ""
+        self._notice_totp_import_error = ""
         self._accounts: list[dict[str, str]] = []
         self._last_selected_identity = ""
         self._saved_accounts_model = SavedAccountListModel(self)
@@ -172,18 +173,32 @@ class SessionController(QObject):
 
     @Slot(QUrl, result=bool)
     def importNoticeTotpQr(self, image: QUrl) -> bool:
-        if not self.noticeTotpAllowed or self._shutdown_admission or not image.isLocalFile() or image.host():
+        self._notice_totp_import_error = ""
+        if not self.noticeTotpAllowed or self._shutdown_admission:
             return False
         try:
             from app_core.credential_repository import import_notice_totp_qr
 
             path = Path(image.toLocalFile())
-            if not path.is_absolute() or path.drive.startswith("\\\\"):
+            if not image.isLocalFile() or image.host() or not path.is_absolute() or path.drive.startswith("\\\\"):
+                self._notice_totp_import_error = "請從這台電腦的本機磁碟選取 QR 圖片。"
                 return False
-            return import_notice_totp_qr(path)
+            if import_notice_totp_qr(path):
+                return True
+            from app_core.credential_repository import notice_totp_error_message
+
+            self._notice_totp_import_error = notice_totp_error_message().strip()
         except Exception:
             # Keep file names and decoder errors out of Qt diagnostics.
-            return False
+            self._notice_totp_import_error = ""
+        if not self._notice_totp_import_error:
+            self._notice_totp_import_error = "匯入失敗。請確認只匯出分隊單一通報帳號，圖片清晰、完整且未分割。"
+        return False
+
+    @Slot(result=str)
+    def takeNoticeTotpImportError(self) -> str:
+        message, self._notice_totp_import_error = self._notice_totp_import_error, ""
+        return message
 
     @Property(str, notify=noticeSettingsChanged)
     def noticeSettingsStatus(self) -> str:

@@ -10,6 +10,7 @@ import os
 import re
 import stat
 import tempfile
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -226,6 +227,38 @@ _WINDOWS_OWNER_RIGHTS = "S-1-3-4"
 _CRYPTPROTECT_LOCAL_MACHINE = 0x4
 _CRYPTPROTECT_UI_FORBIDDEN = 0x1
 _DRIVE_FIXED = 3
+_NOTICE_TOTP_ERROR = ContextVar("notice_totp_error", default="")
+_NOTICE_TOTP_MESSAGES = {
+    "file": "無法讀取圖片檔案。請確認檔案可開啟，並選擇本機的 JPG 或 PNG 圖片。",
+    "size": "圖片超過限制。請使用單張、12 MB 以下且不超過 2,400 萬畫素的圖片。",
+    "component": "缺少圖片辨識元件。請用完整的公務機執行包重新啟動。",
+    "decode": "無法辨識 QR 碼。請使用清晰、正面且保留四周白邊的圖片。",
+    "multiple": "圖片中有多個 QR 碼。請只保留分隊通報的單一移轉碼。",
+    "format": "移轉格式不符或資料不完整。請從 Google Authenticator 重新匯出移轉碼。",
+    "accounts": "移轉碼需為單一帳號。請只勾選分隊通報帳號重新匯出。",
+    "batch": "不支援分批移轉。請只勾選分隊通報帳號，產生一張完整的移轉碼。",
+    "profile": "動態碼規格不符。請確認為六位數、SHA1 的 TOTP。",
+    "account": "分隊通報帳號不符。請確認選取的是分隊通報帳號。",
+    "key": "設定金鑰格式不符。請使用完整 Base32 金鑰，勿輸入六位數動態碼。",
+    "dpapi": "無法載入 Windows 加密元件。請用完整的公務機執行包重新啟動。",
+    "encryption": "Windows 加密失敗。請確認本機加密服務正常後再試。",
+    "storage": "無法寫入本機共用目錄。請確認帳密共用設定、存取權限與磁碟空間。",
+}
+
+
+def notice_totp_error_message() -> str:
+    """Only predefined messages may reach the UI. No paths, exceptions or QR data."""
+    return _NOTICE_TOTP_MESSAGES.get(_NOTICE_TOTP_ERROR.get(), "")
+
+
+def _notice_totp_failure(reason: str) -> bool:
+    _NOTICE_TOTP_ERROR.set(reason)
+    return False
+
+
+class _NoticeTotpError(ValueError):
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
 
 
 def _oa_totp_location(user_id: str) -> tuple[Path, bytes]:
@@ -234,7 +267,7 @@ def _oa_totp_location(user_id: str) -> tuple[Path, bytes]:
 
     account = user_id.strip().lower()
     if account != FIXED_NOTICE_ACCOUNT:
-        raise ValueError
+        raise _NoticeTotpError("account")
     store = create_default_credential_repository()
     if not store.uses_shared_storage or store.dpapi is None:
         raise PermissionError
@@ -261,30 +294,38 @@ def _write_oa_totp(path: Path, data: bytes) -> None:
 
 def save_oa_totp_secret(user_id: str, secret: str) -> bool:
     """Persist the fixed notice account's Base32 key on this workstation only."""
+    _NOTICE_TOTP_ERROR.set("")
+    stage = "dpapi"
     try:
         import win32crypt
 
+        stage = "key"
         if not isinstance(secret, str) or not secret.isascii() or len(secret) > 256:
-            return False
+            return _notice_totp_failure(stage)
         text = secret.replace(" ", "").upper()
         unpadded = text.rstrip("=")
         raw = base64.b32decode(unpadded + "=" * (-len(unpadded) % 8))
         canonical = base64.b32encode(raw).decode("ascii")
         if not 10 <= len(raw) <= 64 or text not in (canonical, canonical.rstrip("=")):
-            return False
+            return _notice_totp_failure(stage)
+        stage = "storage"
         path, binding = _oa_totp_location(user_id)
+        stage = "encryption"
         payload = hashlib.sha256(binding + raw).digest() + raw
         protected = win32crypt.CryptProtectData(
             payload, "SinpoSmart OA TOTP", binding, None, None,
             _CRYPTPROTECT_LOCAL_MACHINE | _CRYPTPROTECT_UI_FORBIDDEN,
         )
         if not protected:
-            return False
+            return _notice_totp_failure(stage)
         # DPAPI can accept a valid blob with trailing data. Check the complete file too.
+        stage = "storage"
         _write_oa_totp(path, hashlib.sha256(protected).digest() + protected)
         return True
+    except _NoticeTotpError as exc:
+        return _notice_totp_failure(exc.reason)
     except Exception:
-        return False
+        return _notice_totp_failure(stage)
 
 
 def load_oa_totp_secret(user_id: str) -> bytes | None:
@@ -311,12 +352,15 @@ def load_oa_totp_secret(user_id: str) -> bytes | None:
 
 def disable_oa_totp_secret(user_id: str) -> bool:
     """Replace only this account's protected key with an empty tombstone."""
+    _NOTICE_TOTP_ERROR.set("")
     try:
         path, _ = _oa_totp_location(user_id)
         _write_oa_totp(path, b"")
         return True
+    except _NoticeTotpError as exc:
+        return _notice_totp_failure(exc.reason)
     except Exception:
-        return False
+        return _notice_totp_failure("storage")
 
 
 def _read_notice_qr(path: Path) -> str:
@@ -330,30 +374,34 @@ def _read_notice_qr(path: Path) -> str:
     if (path.suffix.lower() not in {".png", ".jpeg", ".jpg"} or not path.is_absolute()
             or ".." in path.parts or not re.fullmatch(r"[A-Za-z]:", path.drive)
             or win32file.GetDriveType(path.anchor) != _DRIVE_FIXED):
-        return ""
+        raise _NoticeTotpError("file")
     for entry in (*reversed(path.parents), path):
         if entry.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            return ""
+            raise _NoticeTotpError("file")
     limit = 12 * 1024 * 1024
-    if not path.is_file() or path.stat().st_size > limit:
-        return ""
+    if not path.is_file():
+        raise _NoticeTotpError("file")
+    if path.stat().st_size > limit:
+        raise _NoticeTotpError("size")
     with path.open("rb") as source:
         data = source.read(limit + 1)
     if len(data) > limit:
-        return ""
+        raise _NoticeTotpError("size")
     with Image.open(io.BytesIO(data), formats=("JPEG", "PNG")) as photo:
         if photo.width * photo.height > 24_000_000 or getattr(photo, "n_frames", 1) != 1:
-            return ""
+            raise _NoticeTotpError("size")
         photo.thumbnail((1800, 1800))
         gray = photo.convert("L")
     side = min(gray.size)
     x, y = (gray.width - side) // 2, (gray.height - side) // 2
     detector = cv2.QRCodeDetector()
+    if not hasattr(detector, "detectAndDecodeMulti"):
+        raise _NoticeTotpError("component")
     for frame in (gray, gray.crop((x, y, x + side, y + side)).resize((900, 900))):
         pixels = np.asarray(frame)
         _, labels, points, _ = detector.detectAndDecodeMulti(pixels)
         if len(labels) > 1 or (points is not None and len(points) > 1):
-            return ""
+            raise _NoticeTotpError("multiple")
         label = labels[0] if labels else detector.detectAndDecode(pixels)[0]
         if label:
             return label
@@ -383,6 +431,8 @@ def _notice_migration_fields(data: bytes, strings: set[int], numbers: set[int]) 
     while offset < len(data):
         field, wire = divmod(varint(), 8)
         if field in fields:
+            if field == 1 and strings == {1}:
+                raise _NoticeTotpError("accounts")
             raise ValueError
         if wire == 0 and field in numbers:
             fields[field] = varint()
@@ -399,31 +449,57 @@ def _notice_migration_fields(data: bytes, strings: set[int], numbers: set[int]) 
 
 def import_notice_totp_qr(path: Path) -> bool:
     """Accept one complete Google Authenticator transfer for the fixed OA notice account."""
+    _NOTICE_TOTP_ERROR.set("")
+    try:
+        uri = _read_notice_qr(path)
+    except _NoticeTotpError as exc:
+        return _notice_totp_failure(exc.reason)
+    except ImportError:
+        return _notice_totp_failure("component")
+    except OSError:
+        return _notice_totp_failure("file")
+    except Exception:
+        return _notice_totp_failure("decode")
+    if not uri:
+        return _notice_totp_failure("decode")
     try:
         from urllib.parse import unquote_to_bytes
         from app_core.notice_collection_service import FIXED_NOTICE_ACCOUNT
 
-        uri = _read_notice_qr(path)
         prefix = "otpauth-migration://offline?data="
         if not uri.startswith(prefix) or len(uri) > 4096:
-            return False
+            return _notice_totp_failure("format")
         data = base64.b64decode(unquote_to_bytes(uri[len(prefix):]), validate=True)
         transfer = _notice_migration_fields(data, {1}, {2, 3, 4, 5})
-        if transfer.get(2) != 1 or transfer.get(3) != 1 or transfer.get(4, 0) != 0:
-            return False
-        entry = _notice_migration_fields(transfer[1], {1, 2, 3}, {4, 5, 6, 7})
+        version = transfer.get(2)
+        if version not in (1, 2):
+            return _notice_totp_failure("format")
+        if transfer.get(3) != 1 or transfer.get(4, 0) != 0:
+            return _notice_totp_failure("batch")
+        # Version 2 may include one opaque length-delimited field 8. Never use it for identification.
+        strings = {1, 2, 3, 8} if version == 2 else {1, 2, 3}
+        entry = _notice_migration_fields(transfer[1], strings, {4, 5, 6, 7})
         # Algorithm SHA1, six digits, time-based, no HOTP counter.
         if (entry.get(4), entry.get(5), entry.get(6), entry.get(7, 0)) != (1, 1, 2, 0):
-            return False
+            return _notice_totp_failure("profile")
         issuer = entry.get(3, b"").decode("utf-8").strip()
         name = entry[2].decode("utf-8").strip()
         if issuer and name.startswith(issuer + ":"):
             name = name[len(issuer) + 1:].strip()
+        # The portal's v2 export can append an alphanumeric service tag.
+        # Match the entire account, never a substring or an arbitrary email address.
+        if version == 2 and issuer.lower() == "tyfd_gov" and "@" in name:
+            account, _, tag = name.partition("@")
+            if not re.fullmatch(r"[a-zA-Z0-9]{1,64}", tag) or re.search(r"tyfd[0-9]", tag.lower()):
+                return _notice_totp_failure("account")
+            name = account
         if name.lower() != FIXED_NOTICE_ACCOUNT:
-            return False
+            return _notice_totp_failure("account")
         return save_oa_totp_secret(FIXED_NOTICE_ACCOUNT, base64.b32encode(entry[1]).decode("ascii"))
+    except _NoticeTotpError as exc:
+        return _notice_totp_failure(exc.reason)
     except Exception:
-        return False
+        return _notice_totp_failure("format")
 
 
 def _validate_shared_storage(directory: Path, *files: Path) -> None:

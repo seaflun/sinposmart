@@ -379,6 +379,7 @@ Window {
         readonly property bool allowed: !accountManagerWindow.hostWindow.backend.readOnlyAcceptance
                                         && accountManagerWindow.sessionController.noticeTotpAllowed
         readonly property string sharedWarning: "僅限本機分隊通報帳號，換 Windows 使用者也能沿用，不同步到 NAS。能讀取本機共用密文的人也可能取得金鑰。"
+        readonly property string loginNotice: "啟用通報後，程式只在官方入口網填入動態碼，每次登入都在背景自動送出一次，不另跳出確認視窗，失敗就停止。"
         property bool configured: false
         property string pendingAction: ""
         property string errorText: ""
@@ -386,6 +387,7 @@ Window {
         function confirm(action) {
             if (!allowed || !visible)
                 return
+            errorText = ""
             pendingAction = action
             noticeTotpConfirmation.open()
         }
@@ -405,6 +407,7 @@ Window {
             configured = accountManagerWindow.sessionController.hasNoticeTotp()
         }
         onAboutToHide: {
+            errorText = ""
             noticeTotpConfirmation.close()
             resetInput()
         }
@@ -446,8 +449,9 @@ Window {
                 font.pixelSize: Design.labelSize
             }
             Label {
+                objectName: "noticeTotpLoginNotice"
                 Layout.fillWidth: true
-                text: "只在官方入口網收取通報時填入動態碼，仍需本人確認送出。僅支援 TOTP（SHA1、6 位數、每 30 秒更新）。"
+                text: noticeTotpDialog.loginNotice + "僅支援 TOTP（SHA1、6 位數、每 30 秒更新）。"
                 wrapMode: Text.Wrap
                 color: Design.secondaryText
                 font.pixelSize: Design.labelSize
@@ -458,6 +462,7 @@ Window {
                 text: "匯入通報 QR 圖片"
                 enabled: noticeTotpDialog.allowed
                 onClicked: {
+                    noticeTotpDialog.errorText = ""
                     noticeTotpDialog.resetInput()
                     noticeTotpPicker.active = true
                     noticeTotpPicker.item.open()
@@ -492,9 +497,11 @@ Window {
                 }
             }
             Label {
+                objectName: "noticeTotpError"
                 Layout.fillWidth: true
                 visible: text.length > 0
                 text: noticeTotpDialog.errorText
+                textFormat: Text.PlainText
                 wrapMode: Text.Wrap
                 color: Design.warningStrong
                 font.pixelSize: Design.labelSize
@@ -513,13 +520,15 @@ Window {
         acceptTone: disabling ? "dangerFilled" : "primary"
         acceptText: disabling ? "確認停用" : noticeTotpDialog.configured ? "確認替換" : "確認儲存"
         Label {
+            objectName: "noticeTotpConfirmationText"
             width: parent.width
             wrapMode: Text.Wrap
             color: Design.text
             font.pixelSize: Design.labelSize
             text: noticeTotpConfirmation.disabling
                   ? "停用後，本機所有 Windows 使用者都需手動輸入分隊通報動態碼。"
-                  : "請確認已取得分隊授權。儲存將替換本機原有金鑰。\n" + noticeTotpDialog.sharedWarning
+                  : "請確認已取得分隊授權。儲存將替換本機原有金鑰。\n"
+                    + noticeTotpDialog.loginNotice + "\n" + noticeTotpDialog.sharedWarning
         }
         onAccepted: {
             const action = noticeTotpDialog.pendingAction
@@ -531,7 +540,7 @@ Window {
                 if (ok)
                     noticeTotpDialog.configured = action !== "disable"
                 noticeTotpDialog.errorText = ok ? ""
-                    : action === "qr" ? "匯入失敗。請確認只匯出分隊單一通報帳號，圖片清晰、完整且未分割。"
+                    : action === "qr" ? ((noticeTotpPicker.item && session.takeNoticeTotpImportError()) || "匯入失敗。請重新選取本機 QR 圖片。")
                     : action === "save" ? "儲存失敗。請確認輸入的是 Base32 設定金鑰，並檢查本機寫入權限。"
                     : "停用失敗。請檢查本機寫入權限。"
             }

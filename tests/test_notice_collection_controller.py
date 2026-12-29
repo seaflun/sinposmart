@@ -26,7 +26,7 @@ TAIPEI = timezone(timedelta(hours=8))
 
 
 class NoticeCollectionControllerTests(unittest.TestCase):
-    def begin_otp_request(self, *, verify=False, active=True):
+    def begin_otp_request(self, *, verify=False, active=True, blocked=None):
         self.enable_saved_account()
         self.service.login_protection.return_value = {}
         answers = []
@@ -35,9 +35,12 @@ class NoticeCollectionControllerTests(unittest.TestCase):
         self.before_submit = []
 
         def request(*args, **kwargs):
-            confirm, still_active = login_verifier._notice_otp_gate.get()
-            answers.append(confirm())
-            answers.append(confirm())
+            claim, still_active = login_verifier._notice_otp_gate.get()
+            if blocked == "pause":
+                self.service.login_protection.return_value = {"paused": True, "code": "oa_access_paused"}
+            elif blocked == "interrupt":
+                self.controller._job.requestInterruption()
+            answers.extend((claim(), claim()))
             if answers[0]:
                 self.before_submit.append(still_active())
                 self.active_console.return_value = False
@@ -51,78 +54,40 @@ class NoticeCollectionControllerTests(unittest.TestCase):
             self.service.collect.side_effect = request
             self.controller.collectNow()
         self.wait_for(lambda: self.otp_box() is not None or not self.controller.isRunning)
+        box = self.otp_box()
+        if box is not None:
+            box.reject()
+            self.wait_for(lambda: not self.controller.isRunning)
+            self.fail("背景通報登入不應開啟動態碼確認視窗")
+        self.assertIsNone(login_verifier._notice_otp_gate.get())
         return answers
 
     def otp_box(self):
-        boxes = [w for w in self.app.topLevelWidgets() if isinstance(w, QMessageBox)
-                 and w.isVisible() and "分隊通報" in w.text()]
-        self.assertLessEqual(len(boxes), 1)
-        return boxes[0] if boxes else None
+        return next((w for w in self.app.topLevelWidgets() if isinstance(w, QMessageBox)
+                     and w.isVisible() and "分隊通報" in w.text()), None)
 
-    def test_notice_otp_requires_explicit_confirmation_once_on_nonmodal_gui(self):
-        answers = self.begin_otp_request()
-        box = self.otp_box()
-        self.assertIsNotNone(box)
-        self.assertEqual(box.thread(), self.app.thread())
-        self.assertFalse(box.isModal())
-        self.assertTrue(box.testOption(QMessageBox.Option.DontUseNativeDialog))
-        self.assertEqual(box.text(), "分隊通報需要重新登入，是否以此公務機已設定的動態碼填入並送出一次？")
-        self.assertEqual(box.defaultButton(), box.button(QMessageBox.StandardButton.Cancel))
-        self.assertEqual(answers, [])
-        self.assertIsNone(login_verifier._notice_otp_gate.get())
-        self.controller.collectNow()
-        self.assertIs(self.otp_box(), box)
-        box.button(QMessageBox.StandardButton.Ok).click()
-        self.wait_for(lambda: not self.controller.isRunning)
-        self.assertEqual(answers, [True, False])
+    def test_notice_otp_background_poll_grants_one_attempt_without_prompt(self):
+        self.assertEqual(self.begin_otp_request(), [True, False])
         self.assertEqual(self.before_submit, [True, False])
-        self.assertIsNone(self.otp_box())
 
-    def test_notice_otp_is_not_requested_for_existing_session_or_inactive_console(self):
+    def test_notice_otp_manual_verify_grants_one_attempt_without_prompt(self):
+        self.assertEqual(self.begin_otp_request(verify=True), [True, False])
+        self.assertEqual(self.before_submit, [True, False])
+
+    def test_notice_otp_existing_session_does_not_prompt(self):
         self.enable_saved_account()
         self.controller.collectNow()
         self.wait_for(lambda: not self.controller.isRunning)
         self.assertIsNone(self.otp_box())
+
+    def test_notice_otp_inactive_console_blocks_attempt(self):
         self.assertEqual(self.begin_otp_request(active=False), [False, False])
-        self.assertIsNone(self.otp_box())
 
-    def test_notice_otp_verification_cancel_and_close_never_grant_access(self):
-        for action in ("cancel", "close"):
-            with self.subTest(action=action):
-                answers = self.begin_otp_request(verify=True)
-                box = self.otp_box()
-                self.assertIsNotNone(box)
-                if action == "cancel":
-                    box.button(QMessageBox.StandardButton.Cancel).click()
-                else:
-                    box.close()
-                self.wait_for(lambda: not self.controller.isRunning)
-                self.assertEqual(answers, [False, False])
-                self.assertIsNone(self.otp_box())
+    def test_notice_otp_remote_pause_before_claim_blocks_attempt(self):
+        self.assertEqual(self.begin_otp_request(blocked="pause"), [False, False])
 
-    def test_notice_otp_dismisses_on_pause_console_switch_interruption_or_timeout(self):
-        self.assertEqual(notice_controller._NOTICE_OTP_TIMEOUT_SECONDS, 45)
-        for action in ("pause", "switch", "interrupt", "timeout"):
-            with self.subTest(action=action), patch.object(
-                    notice_controller, "_NOTICE_OTP_TIMEOUT_SECONDS", 0.5 if action == "timeout" else 45):
-                answers = self.begin_otp_request()
-                self.assertIsNotNone(self.otp_box())
-                if action == "pause":
-                    self.service.login_protection.return_value = {"paused": True, "code": "oa_access_paused"}
-                elif action == "switch":
-                    self.active_console.return_value = False
-                elif action == "interrupt":
-                    self.controller._job.requestInterruption()
-                self.wait_for(lambda: not self.controller.isRunning)
-                self.assertEqual(answers, [False, False])
-                self.assertIsNone(self.otp_box())
-
-    def test_notice_otp_shutdown_does_not_wait_for_the_gui_event_loop(self):
-        answers = self.begin_otp_request()
-        self.assertIsNotNone(self.otp_box())
-        self.controller.shutdown()
-        self.assertEqual(answers, [False, False])
-        self.assertIsNone(self.otp_box())
+    def test_notice_otp_shutdown_before_claim_blocks_attempt(self):
+        self.assertEqual(self.begin_otp_request(blocked="interrupt"), [False, False])
 
     def test_remote_oa_pause_blocks_poll_and_verification_resume_preserves_guard(self):
         from app_core.login_verifier import apply_oa_access

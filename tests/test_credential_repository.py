@@ -134,6 +134,53 @@ class OaTotpRepositoryTests(unittest.TestCase):
         payload = (b"\x0a" + bytes([len(record)]) + record) * copies + batch + extra
         return "otpauth-migration://offline?data=" + quote(base64.b64encode(payload), safe="")
 
+    def test_import_errors_are_specific_local_to_context_and_never_expose_inputs(self):
+        from contextvars import Context
+        from app_core import credential_repository as store
+
+        path = self.root / "private_filename.png"
+        for uri, reason in (
+            ("", "辨識"), ("https://example.invalid", "移轉"),
+            (self._fixture_uri(copies=2), "單一帳號"),
+            (self._fixture_uri(batch=b"\x10\x01\x18\x02"), "分批"),
+            (self._fixture_uri(name="tyfd00001"), "帳號不符"),
+            (self._fixture_uri(options=b"\x20\x02\x28\x01\x30\x02"), "SHA1"),
+        ):
+            with patch.object(store, "_read_notice_qr", return_value=uri):
+                self.assertFalse(store.import_notice_totp_qr(path))
+            message = store.notice_totp_error_message()
+            self.assertIn(reason, message)
+            self.assertNotIn(path.name, message)
+            self.assertNotIn("tyfd", message)
+            self.assertNotIn(self.key, message)
+            self.assertNotIn("otpauth", message)
+            self.assertEqual(Context().run(store.notice_totp_error_message), "")
+        with patch.object(store, "_read_notice_qr", return_value=self._fixture_uri()):
+            self.assertTrue(store.import_notice_totp_qr(path))
+        self.assertEqual(store.notice_totp_error_message(), "")
+
+    def test_import_distinguishes_files_permissions_encryption_and_components(self):
+        import win32crypt
+        from app_core import credential_repository as store
+
+        path = self.root / "private_filename.png"
+        with patch.object(store, "_read_notice_qr", side_effect=FileNotFoundError(str(path))):
+            self.assertFalse(store.import_notice_totp_qr(path))
+            self.assertIn("檔案", store.notice_totp_error_message())
+            self.assertNotIn(path.name, store.notice_totp_error_message())
+        with patch.object(store, "_read_notice_qr", return_value=self._fixture_uri()):
+            for blocked, reason in (
+                (patch.dict(sys.modules, {"win32crypt": None}), "元件"),
+                (patch.object(store, "_validate_shared_storage", side_effect=PermissionError(self.key)), "權限"),
+                (patch.object(win32crypt, "CryptProtectData", side_effect=OSError(self.key)), "加密"),
+                (patch.object(Path, "replace", side_effect=PermissionError(self.key)), "權限"),
+            ):
+                with blocked:
+                    self.assertFalse(store.import_notice_totp_qr(path))
+                self.assertIn(reason, store.notice_totp_error_message())
+                self.assertNotIn(self.key, store.notice_totp_error_message())
+        self.assertFalse(list(self.shared.iterdir()))
+
     @unittest.skipUnless(importlib.util.find_spec("cv2"), "OpenCV unavailable")
     def test_single_notice_transfer_from_a_local_photo(self):
         import cv2
@@ -151,6 +198,66 @@ class OaTotpRepositoryTests(unittest.TestCase):
         self.assertEqual(store.load_oa_totp_secret(self.account), self.raw)
 
     @unittest.skipUnless(importlib.util.find_spec("cv2"), "OpenCV unavailable")
+    def test_v2_single_transfer_photo_ignores_length_delimited_field_eight(self):
+        import cv2
+        from PIL import Image
+        from app_core import credential_repository as store
+
+        uri = self._fixture_uri(batch=b"\x10\x02\x18\x01\x20\x00",
+                                options=b"\x20\x01\x28\x01\x30\x02\x42\x04\x00\xff\x01\x02")
+        qr = cv2.QRCodeEncoder_create().encode(uri)
+        photo = Image.new("L", (1000, 1000), 255)
+        photo.paste(Image.fromarray(qr).resize((800, 800), Image.Resampling.NEAREST), (100, 100))
+        path = self.root / "v2.png"
+        photo.save(path)
+        self.assertTrue(store.import_notice_totp_qr(path))
+        self.assertEqual(store.load_oa_totp_secret(self.account), self.raw)
+
+    def test_v2_portal_label_requires_exact_account_and_official_issuer(self):
+        from app_core import credential_repository as store
+
+        path = self.root / "v2.png"
+        metadata = b"\x20\x01\x28\x01\x30\x02\x42\x02\x01\x02"
+        for name, issuer, expected in (
+            (self.account + "@Station01", b"TYFD_GOV", True),
+            (self.account + "@Station01", b"unrelated", False),
+            ("other@Station01", b"TYFD_GOV", False),
+            (self.account + "1@Station01", b"TYFD_GOV", False),
+            (self.account + "@Station01@other", b"TYFD_GOV", False),
+            (self.account + "@other.example", b"TYFD_GOV", False),
+            (self.account + "@tyfd00000", b"TYFD_GOV", False),
+            (self.account + "@", b"TYFD_GOV", False),
+        ):
+            options = b"\x1a" + bytes([len(issuer)]) + issuer + metadata
+            uri = self._fixture_uri(name=name, batch=b"\x10\x02\x18\x01", options=options)
+            with patch.object(store, "_read_notice_qr", return_value=uri), \
+                    patch.object(store, "save_oa_totp_secret", return_value=True) as save:
+                self.assertIs(store.import_notice_totp_qr(path), expected)
+                self.assertEqual(save.call_count, int(expected))
+
+    def test_v2_rejects_unknown_duplicate_mistyped_fields_and_unrelated_accounts(self):
+        from app_core import credential_repository as store
+
+        batch = b"\x10\x02\x18\x01\x20\x00"
+        standard = b"\x20\x01\x28\x01\x30\x02"
+        metadata = b"\x42\x02\x01\x02"
+        for uri in (
+            self._fixture_uri(options=standard + metadata),
+            self._fixture_uri(batch=b"\x10\x03\x18\x01"),
+            self._fixture_uri(batch=batch, copies=2, options=standard + metadata),
+            self._fixture_uri(batch=b"\x10\x02\x18\x02", options=standard + metadata),
+            self._fixture_uri(batch=batch, options=standard + metadata, name="tyfd00001"),
+            self._fixture_uri(batch=batch, options=standard + metadata + metadata),
+            self._fixture_uri(batch=batch, options=standard + b"\x40\x01"),
+            self._fixture_uri(batch=batch, options=standard + b"\x4a\x01\x01"),
+            self._fixture_uri(batch=batch, options=standard + b"\x42\x10\x01"),
+            self._fixture_uri(batch=batch, extra=metadata),
+        ):
+            with patch.object(store, "_read_notice_qr", return_value=uri):
+                self.assertFalse(store.import_notice_totp_qr(self.root / "v2.png"))
+        self.assertFalse(list(self.shared.iterdir()))
+
+    @unittest.skipUnless(importlib.util.find_spec("cv2"), "OpenCV unavailable")
     def test_reject_multiple_codes_or_disallowed_images_before_writing(self):
         import cv2
         from PIL import Image
@@ -163,12 +270,16 @@ class OaTotpRepositoryTests(unittest.TestCase):
         path = self.root / "pair.png"
         photo.save(path)
         self.assertFalse(store.import_notice_totp_qr(path))
+        self.assertIn("多個", store.notice_totp_error_message())
         self.assertFalse(store.import_notice_totp_qr(Path(r"\\example.invalid\share\image.png")))
+        self.assertIn("本機", store.notice_totp_error_message())
         with patch.dict(sys.modules, {"cv2": None}):
             self.assertFalse(store.import_notice_totp_qr(path))
+            self.assertIn("元件", store.notice_totp_error_message())
         with path.open("wb") as output:
             output.truncate(12 * 1024 * 1024 + 1)
         self.assertFalse(store.import_notice_totp_qr(path))
+        self.assertIn("12", store.notice_totp_error_message())
         self.assertFalse(list(self.shared.iterdir()))
 
     def test_transfer_rejects_wrong_account_batch_or_unsupported_parameters(self):
