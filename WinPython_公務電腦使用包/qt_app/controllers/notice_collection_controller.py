@@ -31,16 +31,44 @@ from qt_app.controllers.alarm_controller import is_active_windows_console
 
 
 _SPREADSHEET_CHECK_TIMEOUT_MESSAGE = "試算表既有通報比對逾時，尚未確認本批是否已入表。"
+_VERIFICATION_FAILURE_MESSAGES = {
+    **OA_LOGIN_FAILURE_MESSAGES,
+    "mfa_unconfirmed": "無法確認入口網登入送出後的結果，已暫停自動重試。請先人工確認登入狀態。",
+    "browser_start_failed": "通報專用瀏覽器無法啟動，請確認 Chrome 狀態。",
+    "browser_window_closed": "驗證期間通報專用視窗已關閉，無法確認登入結果。",
+    "snapshot_failed": "通報頁未回應，無法讀取頁面狀態。",
+    "snapshot_invalid": "通報頁回傳的資料格式無法辨識。",
+    "origin_mismatch": "通報頁來源與官方入口網不符，已停止操作。",
+    "login_target_mismatch": "入口網轉址後的登入頁來源或路徑不符，未填入帳密。",
+    "login_page_failed": "入口網登入頁重新載入失敗，請確認網站與連線。",
+    "login_failed": "無法確認入口網登入或轉址結果，請先人工確認登入狀態。",
+    "session_expired": "入口網登入狀態已失效，未能確認分隊公務信箱。",
+    "credentials_missing": "缺少分隊通報帳號密碼，請先完成設定。",
+    "account_mismatch": "通報頁無法確認為分隊公務信箱，已停止讀取。",
+    "list_navigation_failed": "無法開啟或重新整理通報未讀清單，請確認網站與連線。",
+    "list_wait_timeout": "通報未讀清單載入逾時，未能確認清單完整性。",
+    "page_limit": "通報未讀清單超過可檢查的頁數，請人工確認。",
+    "list_changed": "驗證期間通報清單頁數或筆數有變動，無法確認完整性。",
+    "duplicate_notice_id": "通報清單出現重複的通報編號，已停止讀取。",
+    "next_page_ambiguous": "無法確認通報清單的下一頁按鈕，已停止翻頁。",
+    "count_mismatch": "通報清單筆數與網站顯示的總數不符。",
+    "notice_url_invalid": "通報編號或內文連結來源不符，已停止讀取。",
+    "scan_unexpected": "讀取通報清單時發生異常，無法確認清單完整性。",
+    "publication_invalid": "無法確認通報公布日期或已讀狀態。",
+    "recipient_unconfirmed": "無法確認通報簽收人員。",
+    "spreadsheet_check_timeout": _SPREADSHEET_CHECK_TIMEOUT_MESSAGE,
+    "cancelled": "通報登入驗證已取消。",
+}
 
 
 def _verification_failure_message(code: str) -> str:
+    if not isinstance(code, str) or code not in NOTICE_ERROR_CODES:
+        return "驗證未完成，原因待確認。"
     if code in NOTICE_BROWSER_STARTUP_CODES.values():
         from duty_rehearsal import CHROME_STARTUP_STAGE_MESSAGES
         stage = next(stage for stage, notice_code in NOTICE_BROWSER_STARTUP_CODES.items() if notice_code == code)
         return CHROME_STARTUP_STAGE_MESSAGES[stage]
-    if code == "browser_start_failed":
-        return "通報專用瀏覽器無法啟動，請確認 Chrome 狀態。"
-    return OA_LOGIN_FAILURE_MESSAGES.get(code, "驗證未完成，原因待確認。")
+    return _VERIFICATION_FAILURE_MESSAGES.get(code, "驗證未完成，原因待確認。")
 
 
 class _NoticeCollectionJob(QThread):
@@ -522,7 +550,13 @@ class NoticeCollectionController(QObject):
             if self._status_tone != "error":
                 self._status_tone = "warning"
         if self._login_paused and not self.isRunning:
-            text += " " + self._protection_text
+            if (self._verification_state == "error" and self._notice and self._notice == self._verification_status
+                    and protection.get("code") in ("mfa_unconfirmed", "oa_login_unconfirmed")):
+                text += " " + self._notice
+                if protection.get("code") == "oa_login_unconfirmed":
+                    text += " 已暫停自動收取。"
+            else:
+                text += " " + self._protection_text
             self._status_tone = "warning"
         elif self._notice and self._status_tone in {"warning", "error"}:
             text += f" {self._notice}"

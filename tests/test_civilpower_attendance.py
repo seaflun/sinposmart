@@ -74,6 +74,47 @@ class OALoginTests(unittest.TestCase):
                 if scenario in ("other", "no_context", "unguarded", "changed", "missing"):
                     approve.assert_not_called()
 
+    def test_notice_login_recognizes_new_portal_only_with_authenticated_navigation(self):
+        from app_core.login_verifier import LoginVerificationError, notice_otp_confirmation, run_oa_login
+        from app_core.notice_collection_service import FIXED_NOTICE_ACCOUNT
+
+        for scenario in ("portal", "unverified", "foreign", "login_form", "wrong_page", "unknown", "paused"):
+            with self.subTest(scenario=scenario):
+                driver, fields, wait = self.make_login()
+                fields["ga_2fa_pincode"] = Mock()
+                host = "foreign.invalid" if scenario == "foreign" else "oa.tyfd.gov.tw"
+                path = {"wrong_page": "/login.php", "unknown": "/unrecognized.php"}.get(
+                    scenario, "/company/tyfd_dashboard/tyfd_dashboard.php")
+                fields["loginBtn"].click.side_effect = lambda: setattr(driver, "current_url", f"https://{host}{path}")
+                driver.find_elements.side_effect = lambda *_: [fields["login_name"]] if scenario == "login_form" else []
+                recognizer, attempted = Mock(), Mock()
+                recognizer.classification.return_value = "abcd"
+
+                def execute(script, *_):
+                    if "sinposmart-mfa" in script:
+                        return "clear" if fields["loginBtn"].click.called else "oa_totp"
+                    if "sinposmart-notice-home" in script:
+                        return scenario != "unverified"
+                    return True
+
+                driver.execute_script.side_effect = execute
+                active = lambda: scenario != "paused" or not fields["loginBtn"].click.called
+                with patch("selenium.webdriver.support.ui.WebDriverWait", wait), \
+                        patch("app_core.login_verifier._notice_otp_key", return_value=b"synthetic-key"), \
+                        patch("app_core.login_verifier.time.time", return_value=1111111100), \
+                        notice_otp_confirmation(lambda: True, active):
+                    def submit():
+                        run_oa_login(driver, FIXED_NOTICE_ACCOUNT, "synthetic-password", recognizer,
+                                     submit_limit=1, before_submit=attempted)
+
+                    if scenario == "portal":
+                        submit()
+                    else:
+                        with self.assertRaises(LoginVerificationError):
+                            submit()
+                attempted.assert_called_once()
+                fields["loginBtn"].click.assert_called_once()
+
     def test_notice_otp_form_validates_origin_account_and_target_without_reading_otp(self):
         import shutil
         import subprocess

@@ -202,6 +202,49 @@ class NoticeCollectionControllerTests(unittest.TestCase):
         self.service.collect.assert_not_called()
         self.service.report_parts.assert_not_called()
 
+    def test_verification_distinguishes_unconfirmed_login_and_list_errors_while_paused(self):
+        self.enable_saved_account()
+        reports = []
+        self.controller.reportReady.connect(reports.append)
+        for code, detail in (
+            ("mfa_unconfirmed", "登入送出後"),
+            ("login_target_mismatch", "轉址"),
+            ("login_failed", "登入"),
+            ("session_expired", "登入狀態"),
+            ("account_mismatch", "分隊公務信箱"),
+            ("list_navigation_failed", "未讀清單"),
+            ("list_wait_timeout", "清單載入逾時"),
+        ):
+            with self.subTest(code=code):
+                self.service.login_protection.return_value = {
+                    "paused": True, "message": "自動收取已暫停。",
+                    "code": code if code == "mfa_unconfirmed" else "oa_login_unconfirmed",
+                }
+                self.service.verify_login.side_effect = NoticeCollectionError("fixture-private", code=code)
+                self.controller.verifyLogin()
+                self.wait_for(lambda: not self.controller.isRunning)
+                message = self.controller.verificationStatus
+                self.assertIn(detail, message)
+                self.assertIn(message, self.controller.statusText)
+                self.assertNotIn("fixture-private", message)
+                self.assertEqual(reports[-1]["message"], message)
+                self.assertEqual(reports[-1]["error_code"], code)
+                if code == "mfa_unconfirmed":
+                    self.assertIn("已暫停自動重試", message)
+                    self.assertNotIn("密碼", message)
+                    self.assertNotIn("動態碼", message)
+        self.assertEqual(len(reports), 7)
+        self.service.collect.assert_not_called()
+
+    def test_verification_describes_known_codes_and_never_echoes_unknown_input(self):
+        describe = notice_controller._verification_failure_message
+        fallback = "驗證未完成，原因待確認。"
+        for code in notice_controller.NOTICE_ERROR_CODES:
+            with self.subTest(code=code):
+                self.assertNotEqual(describe(code), fallback)
+        for value in ("fixture-private", [], {}, None):
+            self.assertEqual(describe(value), fallback)
+
     def test_verification_busy_reports_throttled_waiting_and_success_does_not_fake_collection(self):
         self.enable_saved_account()
         reports = []

@@ -708,8 +708,27 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
                     visible[0].click()
             return False
         _site.probe(current, "login_verifier.logged_in.3", ('loginBtn', 'login_name', 'verify_code'))
-        return (target.path in {"/", "/index.php"}
-                and not current.find_elements(By.CSS_SELECTOR, "#login_name, #verify_code, #loginBtn"))
+        if current.find_elements(By.CSS_SELECTOR, "#login_name, #verify_code, #loginBtn"):
+            return False
+        if target.path in {"/", "/index.php"}:
+            return True
+        # The station portal can redirect to a new dashboard. This only permits
+        # the read-only list check, which still verifies the exact mailbox.
+        if (not use_notice_otp or state != "clear"
+                or target.path != "/company/tyfd_dashboard/tyfd_dashboard.php"):
+            return False
+        _require_notice_otp(active())
+        return current.execute_script(r"""
+            // sinposmart-notice-home
+            if (location.origin !== 'https://oa.tyfd.gov.tw' || document.readyState !== 'complete'
+                || !document.querySelector('nav,.navbar,.user-menu,aside')
+                || !/入口網|首頁/.test(document.title)
+                || document.querySelector('#loginBtn,#login_name,#verify_code,#ga_2fa_pincode,input[type="password"],'
+                    + '.modal.show,.swal2-popup,.sweet-alert.showSweetAlert,[role="dialog"][aria-modal="true"]'))
+                return false;
+            const text = document.body.innerText.replace(/\s+/g, '');
+            return ['登出', '新坡分隊', '公務信箱', '通報'].every(label => text.includes(label));
+        """) is True
 
     last_code = "oa_login_page_failed"
     submissions = 0
