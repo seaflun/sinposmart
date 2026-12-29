@@ -217,7 +217,9 @@ class AppController(QObject):
         )
         self._rest_monthly_controller = RestMonthlyController(
             self._session_state,
-            rest_monthly_service or RestMonthlyService(package_root),
+            rest_monthly_service or RestMonthlyService(
+                package_root, overtime_request=lambda payload: self._operational_sync_service.overtime_request(payload),
+            ),
             self,
             read_only_acceptance=self._read_only_acceptance,
         )

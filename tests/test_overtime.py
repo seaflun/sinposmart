@@ -352,7 +352,10 @@ class TestOvertime(unittest.TestCase):
             p=read(src,to,plan)
             self.assertEqual(p.rest_sheet,[[5,2,"火警",11]])
             self.assertEqual([r[0] for r in p.rest_changes],[5,11])
-        self.assertEqual(read("12/05","12/11",{**plan,4:[30,31]}).rest_sheet,[[5,2,"火警",11]])
+        ambiguous_day=read("12/05","12/11",{**plan,4:[30,31]})
+        self.assertFalse(ambiguous_day.rest_sheet)
+        self.assertFalse(ambiguous_day.rest_changes)
+        self.assertIn("待核",ambiguous_day.warnings[0])
         for ambiguous in ({**plan,5:[30]},{**plan,5:[8,9]}):
             p=read("12/05","12/11",ambiguous)
             self.assertFalse(p.rest_changes)
@@ -362,6 +365,31 @@ class TestOvertime(unittest.TestCase):
                          [[5,2,"火警",10]])
         p=read("11/27","12/01",{1:[28,29,30,31]})
         self.assertEqual(p.rest_changes[0][:3],[1,[28,29],"return"])
+
+    def test_repayment_safety(self):
+        from app_core.overtime_browser import read_changes
+        from unittest.mock import patch
+        import openpyxl
+        def check(repayments,plans,edges=None):
+            book=openpyxl.Workbook()
+            sheet=book.active
+            sheet.title="115年"
+            sheet.append(["姓名","未休日期","未休時段","時數","原因","補回日期","補回時段"])
+            for i,(day,span) in enumerate(repayments,1):
+                sheet.append(["甲",f"12/{i}","12-13",1,"勤務",day,span])
+            p=Person("甲","隊員",[""]*31,[""]*31)
+            p._rest_slots={1:[12,13],2:[12,13],**plans}
+            with patch("app_core.overtime_browser.export_book",return_value=(book,"id")):
+                read_changes("id",[p],115,12,edges)
+            return p
+        both=[("12/7","16-17"),("12/7","17-18")]
+        self.assertEqual(len(check(both,{7:[14,15,16,17]}).rest_sheet),2)
+        for p in (check(both,{7:[15,16,17]}),check([both[0]]*2,{7:[14,15,16,17]}),
+                  check([("12/7","18-19")],{7:[14,15,16,17]}),check([("1/5","12-13")],{})):
+            self.assertTrue(p.warnings)
+            self.assertFalse(p.rest_changes)
+        p=check([("1/5","12-13")],{},{"2027-01-05":{"甲":[12,13,14]}})
+        self.assertEqual(p.rest_changes[0][2],"away")
 
     def test_repayment_safety(self):
         from app_core.overtime_browser import read_changes

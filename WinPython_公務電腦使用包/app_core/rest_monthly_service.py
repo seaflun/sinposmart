@@ -105,10 +105,12 @@ class RestMonthlyService:
         package_root: Path,
         *,
         module_loader: Callable[[Path], ModuleType] = load_legacy_module,
+        overtime_request: Callable[[dict], dict] | None = None,
     ) -> None:
         self.package_root = Path(package_root)
         self.config_path = self.package_root / "rest_time_automation_config.json"
         self.module_loader = module_loader
+        self._overtime_request = overtime_request
 
     def load_rest_defaults(self, today: date | None = None) -> RestMonthlyDefaults:
         return self._rest_defaults(
@@ -209,14 +211,19 @@ class RestMonthlyService:
         action = "休息時間登打" if isinstance(request, RestTimeRequest) else "勤務基準表登打"
         workbook = f"\nExcel：{Path(request.workbook_path).name}" if isinstance(request, RestTimeRequest) else ""
         details = (
-            "先依 Excel 核對休息時段，刪除不符或重複紀錄，補登後重新查詢確認。"
+            "依超勤查核結果核對 Excel、異動表及網站明細，只校正已確認的本人時段。未排日期及衝突紀錄保留。"
             if isinstance(request, RestTimeRequest)
-            else "先清除休假日衝突的休息紀錄，回查確認假別後，再補登上班日缺少的 08:00–10:00。"
+            else "依超勤規則只預排空白日，先填假別，再補上班日休息。116 年起幹部 08–12，其他人員 08–10。既有紀錄保留。"
         )
         return (
             f"作業：{action}\n年月：{request.roc_year}年{request.month:02d}月{workbook}\n\n"
             f"{details}\n確認後將登入正式勤務系統並送出資料。"
         )
+
+    def _rest_review(self, payload: dict) -> dict:
+        if self._overtime_request is None:
+            raise RuntimeError("值班台尚未連接超勤查核，已保留網站紀錄。")
+        return self._overtime_request(payload)
 
     def execute_rest(
         self,
@@ -252,6 +259,7 @@ class RestMonthlyService:
                 status_callback,
                 keep_browser_open=True,
                 actor_no="" if request.actor_name else request.actor_no,
+                review_source=self._rest_review,
                 actor_name=request.actor_name,
                 expected_roc_year=request.roc_year,
                 expected_month=request.month,
@@ -301,6 +309,7 @@ class RestMonthlyService:
                 expected_month=request.month,
                 actor_name=request.actor_name,
                 history_actor_no=request.actor_no,
+                office_source=self._rest_review,
                 stage_callback=report_stage,
             )
             return str(result)

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from app_core import site_observation as _site
 import json
+import hashlib
 import csv
 import io
 import re
@@ -358,6 +359,181 @@ def readback_with_recovery(driver, verify, reopen, failure_message):
         raise DutyBaseReadbackUnavailable(failure_message) from exc
 
 
+def personal_month_pair(driver, name, year, month):
+    """Only the signed-in member is guaranteed to have a second row."""
+    if extract_base_month_from_text(current_page_text(driver)) != (year, month):
+        raise RuntimeError("網站月份已變動，已停止登打。")
+    days = monthrange(year+1911, month)[1]
+    from app_core.overtime_browser import BASE_ROWS_SCRIPT, parse_base
+    # Run the Worker's personal-row reader in the frame of the uniquely matched name.
+    rows = driver.execute_script(
+        MONTHLY_BASE_ROW_SCRIPT + """
+        if (!row) return [];
+        return (function(person, document) {
+        """ + BASE_ROWS_SCRIPT + """
+        })(arguments[0], row.ownerDocument);
+        """, name,
+    )
+    try:
+        person, = parse_base(rows, days)
+        if (person.name != "".join(name.split()) or
+                person.role not in ("分隊長", "副分隊長", "小隊長", "副小隊長", "隊員")):
+            raise ValueError
+    except (ValueError, TypeError, IndexError):
+        raise RuntimeError("無法唯一確認本人的職稱及當月上下兩列，已停止登打。") from None
+    return person.role, person.top, person.lower, person.workdays, person.rest_total
+
+
+def personal_office_rule(plan, source):
+    month = f"{plan.roc_year:03}-{plan.month:02}"
+    try:
+        response = source(dict(action="personalOfficeRule", month=month, name=plan.name))
+        rule = response["rule"]
+        if (response.get("ok") is not True or response.get("name") != plan.name or rule.get("month") != month
+                or not {"red", "minimum", "previous", "following"} <= rule.keys()):
+            raise ValueError
+        return rule
+    except Exception:
+        raise RuntimeError("無法核對超勤連假規則，已停止預排。") from None
+
+
+def personal_preparation(plan, pair, rule=None, rows=()):
+    """Initial entry follows the Worker. Existing days belong to reviewed correction."""
+    from app_core import team_monthly as team
+    role, upper, lower = pair[:3]
+    if role == "隊員":
+        kind = "隊員"
+    elif role in ("分隊長", "副分隊長", "小隊長", "副小隊長"):
+        kind = "幹部"
+    else:
+        raise RuntimeError("無法確認本人的勤務職稱，已停止預排。")
+    pending = set()
+    symbols = team.office_initial(plan.day_symbols, plan.roc_year, plan.month, rule, pending=pending)
+    leaves, rests, held = {}, [], []
+    for day, symbol in sorted(symbols.items()):
+        if day in pending:
+            held.append(day)
+            continue
+        top, low = team.compact(upper[day-1]), team.compact(lower[day-1])
+        planned = () if symbol else (team.provisional(plan.roc_year, kind, day),)
+        actual = tuple(row.key for row in rows if row.entry.duty_day == day)
+        action = team.decide(top, low, symbol, planned, actual, None, False)
+        if action == "leave":
+            leaves[day] = symbol
+        elif action == "insert":
+            rests.append(RestEntry(**vars(planned[0])))
+        elif action == "skip":
+            held.append(day)
+    if any(symbol.startswith("連") and day not in leaves and team.compact(upper[day-1]) != symbol
+           for day, symbol in symbols.items()):
+        raise RuntimeError("內勤連假與原有資料衝突，已停止預排。")
+    return leaves, tuple(rests), held
+
+
+def worker_rest_row(team, row):
+    # Qt loads the legacy module separately. Worker comparisons need the same dataclass.
+    return team.rt.RestPopupRow(team.rt.RestEntry(**vars(row.entry)), row.recorded_hours,
+                                row.delete_button, row.calendar_matches)
+
+
+def reviewed_rest_entries(year, month, plan, pair, rows, review):
+    """Only an entire, still valid personal review may reach the existing popup writer."""
+    from app_core import team_monthly as team
+    no, name, kind, symbols, rests = plan
+    changed = "超勤核對的姓名、假別、時段或補回資料有變動，請重新查核。"
+    if (not pair or not review or len({item["day"] for item in review}) != len(review)
+            or any(item["no"] != no or item["name"] != name or item["role"] != pair[0]
+                   or item["day"] not in symbols or symbols[item["day"]] or not rests.get(item["day"])
+                   for item in review)):
+        raise RuntimeError(changed)
+    rows = [worker_rest_row(team, row) for row in rows]
+    rests = {day:[team.rt.RestEntry(**vars(e)) for e in entries] for day, entries in rests.items()}
+    plan = no, name, kind, symbols, rests
+    candidates, _ = team.compare(plan, pair, rows, {}, "rest", review=review)
+    by_day = {c.day:c for c in candidates}
+    chosen = {item["day"]:item for item in review}
+    entries = []
+    for item in sorted(review, key=lambda i:not i.get("repayment")):
+        day = item["day"]
+        if not team.linked_hours_match(pair, rows, item):
+            raise RuntimeError(changed)
+        if item.get("settled"):
+            prior = {d for d, value in enumerate(pair[1][:day-1], 1) if "休0" in team.compact(value)}
+            if prior != team.verified_zero_days(plan, pair, rows, item):
+                raise RuntimeError(changed)
+        for other in item.get("partners", [item.get("partner")]):
+            if other and (other not in chosen or day not in chosen[other].get("partners", [chosen[other].get("partner")])):
+                raise RuntimeError(changed)
+        if item.get("changes") or item.get("exact"):
+            candidate = team.calendar_change(plan, pair, rows, item)
+        else:
+            candidate = by_day.get(day)
+            if candidate and not team.matches_review(candidate, item):
+                raise RuntimeError(changed)
+        if not candidate or not candidate.entries:
+            raise RuntimeError(changed)
+        # The GUI loads this module under its own name. Keep popup row keys in that class.
+        entries.extend(RestEntry(e.duty_day, e.start_day, e.start_hour, e.end_day, e.end_hour)
+                       for e in candidate.entries)
+    if not team.month_safe(review, pair, year, month):
+        raise RuntimeError("當月休息時數或最低時數未通過超勤檢查，已停止變更。")
+    return tuple(entries)
+
+
+def personal_rest_source(content, plan, name, role, request_review):
+    """Recheck the same workbook and live adjustment rows as the overtime Worker."""
+    from app_core.overtime import Person
+    from app_core.overtime_browser import read_changes, read_schedule
+
+    year, month = plan.roc_year, plan.month
+    days = monthrange(year+1911, month)[1]
+    member = Person(name, role, [""]*days, [""]*days)
+    read_schedule([member], content, year, month)
+    symbols = getattr(member, "_excel_leave", None)
+    if member.warnings or not member.number or not symbols or len(symbols) != days:
+        raise RuntimeError("Excel 輪休基準表的姓名、番號或假別無法核對，保留原紀錄。")
+    query = dict(action="personalRestReview", month=f"{year:03}-{month:02}", no=int(member.number),
+                 name=name, digest=hashlib.sha256(content).hexdigest())
+    try:
+        source = request_review(query)
+    except Exception:
+        raise RuntimeError("無法取得超勤查核。請確認選用同一份 Excel，並在超勤管理更新全隊查核。") from None
+    if (not isinstance(source, dict) or source.get("ok") is not True or source.get("role") != role
+            or any(source.get(k) != query[k] for k in ("name", "no", "month", "digest"))
+            or not isinstance(source.get("review"), list)
+            or not re.fullmatch(r"[\w-]{20,128}", source.get("restSheet") or "")):
+        raise RuntimeError("超勤核對月份、來源或人員不一致，保留原紀錄。")
+    review = source["review"]
+    if not review:
+        return None, []
+    try:
+        read_changes(source["restSheet"], [member], year, month, source.get("restEdges"), source.get("rule"))
+        if any(i.get("byName") for i in review):
+            history = list(csv.reader(io.StringIO(download_monthly_base_csv(HISTORY_BASE_GID))))
+            historical = monthly_plan_from_rows(history_month_rows((year, month), history), "", name)
+            if set(historical.day_symbols) != set(symbols):
+                raise ValueError
+    except Exception:
+        raise RuntimeError("休息異動表或歷史姓名未能核對，保留網站紀錄。") from None
+    for item in review:
+        day = item["day"]
+        linked = item.get("linkedChanges", [])
+        linked_days = {r[0] for r in linked}
+        if (member.warnings or [r for r in member.rest_changes if r[0] == day] != item.get("changes", [])
+                or [r for r in member.rest_changes if r[0] in linked_days] != linked):
+            raise RuntimeError("休息異動表已變動，請先更新超勤查核。")
+        for proof in item.get("settled", []):
+            missed, paid = proof["missed"], proof["paid"]
+            if ([r for r in member.rest_changes if r[0] == missed[0]] != [missed]
+                    or [r for r in member.rest_changes if r[0] == paid[0]] != [paid]
+                    or not any(tuple(r) == (missed[0], len(missed[1]), missed[3], paid[0]) for r in member.rest_sheet)):
+                raise RuntimeError("未休與補回紀錄無法配對，請先更新超勤查核。")
+    rests = {}
+    for entry in plan.entries:
+        rests.setdefault(entry.duty_day, []).append(entry)
+    return (int(member.number), name, "隊員" if role == "隊員" else "幹部", symbols, rests), review
+
+
 @_site.observed("rest_time_automation.submit_rest_entries")
 def submit_rest_entries(
     user_id: str,
@@ -371,6 +547,7 @@ def submit_rest_entries(
     expected_roc_year: int | None = None,
     expected_month: int | None = None,
     stage_callback: Callable[[str], None] | None = None,
+    review_source: Callable[[dict], dict] | None = None,
 ) -> str:
     status = status or (lambda _message: None)
     report_stage = stage_callback or (lambda _stage: None)
@@ -380,6 +557,8 @@ def submit_rest_entries(
     actor_name = str(actor_name or "").strip()
     target_name = actor_name or workbook_person_name(workbook_path, actor_no)
 
+    content = workbook_path.read_bytes() if review_source else None
+    workbook = io.BytesIO(content) if content is not None else workbook_path
     source_executor: ThreadPoolExecutor | None = None
     entries_future = None
     if target_name or actor_no:
@@ -389,7 +568,7 @@ def submit_rest_entries(
         )
         entries_future = source_executor.submit(
             parse_rest_entries,
-            workbook_path,
+            workbook,
             target_name=target_name,
             target_no=actor_no,
         )
@@ -429,7 +608,7 @@ def submit_rest_entries(
         status(f"找到個人連結：{person.name}（系統儲存列 {person.staff_no}）")
         report_stage("source_load")
         if entries_future is None:
-            plan = parse_rest_entries(workbook_path, target_name=person.name)
+            plan = parse_rest_entries(workbook, target_name=person.name)
         else:
             plan = entries_future.result()
             if person.name.strip() != target_name.strip():
@@ -445,14 +624,28 @@ def submit_rest_entries(
         if not scheduled_days:
             return "Excel 未排定本人的休息時段，保留網站原有紀錄。"
         status(f"Excel 有排定本人休息的勤務日共 {len(scheduled_days)} 天，開始比對網頁紀錄。")
+        options = {}
+        if review_source:
+            pair = personal_month_pair(driver, person.name, plan.roc_year, plan.month)
+            status("依超勤規則核對本人休息、異動表及補回時段。")
+            worker_plan, review = personal_rest_source(content, plan, person.name, pair[0], review_source)
+            if not review:
+                return "超勤查核沒有可直接校正的休息時段，已保留網站紀錄。"
+            if (workbook_path.read_bytes() != content or
+                    personal_month_pair(driver, person.name, plan.roc_year, plan.month) != pair):
+                raise RuntimeError("Excel 或網站已變動，已停止登打。")
+            options["reviewed"] = (worker_plan, pair, review)
+            scheduled_days = frozenset(i["day"] for i in review)
         inserted, kept, deleted = synchronize_person_rest(
             driver, person, plan.roc_year, plan.month, plan.entries,
             confirmed_days=scheduled_days, status=status, report_stage=report_stage,
-            reopen=reopen_for_readback,
+            reopen=reopen_for_readback, **options,
         )
         if keep_browser_open:
             retain_driver(driver)
         success = True
+        if review_source:
+            return f"依超勤查核校正 {len(scheduled_days)} 日，已重新查詢確認。其他日期保留原紀錄。"
         return f"完成：保留正確休息 {kept} 筆，刪除不符或重複 {deleted} 筆，新增 {inserted} 筆，已查詢核對。"
     finally:
         if source_executor is not None:
@@ -474,11 +667,13 @@ def submit_monthly_base_entries(
     actor_name: str = "",
     history_actor_no: str = "",
     stage_callback: Callable[[str], None] | None = None,
+    office_source: Callable[[dict], dict] | None = None,
 ) -> str:
     status = status or (lambda _message: None)
     report_stage = stage_callback or (lambda _stage: None)
     report_stage("source_load")
     actor_no = str(actor_no or "").strip()
+    worker_preparation = office_source is not None
 
     source_executor = ThreadPoolExecutor(
         max_workers=1,
@@ -533,10 +728,24 @@ def submit_monthly_base_entries(
         report_stage("monthly_compare")
         current = read_monthly_base_row(driver, plan.name, days)
         current_leave = monthly_day_symbols(current)
-        conflicting_days = frozenset(
-            day for day, holiday in plan.day_symbols.items()
-            if holiday and (current_leave[day] != holiday or MONTHLY_BASE_REST_SYMBOL.search(current[day]))
-        )
+        if worker_preparation:
+            pair = personal_month_pair(driver, plan.name, plan.roc_year, plan.month)
+            if [current[d] for d in range(1, days+1)] != pair[1]:
+                raise RuntimeError("勤務基準表於核對期間已變動。")
+            rule = personal_office_rule(plan, office_source)
+            from app_core import team_monthly as team
+            main = driver.current_window_handle
+            existing = team.popup(driver, plan.name, plan.roc_year, plan.month)
+            close_current_popup(driver, main)
+            changed, workday_rest, held = personal_preparation(plan, pair, rule, existing)
+            if held:
+                status("保留已登打、有衝突或待核的日期：" + "、".join(map(str, held)) + " 日。")
+            conflicting_days = frozenset()
+        else:
+            conflicting_days = frozenset(
+                day for day, holiday in plan.day_symbols.items()
+                if holiday and (current_leave[day] != holiday or MONTHLY_BASE_REST_SYMBOL.search(current[day]))
+            )
         if conflicting_days:
             status("核對休假日，清除與整日假別衝突的休息紀錄。")
             person = find_person_link(driver, user_id, target_name=plan.name, strict_target_name=True)
@@ -556,10 +765,20 @@ def submit_monthly_base_entries(
                     raise RuntimeError("勤務基準表仍顯示衝突的休息紀錄，已停止更正日假。")
                 if deleted:
                     status(f"已回查確認清除 {deleted} 筆衝突休息。")
-        changed = {day: symbol for day, symbol in plan.day_symbols.items() if current_leave[day] != symbol}
+        if not worker_preparation:
+            changed = {day: symbol for day, symbol in plan.day_symbols.items() if current_leave[day] != symbol}
         if changed:
+            if worker_preparation:
+                if (personal_office_rule(plan, office_source) != rule or
+                        pair != personal_month_pair(driver, plan.name, plan.roc_year, plan.month)):
+                    raise RuntimeError("勤務基準表於儲存前已變動。")
+                if plan != fetch_monthly_base_plan(history_actor_no or actor_no, actor_name=actor_name,
+                                                   period=(plan.roc_year, plan.month)):
+                    raise RuntimeError("輪休基準表於儲存前已變動。")
             report_stage("fill")
             fill_monthly_base_row(driver, plan.name, changed, days)
+            if worker_preparation and read_monthly_base_row(driver, plan.name, days) != {**current, **changed}:
+                raise RuntimeError("勤務基準表出現預期外的欄位變化，已停止儲存。")
             report_stage("save")
             try:
                 click_person_row_save(driver, plan.name)
@@ -567,15 +786,27 @@ def submit_monthly_base_entries(
                 status("個人儲存的回應中斷，開始查詢網站結果。")
             report_stage("monthly_verify")
             readback_with_recovery(
-                driver, lambda candidate: verify_saved_monthly_base(candidate, plan), reopen_for_readback,
+                driver, lambda candidate: verify_saved_monthly_base(candidate, plan, {**current, **changed})
+                if worker_preparation else verify_saved_monthly_base(candidate, plan),
+                reopen_for_readback,
                 "尚未確認勤務基準表是否儲存，請查詢網站的當月紀錄。",
             )
         status("輪休及其他假別已核對。")
 
-        workday_rest = tuple(RestEntry(day, day, 8, day, 10)
-                             for day, symbol in sorted(plan.day_symbols.items()) if symbol == "")
+        if not worker_preparation:
+            workday_rest = tuple(RestEntry(day, day, 8, day, 10)
+                                 for day, symbol in sorted(plan.day_symbols.items()) if symbol == "")
         if workday_rest:
-            status(f"核對 {len(workday_rest)} 個上班日的休息時間，缺少時補登當日 08:00–10:00。")
+            if worker_preparation:
+                fresh = personal_month_pair(driver, plan.name, plan.roc_year, plan.month)
+                if (personal_office_rule(plan, office_source) != rule or fresh[0] != pair[0] or fresh[2] != pair[2]
+                        or fresh[1] != [changed.get(d, current[d]) for d in range(1, days+1)]):
+                    raise RuntimeError("假別或時段已變動，未預排休息。")
+                if plan != fetch_monthly_base_plan(history_actor_no or actor_no, actor_name=actor_name,
+                                                   period=(plan.roc_year, plan.month)):
+                    raise RuntimeError("輪休基準表已變更，未預排休息。")
+            end = workday_rest[0].end_hour
+            status(f"核對 {len(workday_rest)} 個上班日的休息時間，缺少時補登當日 08:00–{end:02}:00。")
             try:
                 report_stage("rest_compare")
                 person = find_person_link(driver, user_id, target_name=plan.name, strict_target_name=True)
@@ -588,6 +819,8 @@ def submit_monthly_base_entries(
         if keep_browser_open:
             retain_driver(driver)
         success = True
+        if worker_preparation:
+            return f"完成超勤預排：假別 {len(changed)} 日，休息 {len(workday_rest)} 日，保留既有、衝突或待核 {len(held)} 日。"
         return f"完成：{plan.roc_year}年{plan.month:02d}月 {plan.name} 的假別與上班日休息時間已核對。"
     finally:
         source_executor.shutdown(wait=True)
@@ -595,7 +828,7 @@ def submit_monthly_base_entries(
             close_duty_base_browser(driver)
 
 
-def parse_rest_entries(workbook_path: Path, target_name: str | None = None, target_no: str | None = None) -> RestPlan:
+def parse_rest_entries(workbook_path: Path | io.BytesIO, target_name: str | None = None, target_no: str | None = None) -> RestPlan:
     wb = openpyxl.load_workbook(workbook_path, data_only=True)
     try:
         roc_year, month, _days = workbook_date_info(wb)
@@ -1128,8 +1361,12 @@ def read_requeried_monthly_row(driver, plan: MonthlyBasePlan) -> dict[int, str]:
         raise DutyBaseReadbackUnavailable("無法確認勤務基準表重新查詢的結果。") from exc
 
 
-def verify_saved_monthly_base(driver, plan: MonthlyBasePlan) -> None:
+def verify_saved_monthly_base(driver, plan: MonthlyBasePlan, expected_row=None) -> None:
     observed = read_requeried_monthly_row(driver, plan)
+    if expected_row is not None:
+        if observed != expected_row:
+            raise RuntimeError("勤務基準表儲存後整列回查不符，未預排休息。")
+        return
     day_symbols = monthly_day_symbols(observed)
     mismatches = [
         str(day) for day, symbol in plan.day_symbols.items()
@@ -1407,6 +1644,8 @@ def parse_rest_popup_row(fields: list[str], roc_year: int, month: int) -> tuple[
     next_day = duty_date + timedelta(days=1)
     start_date = next_day if start_hour < 8 else duty_date
     end_date = next_day if end_hour <= 8 or end_hour == 24 else duty_date
+    if start_hour == end_hour and int(hour_match[1]) == 0:
+        end_date = start_date
     start_day = int(start_match["day"]) if start_match else start_date.day
     end_day = int(end_match["day"]) if end_match else end_date.day
     end_label_date = end_date
@@ -1438,9 +1677,24 @@ def wait_for_rest_popup(driver, roc_year: int, month: int, expected: Counter | N
         raise DutyBaseReadbackUnavailable("無法確認網站休息時間清單的內容，已停止登打。") from exc
 
 
-def reconcile_rest_popup(driver, roc_year, month, entries, *, confirmed_days, status, read_after_change=None):
+def reconcile_rest_popup(driver, roc_year, month, entries, *, confirmed_days, status, read_after_change=None,
+                         reviewed=None):
     rows = wait_for_rest_popup(driver, roc_year, month)
     expected = rest_row_counts(rows)
+    if reviewed:
+        from app_core import team_monthly as team
+        from app_core.overtime_browser import table_rows, rest_edit_button
+        worker_plan, pair, review = reviewed
+        entries = reviewed_rest_entries(roc_year, month, worker_plan, pair, rows, review)
+        if confirmed_days != {e.duty_day for e in entries}:
+            raise RuntimeError("超勤核對日期與校正日期不符。")
+        detail = table_rows(driver)
+        for day in confirmed_days:
+            live = [r for r in detail if len(r) >= 7 and r[2].isdigit() and int(r[2]) == day]
+            current = [r for r in rows if r.entry.duty_day == day]
+            if (not current or len(current) != len(live) or any(r[1] != "休息" or r[6].strip() for r in live)
+                    or any(r.delete_button is None for r in current)):
+                raise RuntimeError(f"{day} 日小時假或休息事由有變動，請重新查核。")
     deleted, pending = [], []
     if confirmed_days is None:
         # A monthly run prepares missing rest and preserves earlier Excel corrections.
@@ -1473,6 +1727,41 @@ def reconcile_rest_popup(driver, roc_year, month, entries, *, confirmed_days, st
                 if row.delete_button is None:
                     raise RuntimeError(f"{row.entry.duty_day:02d} 日休息紀錄找不到唯一的刪除按鈕，已停止變更。")
         pending = [entry for entry in entries if (entry, entry.hours, True) in unmatched]
+
+    if reviewed:
+        # Settle repayments before reducing a linked day. Replace in-place when both sides exist.
+        order = list(dict.fromkeys(e.duty_day for e in entries))
+        deleted.sort(key=lambda key: order.index(key[0].duty_day))
+        edits = {}
+        for key in deleted:
+            target = next((e for e in pending if e.duty_day == key[0].duty_day), None)
+            if target is None:
+                continue
+            matches = [r for r in rows if r.key == key]
+            if len(matches) != 1 or rest_edit_button(matches[0]) is None:
+                raise RuntimeError(f"{target.duty_day} 日無法確認唯一修改按鈕，已保留原紀錄。")
+            edits[key] = target
+            pending.remove(target)
+        for key, entry in edits.items():
+            old, = [r for r in rows if r.key == key]
+            interrupted = False
+            try:
+                team.edit_single_rest(driver, worker_rest_row(team, old), entry, lambda: None,
+                                      month_days=monthrange(roc_year + 1911, month)[1])
+                wait_for_alert_if_any(driver)
+            except BROWSER_CONNECTION_ERRORS:
+                if read_after_change is None:
+                    raise
+                interrupted = True
+            expected.subtract({key: 1})
+            expected.update({(entry, entry.hours, True): 1})
+            expected = +expected
+            if read_after_change is None:
+                rows = wait_for_rest_popup(driver, roc_year, month, expected)
+            else:
+                driver, rows = read_after_change(driver, expected, interrupted)
+            status(f"已按超勤查核修改：{entry.summary()}")
+        deleted = [key for key in deleted if key not in edits]
 
     for key in deleted:
         button = next((row.delete_button for row in rows
@@ -1518,7 +1807,7 @@ def reconcile_rest_popup(driver, roc_year, month, entries, *, confirmed_days, st
 
 @_site.observed("rest_time_automation.synchronize_person_rest")
 def synchronize_person_rest(driver, person, roc_year, month, entries, *, confirmed_days=None, status, report_stage,
-                            reopen=None):
+                            reopen=None, reviewed=None):
     parent_window = driver.current_window_handle
 
     def read_fresh_popup(candidate, expected):
@@ -1552,9 +1841,9 @@ def synchronize_person_rest(driver, person, roc_year, month, entries, *, confirm
     open_person_popup(driver, person)
     inserted, kept, deleted, expected = reconcile_rest_popup(
         driver, roc_year, month, entries, confirmed_days=confirmed_days, status=status,
-        read_after_change=read_after_change,
+        read_after_change=read_after_change, reviewed=reviewed,
     )
-    if inserted or deleted:
+    if inserted or deleted or reviewed:
         report_stage("rest_verify")
         readback_with_recovery(
             driver, lambda candidate: read_fresh_popup(candidate, expected), reopen,

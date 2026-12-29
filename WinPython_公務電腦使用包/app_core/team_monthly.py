@@ -16,6 +16,95 @@ from app_core.overtime_browser import background_driver
 from duty_rehearsal import login
 
 
+OFFICE_CODES = ("△","○","補","公","喪","病","❤")
+
+
+def office_edge(values, expected, reverse):
+    """Read only contiguous leave at the neighbouring edge of the duty first row."""
+    if not reverse and (values is None or
+                        isinstance(values,list) and all(isinstance(v,str) and not v.strip() for v in values)):
+        return [],False
+    if not isinstance(values,list) or len(values)!=expected:
+        return [],True
+    result = []
+    uncertain = False
+    for raw in reversed(values) if reverse else values:
+        value = compact(raw).replace("請","△") if isinstance(raw,str) else ""
+        if value.removeprefix("連") not in OFFICE_CODES:
+            if not re.fullmatch(r"(休\d+)+",value):
+                uncertain = True
+            break
+        # A converted red day can conceal the original leave endpoint.
+        uncertain = value=="連○"
+        result.append(value.removeprefix("連"))
+    return result[::-1] if reverse else result,uncertain
+
+
+def office_initial(symbols, year, month, rule, *, pending=None):
+    """Keep each verified leave type. Only ordinary rest between anchors can inherit it."""
+    days = calendar.monthrange(year+1911,month)[1]
+    result = symbols.copy()
+    rule = rule or {}
+    minimum = rule.get("minimum",7)
+    if type(minimum)!=int or not 1<=minimum<=31:
+        raise ValueError("內勤連假門檻待核")
+    codes = symbols.copy()
+    left = right = False
+    if "previous" in rule or "following" in rule:
+        prev_days = calendar.monthrange(year+1911-(month==1),month-1 or 12)[1]
+        next_days = calendar.monthrange(year+1911+(month==12),month%12+1)[1]
+        previous,left = office_edge(rule.get("previous"),prev_days,True)
+        following,right = office_edge(rule.get("following"),next_days,False)
+        codes.update(enumerate(previous,1-len(previous)))
+        codes.update(enumerate(following,days+1))
+    start = min(1,min(codes,default=1))
+    last = max(days,max(codes,default=days))
+    for end in range(start,last+2):
+        if codes.get(end):
+            continue
+        begin,start = start,end+1
+        if end<=1 or begin>days:
+            continue
+        anchors = [day for day in range(begin,end) if codes[day] not in ("○","⊙","消")]
+        if not anchors:
+            continue
+        first,finish = anchors[0],anchors[-1]
+        enough = finish-first+1>=minimum
+        unsure = set()
+        if left and begin<=1 and begin==min(codes):
+            unsure.update(range(1,min(days+1,first if enough else finish+1)))
+        if right and end==last+1:
+            unsure.update(range(max(1,finish+1 if enough else first),days+1))
+        if unsure:
+            if pending is None:
+                raise ValueError("跨月內勤連假待核")
+            pending.update(unsure)
+        if not enough:
+            continue
+        span = range(first,finish+1)
+        if not any(codes[d] in OFFICE_CODES and codes[d]!="○" for d in span):
+            continue
+        if any(codes[d] not in OFFICE_CODES for d in span):
+            raise ValueError("內勤連假含其他假別，請人工核對")
+        red = rule.get("red")
+        if (rule.get("month")!=f"{year}-{month:02d}" or not isinstance(red,list) or not red
+                or not all(type(d)==int and 1<=d<=days for d in red) or len(set(red))!=len(red)):
+            raise ValueError("內勤連假缺有效辦公日曆")
+        for day in range(max(1,first),min(days,finish)+1):
+            kind = codes[day]
+            if kind=="○" and day not in red:
+                left_kind=next((codes[i] for i in range(day-1,first-1,-1) if codes[i]!="○"),None)
+                right_kind=next((codes[i] for i in range(day+1,finish+1) if codes[i]!="○"),None)
+                if left_kind!=right_kind:
+                    if pending is None:
+                        raise ValueError("內勤輪休前後假別不同，請核對")
+                    pending.add(day)
+                    continue
+                kind=left_kind
+            result[day] = "連○" if day in red else "連"+kind
+    return result
+
+
 def provisional(year, kind, day):
     return rt.RestEntry(day, day, 8, day, 12 if year >= 116 and kind == "幹部" else 10)
 
@@ -194,7 +283,33 @@ def saved_entries(db, year, month, name, n):
     return saved
 
 
-def compare(plan, pair, actual, saved, correction, protected=()):
+def verified_zero_days(plan,pair,rows,item):
+    """Release only the exact prior zero days proved by the selected review and live rows."""
+    verified=set()
+    for proof in item.get("settled",[]):
+        missed,paid=proof["missed"],proof["paid"]
+        start,end=missed[0],paid[0]
+        if (not 1<=start<end<item["day"] or missed[2]!="missed" or paid[2]!="paid"
+                or not missed[5] or missed[3:]!=paid[3:] or len(missed[1])!=len(paid[1])):
+            continue
+        for d,hours,expected in ((start,[],sorted(missed[1])),(end,proof["hours"],proof["hours"])):
+            entries=plan[4].get(d,())
+            original=sorted(h for e in entries for h in range(rt.duty_relative_hour(e.start_hour),
+                            rt.duty_relative_hour(e.start_hour)+e.hours))
+            live=[r.key for r in rows if r.entry.duty_day==d]
+            slots=sorted(h for e,_,_ in live for h in range(rt.duty_relative_hour(e.start_hour),
+                         rt.duty_relative_hour(e.start_hour)+e.hours))
+            if (not expected or original!=expected or slots!=hours or not live or plan[3].get(d)
+                    or any(not valid or e.hours!=n for e,n,valid in live)
+                    or compact(pair[1][d-1])!=f"休{len(hours)}" or compact(pair[2][d-1])
+                    or not set(paid[1])<=set(proof["hours"])):
+                break
+        else:
+            verified.add(start)
+    return verified
+
+
+def compare(plan, pair, actual, saved, correction, protected=(), *, review=()):
     no, name, kind, symbols, rests = plan
     if not pair or (pair[0] not in ("分隊長","副分隊長","小隊長","副小隊長")
                     if kind == "幹部" else pair[0] != "隊員"):
@@ -202,13 +317,18 @@ def compare(plan, pair, actual, saved, correction, protected=()):
     changes, conflicts = [], []
     for d, symbol in symbols.items():
         top, lower = compact(pair[1][d-1]), compact(pair[2][d-1])
+        if (correction and symbol) or (correction is False and d in protected):
+            continue
         entries = tuple(rests.get(d, ()))
         prior = tuple(r.key for r in actual if r.entry.duty_day == d)
-        blocked = d in protected or any("休0" in compact(v) for v in pair[1][:d-1]) and sum(
-            e.hours for e in entries)>2
+        zeros={i for i,v in enumerate(pair[1][:d-1],1) if "休0" in compact(v)}
+        if correction=="rest" and zeros:
+            item=next((r for r in review if r["day"]==d),{})
+            zeros-=verified_zero_days(plan,pair,actual,item)
+        blocked = d in protected or bool(zeros) and sum(e.hours for e in entries)>2
         if (correction=="rest" and top=="休4" and not lower and not blocked and len(entries)==1
                 and entries[0].hours==2 and len(prior)==1 and prior[0][1:]==(4,True)
-                and prior[0][0].hours==4 and not any("休0" in compact(v) for v in pair[1][:d-1])):
+                and prior[0][0].hours==4 and not zeros):
             action = "shorten"
         elif correction=="manual" or (correction=="rest" and not saved.get(d)):
             action = manual_action(top, lower, entries, prior, saved.get(d), blocked)
@@ -247,6 +367,21 @@ def month_safe(items,pair,year=None,month=None,today=None):
                and type(item.get("floor"))==int and (open_month or after>=item["floor"]) for item in cuts)
 
 
+def linked_hours_match(pair,rows,item):
+    """Check the other days of a linked repayment before changing any row."""
+    for day,expected in item.get("linkedHours",[]):
+        live=[r.key for r in rows if r.entry.duty_day==day]
+        if (not live or compact(pair[2][day-1]) or not re.fullmatch(r"(休\d+)+",compact(pair[1][day-1]))
+                or sum(map(int,re.findall(r"\d+",pair[1][day-1])))!=len(expected)
+                or any(not ok or entry.hours!=hours for entry,hours,ok in live)):
+            return False
+        actual=sorted(h for entry,_,_ in live for h in range(rt.duty_relative_hour(entry.start_hour),
+                      rt.duty_relative_hour(entry.start_hour)+entry.hours))
+        if actual!=expected:
+            return False
+    return True
+
+
 def calendar_change(plan,pair,rows,item):
     """Rebuild a reviewed cut or restoration from the exact duty-day slots."""
     d = item["day"]
@@ -258,17 +393,34 @@ def calendar_change(plan,pair,rows,item):
                                                        rt.duty_relative_hour(e.start_hour)+e.hours))
     prior = tuple(r.key for r in rows if r.entry.duty_day==d)
     original = slots(plan[4].get(d,()))
-    restore = item.get("restore",False)
+    repayment = item.get("repayment",False)
+    restore = item.get("restore",False) or repayment
     if (not prior or any(not ok or e.hours!=h or h<0 for e,h,ok in prior)
             or original!=item["original"] or len(set(original))!=len(original)
             or sum(map(int,re.findall(r"\d+",item["top"])))!=item["old"]):
         return
+    if item.get("exact"):
+        before=slots([e for e,_,_ in prior])
+        if (item.get("changes") or before!=item.get("beforeHours") or not original
+                or item["hours"]!=original or len(before)!=item["old"] or before==original
+                or any(h==0 for _,h,_ in prior) and (len(prior)!=1 or item["top"]!="休0")):
+            return
+        return Change(d,"calendar","",tuple(plan[4][d]),prior,item["top"],"")
     seen,cut = set(),set()
+    missed=[r for r in item["changes"] if r[2]=="missed"]
+    if (not restore and len(missed)==1 and missed[0][5] and original and item["hours"]==original
+            and not set(missed[0][1]).intersection(original)):
+        # The live detail must still equal the exact pre-edit schedule.
+        original=sorted(original+missed[0][1])
     for day,span,kind,_,_,dest in item["changes"]:
         if day!=d or seen.intersection(span) or not set(span)<=set(original):
             return
         seen.update(span)
-        if restore:
+        if repayment:
+            if kind!="paid" or not dest or not item["old"]:
+                return
+            cut.update(span)
+        elif restore:
             if kind!="away" and not (kind=="missed" and not dest):
                 return
             cut.update(span)
@@ -313,33 +465,45 @@ def matches_review(change, item):
             and change.top==item["top"] and change.lower==item["lower"] and slots==item["hours"])
 
 
-def edit_single_rest(driver, old, entry, check):
-    # Scope the edit button to the exact rest row already checked above.
-    buttons = old.delete_button.find_elements("xpath",
-        "./ancestor::tr[1]//*[self::input or self::button][@value='修改' or normalize-space(.)='修改']")
-    if len(buttons)!=1 or not buttons[0].is_enabled():
-        raise ValueError("修改按鈕不唯一")
-    buttons[0].click()
-    def values():
+class RestPreflightError(ValueError):
+    """A single-row edit stopped before its update button was pressed."""
+    def __init__(self,day,reason):
+        self.day = day
+        super().__init__(reason)
+
+
+def edit_single_rest(driver, old, entry, check, before_submit=None, *, month_days=None):
+    from app_core.overtime_browser import rest_edit_button, rest_form_values, rest_form_check, REST_FORM_MATCH
+    # The row's 修改 control opens the form. Only _btnUpdate can confirm this change.
+    button = rest_edit_button(old)
+    if button is None:
+        raise RestPreflightError(entry.duty_day,"修改按鈕不唯一或不可用")
+    _site.probe(driver, "team_monthly.edit_single_rest.1", target=button)
+    button.click()
+
+    def matches(expected, *, original=False):
         _site.probe(driver, "team_monthly.values.1")
-        return driver.execute_script("""
-            const ids = ['_selOFFTYPE','_selLEAVETYPE','_selTASKDATE','_selDATES','_selTASKHOURS',
-                         '_selDATEE','_selTASKHOURE','_txtSumHour','_txtNoqkMemo','_btnUpdate'];
-            return ids.map(id => {
-                const e = document.getElementById(id);
-                if (!e || e.disabled || !e.offsetWidth) return null;
-                return (e.selectedOptions?.[0]?.text ?? e.value).trim();
-            });
-        """)
-    def expected(e):
-        return ["小時假","休息",*(f"{n:02}" for n in
-                (e.duty_day,e.start_day,e.start_hour,e.end_day,e.end_hour)),str(e.hours),"","確定"]
-    _site.probe(driver, "team_monthly.edit_single_rest.1")
-    rt.WebDriverWait(driver,10).until(lambda _: values()==expected(old.entry))
-    rt.set_form_values(driver,entry)
-    if values()!=expected(entry):
-        raise ValueError("修改欄位未確認")
+        code,_ = rest_form_check(rest_form_values(driver),expected)
+        # The editor can reopen a verified 22–00 row with the duty day on both dates.
+        # Never accept this ambiguous representation for a newly filled target.
+        if original and code=="sameDay00" and month_days:
+            return (old.calendar_matches and old.recorded_hours==2 and 1<=entry.duty_day<=month_days
+                    and old.entry==rt.build_entry(entry.duty_day,22,0,month_days))
+        return code in REST_FORM_MATCH
+
+    try:
+        rt.WebDriverWait(driver,10).until(lambda _: matches(old.entry,original=True))
+    except rt.TimeoutException:
+        raise RestPreflightError(entry.duty_day,"原休息日期、時段或欄位未確認") from None
+    try:
+        rt.set_form_values(driver,entry)
+    except (rt.TimeoutException,RuntimeError):
+        raise RestPreflightError(entry.duty_day,"目標時段設定未確認") from None
+    if not matches(entry):
+        raise RestPreflightError(entry.duty_day,"修改欄位未確認")
     check()
+    if before_submit:
+        before_submit()
     if not rt.js_click(driver,"_btnUpdate"):
         raise ValueError("未確認修改按鈕")
 

@@ -8202,8 +8202,132 @@ class RestMonthlyServiceTests(unittest.TestCase):
             self.assertEqual(progress, ["休息時間執行中", "勤務基準執行中"])
             self.assertTrue(calls[0][2]["keep_browser_open"])
             self.assertTrue(calls[1][2]["keep_browser_open"])
+            self.assertTrue(callable(calls[1][2]["office_source"]))
+            self.assertTrue(callable(calls[0][2]["review_source"]))
             self.assertNotIn("secret", repr(rest_request))
             self.assertNotIn("secret", repr(monthly_request))
+
+    def test_worker_rules_personal_no_delete_and_preparation(self):
+        import rest_time_automation as rt
+        plan = rt.MonthlyBasePlan(116, 1, "8", "甲", {1:"", 2:"○", 3:"", **dict.fromkeys(range(4,32), "○")})
+        pair = ("小隊長", ["","休2",""]+["○"]*28, ["","","公2"]+[""]*28, 2, 2)
+        with patch("app_core.team_monthly.popup", return_value=[]), patch.multiple(
+                rt, build_initialized_driver=Mock(return_value=Mock()), select_base_month=Mock(),
+                close_current_popup=Mock(), fetch_monthly_base_plan=Mock(return_value=plan),
+                wait_for_person_name_row=Mock(), read_monthly_base_row=Mock(return_value=dict(enumerate(pair[1],1))),
+                personal_month_pair=Mock(return_value=pair), fill_monthly_base_row=Mock(),
+                find_person_link=Mock(), synchronize_person_rest=Mock(), quit_driver=Mock()):
+            rt.submit_monthly_base_entries("test","","8",False,expected_roc_year=116,expected_month=1,
+                                           actor_name="甲", office_source=lambda q:dict(ok=True, name="甲",
+                                               rule=dict(month=q["month"], minimum=7, red=[2],
+                                                         previous=None, following=None)))
+            rt.fill_monthly_base_row.assert_not_called()
+            rt.synchronize_person_rest.assert_called_once()
+            only, = rt.synchronize_person_rest.call_args.args[4]
+            self.assertEqual((only.duty_day,only.start_hour,only.end_hour),(1,8,12))
+
+    def test_worker_rules_dont_cover_hidden_rest_or_unverified_leave(self):
+        import rest_time_automation as rt
+        plan = rt.MonthlyBasePlan(116, 1, "8", "甲", {1:"", 2:"○", 3:"補"})
+        pair = ("隊員", [""]*3, [""]*3)
+        rows = [rt.RestPopupRow(rt.RestEntry(d,d,8,d,10), 2, object()) for d in (1,2)]
+        leaves, rests, held = rt.personal_preparation(plan, pair, {}, rows)
+        self.assertEqual((leaves, rests, held), ({3:"補"}, (), [1,2]))
+        with patch.object(rt, "read_requeried_monthly_row", return_value={1:"休2",2:"",3:"補"}):
+            with self.assertRaisesRegex(RuntimeError, "不符"):
+                rt.verify_saved_monthly_base(None, plan, {1:"",2:"",3:"補"})
+
+    def test_worker_rules_office_calendar_and_gui_entry_identity(self):
+        import rest_time_automation
+        from app_core.rest_monthly_service import load_legacy_module
+        rt = load_legacy_module(Path(rest_time_automation.__file__).parent)
+        symbols = {1:"補", 2:"○", 3:"補", 4:"", **dict.fromkeys(range(5,32),"○")}
+        plan = rt.MonthlyBasePlan(116, 1, "8", "甲", symbols)
+        pair = ("小隊長", [""]*31, [""]*31)
+        rule = dict(month="116-01", minimum=7, red=[2], previous=["休2"]*27+["補"]*4, following=None)
+        leaves, rests, held = rt.personal_preparation(plan, pair, rule)
+        self.assertEqual([leaves[d] for d in (1,2,3)], ["連補","連○","連補"])
+        self.assertEqual(rests, (rt.RestEntry(4,4,8,4,12),))
+        self.assertFalse(held)
+        _, _, held = rt.personal_preparation(plan, pair, dict(rule, previous=None))
+        self.assertEqual(held, [1,2,3])
+        pair[1][1] = "公"
+        with self.assertRaisesRegex(RuntimeError, "連假"):
+            rt.personal_preparation(plan, pair, rule)
+
+    def test_worker_rules_review_in_place_and_memo(self):
+        import rest_time_automation as rt
+        from app_core import overtime_browser as browser, team_monthly as team
+        old, target = rt.RestEntry(1,1,8,1,10), rt.RestEntry(1,1,12,1,14)
+        row = rt.RestPopupRow(old,2,Mock())
+        plan = (8,"甲","隊員",{1:""},{1:[target]})
+        pair = ("隊員",["休2"],[""],1,2)
+        item = dict(no=8,name="甲",role="隊員",day=1,top="休2",lower="",old=2,exact=True,
+                    beforeHours=[8,9],original=[12,13],hours=[12,13])
+        for reason in ("已有人工事由",""):
+            with patch.object(rt,"wait_for_rest_popup",side_effect=[[row],[rt.RestPopupRow(target,2,Mock())]]), \
+                    patch.object(rt,"wait_for_alert_if_any"), patch.object(rt,"fill_and_insert_entry") as add, \
+                    patch.object(browser,"rest_edit_button",return_value=Mock()), \
+                    patch.object(browser,"table_rows",return_value=[["小時假","休息","1","08","10","2",reason]]), \
+                    patch.object(team,"edit_single_rest") as edit:
+                def run():
+                    return rt.reconcile_rest_popup(Mock(),116,1,(target,),confirmed_days={1},status=Mock(),
+                                                   reviewed=(plan,pair,[item]))
+                if reason:
+                    with self.assertRaises(RuntimeError):
+                        run()
+                    edit.assert_not_called()
+                else:
+                    self.assertEqual(run()[3], rt.rest_row_counts([rt.RestPopupRow(target,2,None)]))
+                    edit.assert_called_once()
+                add.assert_not_called()
+                row.delete_button.click.assert_not_called()
+
+    def test_worker_rules_missing_or_changed_review_fails_closed(self):
+        import rest_time_automation as rt
+        from app_core import overtime_browser as browser
+        def load(people, *args):
+            people[0].number = "8"
+            people[0]._excel_leave = dict.fromkeys(range(1,32),"")
+        plan = rt.RestPlan(116,1,frozenset({1}),(rt.RestEntry(1,1,8,1,10),))
+        def review(query):
+            return dict(query,ok=True,role="隊員",review=[dict(day=1)],restSheet="x"*24)
+        def changed(key,people,*args):
+            people[0].rest_changes = [[1,[8],"missed","勤務","2027-01-01",""]]
+        with patch.object(browser,"read_schedule",side_effect=load), patch.object(browser,"read_changes",side_effect=changed):
+            for source in (Mock(side_effect=OSError), lambda q:{}, review):
+                with self.assertRaises(RuntimeError):
+                    rt.personal_rest_source(b"workbook",plan,"甲","隊員",source)
+
+    def test_worker_rules_provisional_and_protected_days(self):
+        import rest_time_automation as rt
+        for year, role, hours in ((115, "小隊長", 2), (116, "分隊長", 4), (116, "隊員", 2)):
+            symbols = {1:"", 2:"", 3:"", 4:"○", 5:"○", 6:""}
+            plan = rt.MonthlyBasePlan(year, 1, "8", "甲", symbols)
+            pair = (role, ["", "休2", "", "", "休2", "公"], ["", "", "公2", "", "", ""])
+            leaves, rests, held = rt.personal_preparation(plan, pair)
+            self.assertEqual(leaves, {4:"○"})
+            self.assertEqual([(e.duty_day,e.start_hour,e.hours) for e in rests], [(1,8,hours)])
+            self.assertEqual(set(held), {2,3,5,6})
+        with self.assertRaises(RuntimeError):
+            rt.personal_preparation(plan, ("實習生", *pair[1:]))
+
+    def test_worker_rules_reject_changed_detail_and_month_floor(self):
+        import rest_time_automation as rt
+        current = rt.RestPopupRow(rt.RestEntry(1,1,8,1,12),4,object())
+        desired = rt.RestEntry(1,1,12,1,14)
+        plan = (8,"甲","隊員",{1:""},{1:[desired]})
+        item = dict(no=8,name="甲",role="隊員",day=1,top="休4",lower="",old=4,exact=True,
+                    beforeHours=[8,9,10,11],original=[12,13],hours=[12,13],total=4,workdays=1,floor=2)
+        pair = ("隊員", ["休4"], [""], 1, 4)
+        def check(current_pair=pair, **kw):
+            return rt.reviewed_rest_entries(115,1,plan,current_pair,[current],[{**item,**kw}])
+        self.assertEqual(check(), (desired,))
+        with self.assertRaises(RuntimeError):
+            check(("隊員",["休4"],["公2"],1,4))
+        for invalid in (dict(beforeHours=[9,10,11,12]),dict(floor=4),dict(partners=[2]),dict(name="乙")):
+            with self.assertRaises(RuntimeError):
+                check(**invalid)
 
     def test_rest_repair_deletes_wrong_and_duplicate_rows_before_inserting_excel_ranges(self) -> None:
         import rest_time_automation as module

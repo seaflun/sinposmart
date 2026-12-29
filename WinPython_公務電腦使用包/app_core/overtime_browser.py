@@ -247,6 +247,44 @@ def attach_stats(people, rows, year, month):
         p.stats = {d: v for (name, d), v in results.items() if name == p.name}
 
 
+def excel_rotation(content,year,month,workbook):
+    """Read literal day codes only. An uncached formula must never become a workday."""
+    from io import BytesIO
+    import openpyxl
+    import rest_time_automation as rt
+
+    days = calendar.monthrange(year+1911,month)[1]
+    book = openpyxl.load_workbook(BytesIO(content),read_only=True,data_only=False,keep_links=False)
+    try:
+        sheet, = [s for s in book if "輪休" in s.title]
+        # The title and dates are formulas in the duty workbook. Check their cached
+        # values against the requested month, but reject formulas in leave cells.
+        cached = workbook[sheet.title]
+        headers = list(cached.iter_rows(max_row=5+days,values_only=True))
+        dates = [r[2] for r in headers[2:] if len(r)>=3]
+        rows = list(sheet.iter_rows(max_row=5+days,values_only=True))
+    finally:
+        book.close()
+    if len(rows)!=5+days or len(dates)!=3+days or len(rows[2])<5:
+        return {}
+    title = re.search(r"(\d{2,3})年\s*(\d{1,2})月份",str(dates[0]))
+    if not title or tuple(map(int,title.groups()))!=(year,month):
+        return {}
+    if any(str(v).strip()!=str(d) for d,v in enumerate(dates[3:],1)):
+        return {}
+    end = next((i for i,v in enumerate(headers[4]) if v=="番號"),len(headers[4]))
+    names = ["".join(str(v or "").split()) for v in headers[4][4:end]]
+    numbers = [str(int(v)) if str(v).isdigit() else "" for v in headers[3][4:end]]
+    result = {}
+    for col,(no,name) in enumerate(zip(numbers,names),4):
+        if not no.isdigit() or not name or names.count(name)!=1 or numbers.count(no)!=1:
+            continue
+        codes = [str(row[col]).strip() if row[col] is not None else "" for row in rows[5:]]
+        if all(code in rt.MONTHLY_BASE_SYMBOLS for code in codes):
+            result[no,name] = {d:rt.MONTHLY_BASE_SYMBOLS[v] for d,v in enumerate(codes,1)}
+    return result
+
+
 def read_schedule(people, path, year, month):
     import openpyxl
     import rest_time_automation as rt
@@ -267,6 +305,7 @@ def read_schedule(people, path, year, month):
             raise ValueError("Excel 年月不符")
         roster = next(sheet for sheet in wb if "輪休" in sheet.title)
         numbers, names = list(roster.iter_rows(min_row=4, max_row=5, values_only=True))
+        rotation = excel_rotation(content,year,month,wb)
         index = {}
         for p in people:
             ids = [str(int(a)) for a, n in zip(numbers, names)
@@ -275,6 +314,7 @@ def read_schedule(people, path, year, month):
                 p.warnings.append("Excel 輪休表姓名或番號無法唯一對應")
                 continue
             index[ids[0]] = p
+            p._excel_leave = rotation.get((ids[0],p.name))
             # Transient source evidence, excluded from the serialized person snapshot.
             p._rest_slots = {}
         for day in range(1, len(people[0].top)+1):
@@ -476,6 +516,58 @@ def query_statistics(driver, people, year, month, *, only_selected=False, sync=N
         names = {p.name for p in people}
         data = [r for r in data if len(r)==6 and "".join(r[3].split()) in names]
     attach_stats(people, data, year, month)
+
+
+def rest_edit_button(row):
+    if row.delete_button is None:
+        return None
+    buttons = row.delete_button.find_elements("xpath",
+        "./ancestor::tr[1]//*[self::input or self::button][@value='修改' or normalize-space(.)='修改']")
+    return buttons[0] if len(buttons)==1 and buttons[0].is_enabled() else None
+
+
+def rest_form_values(driver):
+    return driver.execute_script("""
+        const ids = ['_selOFFTYPE','_selLEAVETYPE','_selTASKDATE','_selDATES','_selTASKHOURS',
+                     '_selDATEE','_selTASKHOURE','_txtSumHour','_txtNoqkMemo','_btnUpdate'];
+        return ids.map(id => {
+            const e = document.getElementById(id);
+            if (!e || e.disabled || !e.offsetWidth) return null;
+            return (e.selectedOptions?.[0]?.text ?? e.value).trim();
+        });
+    """)
+
+
+def rest_form_check(values, entry):
+    """Compare explicit form fields. Only an end at 24:00 may roll to the next date."""
+    if not isinstance(values,list) or len(values)!=10 or None in values:
+        return "disabled", []
+    if values[:2]!=["小時假","休息"]:
+        return "controls", []
+    if values[8]!="" or values[9]!="確定":
+        return ("reason" if values[8] else "buttonText"), []
+    day = r"([0-9]{1,2})(?:日|號)?"
+    hour = r"([0-9]{1,2})(?::00|時|點)?"
+    fields = []
+    for pattern,text in zip((day,day,hour,day,hour,r"([0-9]{1,2})"),values[2:8]):
+        match = re.fullmatch(pattern,text)
+        if not match or int(match[1])>31:
+            return "format", []
+        fields.append(int(match[1]))
+    d,start,h,end,k,total = fields
+    if (d,start,h)!=(entry.duty_day,entry.start_day,entry.start_hour):
+        return "originalMismatch", fields
+    if total!=entry.hours:
+        return "hours", fields
+    midnight = entry.end_hour==0 and entry.end_day!=entry.duty_day
+    if midnight and (end,k)==(entry.duty_day,24):
+        return "midnight24", fields
+    if (end,k)!=(entry.end_day,entry.end_hour):
+        return ("sameDay00" if midnight and (end,k)==(d,0) else "time"), fields
+    return ("midnight00" if midnight else "match"), fields
+
+
+REST_FORM_MATCH = {"match","midnight00","midnight24"}
 
 
 def rest_check(driver, year, month, person=None):
@@ -1244,19 +1336,22 @@ def calendar_span(date, period):
 
 
 def match_rest_day(person,written,converted,slots,local,edges,reserve=0):
-    """Prefer the date on the sheet. Only an early morning can fall back one duty day."""
+    """Accept duty or civil dates only when Excel resolves them uniquely."""
     if not reserve and not (local(written) or local(converted)):
         return converted
+    matched=[]
     for date in dict.fromkeys((written,converted)):
         if local(date):
             hours = getattr(person,"_rest_slots",{}).get(date.day,[])
         else:
             hours = edges.get(date.isoformat(),{}).get(person.name)
             if hours is None:
-                raise ValueError("相鄰月份缺少原班表")
+                continue
         if isinstance(hours,list) and set(slots)<=set(hours) and len(set(hours))-len(slots)>=reserve:
-            return date
-    raise ValueError("原班表時段或加休時數不符")
+            matched.append(date)
+    if len(matched)==1:
+        return matched[0]
+    raise ValueError("原班表時段或加休時數不符或日期不唯一")
 
 
 def read_changes(key,people,year,month,edges=None,rule=None):
@@ -1294,69 +1389,110 @@ def read_changes(key,people,year,month,edges=None,rule=None):
                 try:
                     civil = change_date(data[label],tab)
                     start,slots = calendar_span(civil,data["未休時段"])
-                    paid = data["補回日期"]
-                    dest = change_date(paid,tab) if paid else None
-                    if dest and civil.month==12 and dest.month==1 and dest.year==civil.year and re.fullmatch(r"\d{1,2}[./-]\d{1,2}",str(paid)):
-                        dest = dest.replace(year=civil.year+1)
-                    end,returned = dest,[]
-                    if dest and data.get("補回時段"):
-                        end,returned = calendar_span(dest,data["補回時段"])
-                    if not any(local(d) for d in (civil,start,dest,end)):
+                    def lines(value):
+                        if value is None or value=="":
+                            return []
+                        return value.strip().splitlines() if isinstance(value,str) else [value]
+                    dates,spans=lines(data["補回日期"]),lines(data.get("補回時段"))
+                    precise="補回時段" in header
+                    if len(dates)>24 or (precise and len(dates)!=len(spans)):
+                        raise ValueError
+                    portions=[]
+                    for j,paid in enumerate(dates):
+                        dest=change_date(paid,tab)
+                        if (civil.month==12 and dest.month==1 and dest.year==civil.year
+                                and re.fullmatch(r"\d{1,2}[./-]\d{1,2}",str(paid).strip())):
+                            dest=dest.replace(year=civil.year+1)
+                        end,returned=calendar_span(dest,spans[j]) if precise else (dest,[])
+                        portions.append((dest,end,returned))
+                    if not any(local(d) for d in (civil,start)) and not any(
+                            local(d) or local(e) for d,e,_ in portions):
                         continue
-                    if "補回時段" in header:
-                        try:
-                            side = "未休"
-                            start = match_rest_day(p,civil,start,slots,local,edges or {})
-                            if not local(start) and not (local(dest) or local(end)):
-                                continue
-                            if returned:
-                                side = "補回"
-                                end = match_rest_day(p,dest,end,returned,local,edges or {},daily(p,dest))
-                        except ValueError:
-                            p.warnings.append(f"休息異動表{tab}年第 {i} 列{side}日期、時段或可用加休與原班表不符，待核")
-                            continue
-                    if not local(start) and not local(end):
-                        continue
-                    why = str(data["原因"] or "").strip()
-                    if (not why or len(why)>40 or not why.isprintable() or (end and end<=start)
-                            or (returned and len(returned)!=len(slots))
+                    why=str(data["原因"] or "").strip()
+                    if (not why or len(why)>40 or not why.isprintable()
                             or (data.get("時數") not in (None,"") and float(data["時數"])!=len(slots))):
                         raise ValueError
-                    if "補回時段" not in header:
+                    if not precise:
+                        if len(portions)>1:
+                            raise ValueError
+                        end=portions[0][1] if portions else None
                         if local(start):
                             records[p.name].append([start.day,len(slots),why,end.day if local(end) else 0])
                             if end and not local(end):
                                 p.warnings.append(f"{start.day}日異動表跨月補回，缺補回時段待核")
                         continue
-                    if bool(dest)!=bool(returned) or (not dest and data.get("補回時段")):
-                        raise ValueError
-                    evidence = [why,civil.isoformat(),dest.isoformat() if dest else ""]
-                    if returned:
-                        credits[p.name].append((end,returned,tuple(evidence)))
-                    if local(start):
-                        cross = end and not local(end)
-                        changes[p.name].append([start.day,slots,"away" if cross else "missed",*evidence])
-                        if not cross:
-                            records[p.name].append([start.day,len(slots),why,end.day if end else 0])
-                    if local(end):
-                        changes[p.name].append([end.day,returned,"paid" if local(start) else "return",*evidence])
+                    # A scheduler may have removed the missed slots from Excel already.
+                    # Defer the daily balance check until all rows (in any order) are known.
+                    plan=getattr(p,"_rest_slots",{}).get(start.day)
+                    removed=(local(start) and start==civil and plan and not set(plan).intersection(slots)
+                             and len(portions)==1 and local(portions[0][1]) and len(portions[0][2])==len(slots))
+                    if not removed:
+                        start=match_rest_day(p,civil,start,slots,local,edges or {})
+                    pieces=[]
+                    offset=0
+                    for dest,end,returned in portions:
+                        if local(dest) or local(end) or local(start):
+                            reserve=0 if dest==end and local(end) else daily(p,dest)
+                            end=match_rest_day(p,dest,end,returned,local,edges or {},reserve)
+                        if end<=start or offset+len(returned)>len(slots):
+                            raise ValueError
+                        pieces.append((end,returned,slots[offset:offset+len(returned)]))
+                        offset+=len(returned)
+                    if offset<len(slots):
+                        pieces.append((None,[],slots[offset:]))
+                    # Validate the entire row before exposing any portion to a correction.
+                    for end,returned,missed in pieces:
+                        evidence=[why,start.isoformat(),end.isoformat() if end else ""]
+                        if returned and (local(start) or local(end)):
+                            credits[p.name].append((end,returned,tuple(evidence)))
+                        if local(start):
+                            cross=end and not local(end)
+                            changes[p.name].append([start.day,missed,"away" if cross else "missed",*evidence])
+                            if not cross:
+                                records[p.name].append([start.day,len(missed),why,end.day if end else 0])
+                        if local(end):
+                            changes[p.name].append([end.day,returned,"paid" if local(start) else "return",*evidence])
                 except (ValueError,TypeError,OverflowError):
                     p.warnings.append(f"休息異動表{tab}年第 {i} 列日期、時段或時數待核")
     finally:
         book.close()
     for p in people:
+        seen=set()
+        for day,hours,*_ in changes[p.name]:
+            if any((day,h) in seen for h in hours):
+                p.warnings.append(f"休息異動表{day}日異動時段重疊，待核")
+                break
+            seen.update((day,h) for h in hours)
         by_day = defaultdict(list)
         for date,span,_ in credits[p.name]:
             by_day[date].extend(span)
         conflicts = set()
+        restored={}
+        for day,span,kind,_,start,end in changes[p.name]:
+            if kind!="missed":
+                continue
+            plan=p._rest_slots.get(day,[])
+            if set(span)<=set(plan):
+                continue
+            date=datetime.fromisoformat(start).date()
+            paid=by_day.get(date,[])
+            if (not end or not plan or set(span).intersection(plan) or day in restored
+                    or sum(r[0]==day and r[2]=="missed" for r in changes[p.name])!=1
+                    or len(set(plan))+len(span)!=daily(p,date)+len(paid)):
+                conflicts.add(date)
+                p.warnings.append(f"休息異動表{day}日未休與已調整班表無法核對")
+            else:
+                restored[day]=len(span)
         for date,hours in by_day.items():
             plan = p._rest_slots[date.day] if local(date) else edges[date.isoformat()][p.name]
-            if len(set(hours))!=len(hours) or len(hours)+daily(p,date)>len(set(plan)):
+            capacity=len(set(plan))+(restored.get(date.day,0) if local(date) else 0)
+            if len(set(hours))!=len(hours) or len(hours)+daily(p,date)>capacity:
                 conflicts.add(date)
                 p.warnings.append(f"休息異動表{date:%m/%d}補回重疊或合計超過原排加休，待核")
         blocked = {key for date,_,key in credits[p.name] if date in conflicts}
         bad_days = {date.day for date in conflicts if local(date)}
-        p.rest_sheet = [r for r in records[p.name] if r[3] not in bad_days]
+        blocked.update(tuple(r[3:]) for r in changes[p.name] if r[0] in bad_days)
+        p.rest_sheet = [r for r in records[p.name] if r[0] not in bad_days and r[3] not in bad_days]
         p.rest_changes = [r for r in changes[p.name] if tuple(r[3:]) not in blocked]
 
 
