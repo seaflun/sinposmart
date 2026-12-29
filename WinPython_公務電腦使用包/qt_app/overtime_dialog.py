@@ -702,13 +702,18 @@ def process(task, auth, root, workbook, progress, cancelled):
                 if directory is not None:
                     options["check_account"] = lambda uid: identity_map(
                         [dict(name=p.name,user_id=uid)],identity_seed()).get(p.name)==directory[p.name]
+                    if days:
+                        options["supplemental"] = {}
                 # Keep application text in memory only, for this verified employee and run.
                 if any(kind not in ("補","△") for kind in leave.values()):
                     options["reasons"] = {}
                 results = personal(root, p.name, year, month, days, progress, cancelled, *extra, **options)
+                supplements = options.get("supplemental", {})
                 notice_reasons[p.name] = {day:title for day,title in options.get("reasons",{}).items()
                                           if day in leave and day in periods}
                 for field,d in requested:
+                    if field == "approvals" and d in supplements and not results.get(d):
+                        continue  # 補登沒有用途別，不能拿來清除或重認既有明細。
                     p.attendance_checked.pop(f"{field}:{d}",None)
                     if not (automatic and field=="approvals"):
                         getattr(p,field).pop(d,None)
@@ -721,7 +726,9 @@ def process(task, auth, root, workbook, progress, cancelled):
                 p.warnings.extend(s for s in sources
                                   if (absent or "每日時數" in s or s.startswith("小時假未見"))
                                   and not s.endswith("（未見當日核准紀錄）"))
-                missing = days.difference(results)
+                for day, spans in sorted(supplements.items()):
+                    p.warnings.append(f"本人補查 {day} 日停休補登核准 {'、'.join(spans)}，用途別待核")
+                missing = days.difference(results, supplements)
                 if missing:
                     p.warnings.append("本人補查未見核准列 " + "、".join(map(str,sorted(missing))) + " 日")
             except InterruptedError:
@@ -1518,7 +1525,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.29.1816"
+WORKER_VERSION = "2026.12.29.1928"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

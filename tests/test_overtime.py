@@ -954,17 +954,21 @@ class TestOvertime(unittest.TestCase):
         self.assertEqual(check(""),"工時不符")
         self.assertEqual(check("助教"),"查無通報")
 
-    def test_completed_records_with_all_forms_preselected(self):
-        from unittest.mock import MagicMock, patch
-        from app_core import overtime_browser as browser
+    def _completed_document_driver(self, sent_dates=("2026-11-01", "2026-12-31")):
+        from unittest.mock import MagicMock
         driver = MagicMock()
-        driver.window_handles = ["flow"]
-        driver.current_url = "https://example.invalid/"
+        driver.window_handles = ["portal", "attendance"]
+        urls = {"portal": "https://oa.tyfd.gov.tw/", "attendance": "https://flow.tyfd.gov.tw/EIP/"}
+
+        def switch(handle):
+            driver.current_url = urls[handle]
+
+        driver.switch_to.window.side_effect = switch
+        driver.execute_script.return_value = urls["attendance"]
         body = driver.find_element.return_value
         body.text = "新坡分隊 甲 2026-12-13 已結案文件列表 文件代號 簽核狀態"
         start, end, submit = MagicMock(), MagicMock(), MagicMock()
-        start.get_attribute.return_value = "2026-11-01"
-        end.get_attribute.return_value = "2026-12-31"
+        start.get_attribute.return_value, end.get_attribute.return_value = sent_dates
 
         def elements(by, selector):
             self.assertNotIn("label", selector)
@@ -974,19 +978,175 @@ class TestOvertime(unittest.TestCase):
                 return [end]
             if "_Button_Submit" in selector:
                 return [submit]
-            if "Page" in selector or selector == "tr":
+            if "Page" in selector or selector in ("tr", "login_name"):
                 return []
             return [MagicMock()]
 
         driver.find_elements.side_effect = elements
+        return driver, submit
+
+    def test_completed_records_with_all_forms_preselected(self):
+        from unittest.mock import patch
+        from app_core import overtime_browser as browser
+        driver, submit = self._completed_document_driver()
         row = ["1", "新坡分隊", "甲", "公假", "", "2026-12-01 08:00 ~ 18:00", "核准", ""]
-        with patch.object(browser, "is_flow", return_value=True), patch.object(browser, "table_rows", return_value=[row]):
+        with patch.object(browser, "table_rows", return_value=[row]):
             for wanted in ({}, {2: 1}):
                 periods = {}
                 browser.completed_records(driver, "甲", 115, 12, wanted, lambda: None, {1: "公10"}, periods)
                 self.assertEqual(periods, {1: ["08-18"]})
                 submit.click.assert_called_once()
                 submit.reset_mock()
+
+    def test_dashboard_opens_single_visible_tile_only_after_login_and_waits_for_shell(self):
+        from unittest.mock import Mock, patch
+        from app_core import overtime_browser as b
+        driver, tile, hidden = Mock(), Mock(), Mock()
+        driver.window_handles = ["oa"]
+        urls = {"oa": "https://oa.tyfd.gov.tw/login.php"}
+        driver.switch_to.window.side_effect = lambda h: setattr(driver, "current_url", urls[h])
+        hidden.is_displayed.return_value = False
+        for control in (tile, hidden):
+            control.find_elements.return_value = [Mock(text="差勤管理作業")]
+
+        def controls(by, selector):
+            if "megaMenuItemA" in selector:
+                return [hidden, tile]
+            if selector.startswith("frame[") and driver.current_url.endswith("main.resource.aspx"):
+                return [Mock()]
+            return []
+
+        def drive(condition):
+            self.assertFalse(condition(driver))
+            tile.click.assert_not_called()
+            urls["oa"] = "https://oa.tyfd.gov.tw/company/tyfd_dashboard/tyfd_dashboard.php"
+            self.assertFalse(condition(driver))
+            tile.click.assert_called_once()
+            driver.window_handles.append("flow")
+            urls["flow"] = "https://flow.tyfd.gov.tw/EIP/Login/OAKloginSSO.aspx"
+            self.assertFalse(condition(driver))
+            urls["flow"] = "https://flow.tyfd.gov.tw/EIP/main.resource.aspx"
+            self.assertTrue(condition(driver))
+
+        driver.find_elements.side_effect = controls
+        with patch.object(b, "WebDriverWait") as wait:
+            wait.return_value.until.side_effect = drive
+            b.wait_for_attendance(driver, lambda: None, 180)
+            wait.return_value.until.assert_called_once()
+        tile.click.assert_called_once()
+        hidden.click.assert_not_called()
+
+    def test_dashboard_ambiguous_tiles_and_other_hosts_are_not_clicked(self):
+        from unittest.mock import Mock, patch
+        from app_core import overtime_browser as b
+        driver, tile = Mock(), Mock()
+        driver.window_handles = ["oa"]
+        tile.find_elements.return_value = [Mock(text="差勤管理作業")]
+        def drive(condition):
+            for host, tiles in (("oa.tyfd.gov.tw", [tile, tile]), ("oa.tyfd.gov.tw.example.invalid", [tile])):
+                driver.find_elements.side_effect = lambda by, s: tiles if "megaMenuItemA" in s else []
+                driver.current_url = "https://" + host + "/company/tyfd_dashboard/tyfd_dashboard.php"
+                self.assertFalse(condition(driver))
+        with patch.object(b, "WebDriverWait") as wait:
+            wait.return_value.until.side_effect = drive
+            b.wait_for_attendance(driver, lambda: None)
+            wait.return_value.until.assert_called_once()
+        tile.click.assert_not_called()
+
+    def test_trial_reads_only_selected_day_and_closes_without_saved_logins(self):
+        from datetime import date
+        import runpy
+        from unittest.mock import patch
+        from app_core import overtime_browser as browser
+        trial = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/overtime_attendance_trial.pyw"))
+        driver, submit = self._completed_document_driver()
+        rows = [["1", "新坡分隊", "甲", "公假", "不應顯示", "2026-12-01 08:00 ~ 18:00", "核准", ""]]
+        with patch.object(browser.webdriver, "Chrome", return_value=driver), \
+                patch.object(browser, "table_rows", return_value=rows), \
+                patch.object(browser, "open_menu", return_value=False) as menu, \
+                patch.object(browser, "worker_login") as credentials:
+            def run(name="甲", day=1, kind="公假"):
+                return trial["run_trial"](name, date(2026, 12, day), kind, lambda: None, lambda _: None)
+            self.assertEqual(run(), ["08-18"])
+            self.assertEqual(run(day=2), [])
+            self.assertEqual(run(kind="補休"), [])
+            self.assertEqual(submit.click.call_count, 3)
+            with self.assertRaisesRegex(browser.PortalError, "姓名不符"):
+                run("乙")
+            self.assertEqual(submit.click.call_count, 3)
+            self.assertEqual(driver.quit.call_count, 4)
+            menu.assert_not_called()
+            credentials.assert_not_called()
+
+    def test_supplemental_stop_is_not_a_paid_or_compensatory_approval(self):
+        from unittest.mock import patch
+        from app_core import overtime_browser as b
+        driver, _ = self._completed_document_driver()
+        row = ["A", "新坡分隊", "甲", "加班(停休)", "含補休及超勤的文字不可推算用途",
+               "2026-12-01 18:00 ~ 2026-12-01 20:00", "補登", ""]
+        rows = [row, row]
+        for i, value in ((1, "他隊"), (2, "乙"), (3, "超勤"), (6, "取消"), (6, "待簽核"),
+                         (5, "2026-11-01 09:00 ~ 2026-11-01 11:00"), (5, "2026-12-01 12:00 ~ 10:00")):
+            other = row.copy()
+            other[5] = "2026-12-01 12:00 ~ 2026-12-01 14:00"
+            other[i] = value
+            rows.append(other)
+        periods = {}
+        with patch.object(b, "table_rows", return_value=rows):
+            self.assertEqual(b.completed_records(driver, "甲", 115, 12, {1}, lambda: None,
+                                                supplemental=periods), {})
+        self.assertEqual(periods, {1: ["18:00–20:00"]})
+
+    def test_supplemental_stop_keeps_prior_evidence_and_distinguishes_missing_day(self):
+        from unittest.mock import patch
+        from qt_app import overtime_dialog as q
+        p = Person("甲", "隊員", ["停2","停2"], ["停2","停2"], "2")
+        p.approvals = {1: [(2, "補休", "18:00–20:00", "人工確認")]}
+        p.attendance_checked = {"approvals:1": "2026-12-02"}
+        raw = dict(q.snapshot(p, 12, defaults(115)), personId="a"*32)
+        task = dict(action="verify", index=0, month="115-12", previous={"people":[raw]},
+                    _staff={"甲": raw["personId"]})
+        def query(*args, **kwargs):
+            kwargs["supplemental"][1] = ["18:00–20:00"]
+            return {}
+        with patch.object(q, "personal", side_effect=query):
+            result = q.process(task, {}, None, None, None, lambda:False)["people"][0]
+        self.assertEqual(result["approvals"], raw["approvals"])
+        self.assertEqual(result["attendance_checked"], raw["attendance_checked"])
+        self.assertTrue(any("補登核准" in s and "18:00–20:00" in s for s in result["warnings"]))
+        self.assertIn("本人補查未見核准列 2 日", result["warnings"])
+
+    def test_trial_supplemental_stop_uses_fire_day_and_displays_pending_purpose(self):
+        from datetime import date
+        import runpy
+        from unittest.mock import patch
+        from app_core import overtime_browser as b
+        trial = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/overtime_attendance_trial.pyw"))
+        rows = [["1", "新坡分隊", "甲", "加班(停休)", "無須顯示",
+                 "2027-01-01 06:00 ～ 2027-01-01 09:00", "補登核准", ""]]
+        for day, span, sent_dates in ((date(2026, 12, 31), "06:00–08:00", ("2026-11-01", "2026-12-31")),
+                                      (date(2027, 1, 1), "08:00–09:00", ("2026-12-01", "2027-01-31"))):
+            driver, _ = self._completed_document_driver(sent_dates)
+            with patch.object(b.webdriver, "Chrome", return_value=driver), patch.object(b, "table_rows", return_value=rows):
+                self.assertEqual(trial["run_trial"]("甲", day, "停休", lambda: None, lambda _: None),
+                                 [span + "（補登核准，用途待核）"])
+
+    def test_trial_stops_before_browser_on_pause_or_inactive_session(self):
+        from datetime import date
+        import runpy
+        from unittest.mock import patch
+        from app_core import overtime_browser as browser
+        trial = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/overtime_attendance_trial.pyw"))
+        with patch.object(browser.webdriver, "Chrome") as launch:
+            for state, active in ((None, True), ({"paused": True}, True), ({"paused": False}, False)):
+                with self.subTest(state=state, active=active), self.assertRaises(InterruptedError):
+                    trial["run_trial"]("甲", date(2026, 12, 1), "停休",
+                                       lambda: trial["check_access"](False, lambda: state, lambda: active),
+                                       lambda _: None)
+            trial["check_access"](False, lambda: {"paused": False}, lambda: True)
+            with self.assertRaises(InterruptedError):
+                trial["check_access"](True, lambda: {"paused": False}, lambda: True)
+            launch.assert_not_called()
 
     def test_public_leave_from_approved_list(self):
         from app_core.overtime_browser import public_periods
@@ -1159,6 +1319,11 @@ class TestOvertime(unittest.TestCase):
             single=run(member(),action="verify",index=0)
             self.assertEqual(single["public_leave"],old.public_leave)
             self.assertTrue(any("沿用" in w and "密碼" in w for w in single["warnings"]))
+            login.side_effect=LoginFailure("oa_profile")
+            switched=run(member(),action="missing",targets=[["21","甲"]])
+            self.assertEqual(switched["public_leave"],old.public_leave)
+            self.assertEqual(switched["attendance_checked"],old.attendance_checked)
+            self.assertTrue(any("沿用" in w and "Windows" in w for w in switched["warnings"]))
             shifted=member()
             shifted.details[1]=[("公假","09–18","9","訓練")]
             self.assertFalse(run(shifted)["public_leave"])
@@ -1185,6 +1350,66 @@ class TestOvertime(unittest.TestCase):
                 login.assert_not_called()
                 notices.assert_called_once()
                 self.assertEqual(result["people"][0]["pending"],[3])
+
+    def test_one_missing_authorization_does_not_stop_other_employees(self):
+        from unittest.mock import patch
+        from app_core.overtime_browser import LoginFailure
+        from qt_app.overtime_dialog import process, snapshot
+        people = [snapshot(Person(name, "隊員", ["公7"], ["公10"], no), 12, defaults(115))
+                  for name, no in (("甲", "2"), ("乙", "3"))]
+        def lookup(*args, **kwargs):
+            if args[1] == "甲":
+                raise LoginFailure("oa_mfa")
+            args[8].update({1: ["08-18"]})
+            return {}
+        task = dict(action="missing", month="115-12", previous={"people": people})
+        with patch("qt_app.overtime_dialog.personal", side_effect=lookup) as login:
+            result = process(task, None, "", None, None, lambda: False)
+        self.assertEqual(login.call_count, 2)
+        self.assertTrue(any("驗證" in w for w in result["people"][0]["warnings"]))
+        self.assertEqual(result["people"][1]["public_leave"][1], ["08-18"])
+
+    def test_independent_worker_verifies_only_ready_identity_and_returns_new_periods(self):
+        from unittest.mock import Mock, patch
+        from app_core import login_verifier, credential_repository, overtime_browser as browser
+        from qt_app import overtime_dialog as worker
+        staff = {"甲": "member-a", "乙": "member-b", "丙": "member-c"}
+        seed = bytes(range(32))
+        directory = worker.identity_map([dict(name=n, user_id=uid) for n, uid in staff.items()], seed)
+        people = [dict(worker.snapshot(Person(n, "隊員", ["公7"], ["公10"], str(no)), 12, defaults(115)),
+                       personId=directory[n]) for no, n in enumerate(staff, 2)]
+        job = dict(job="test", lease="mock", action="missing", month="115-12", previous={"people": people})
+        messages = []
+
+        def send(message):
+            messages.append(message)
+            return {"task": job} if message["action"] == "claim" else {}
+
+        def lookup(driver, name, year, month, days, check, leave, output, *args):
+            check()
+            self.assertEqual((name, year, month, leave), ("乙", 115, 12, {1: "公10"}))
+            output[1] = ["08-18"]
+            return {}
+
+        driver = Mock()
+        with patch.object(worker, "identity_seed", return_value=seed), \
+                patch.object(browser, "worker_login", side_effect=lambda _, n: (staff[n], "fake-password")), \
+                patch.object(browser, "background_driver", return_value=driver) as launch, \
+                patch.object(login_verifier, "personal_oa_ready", side_effect=lambda uid: uid == staff["乙"], create=True), \
+                patch.object(login_verifier, "personal_oa_authorization", create=True) as scope, \
+                patch.object(credential_repository, "personal_totp_record", return_value=("declined", None), create=True), \
+                patch.object(login_verifier, "run_oa_login") as login, \
+                patch.object(browser, "completed_records", side_effect=lookup) as read:
+            worker.execute_one(send, {}, None, None, lambda: False, channel="independent", directory=directory)
+        self.assertEqual(messages[-1]["action"], "done")
+        people = messages[-1]["result"]["people"]
+        self.assertEqual([p["public_leave"] for p in people], [{}, {1: ["08-18"]}, {}])
+        self.assertIn("public_leave:1", people[1]["attendance_checked"])
+        self.assertEqual(scope.call_args.args[:2], ("overtime", staff["乙"]))
+        for mock in (launch, read, login, driver.quit):
+            mock.assert_called_once()
+        self.assertNotIn("fake-password", str(messages))
+        self.assertNotIn("member-", str(messages))
 
     def test_public_leave_missing_and_cached(self):
         from unittest.mock import patch
@@ -1637,20 +1862,102 @@ class TestOvertime(unittest.TestCase):
         self.assertFalse(open_menu(browser,link.text,is_flow))
         link.click.assert_called_once()
 
+    def test_personal_lookup_requires_identity_and_authorization_before_browser(self):
+        from unittest.mock import patch
+        from app_core import login_verifier
+        from app_core import overtime_browser as browser
+
+        with patch.object(browser, "worker_login", return_value=("example", "dummy")), \
+                patch.object(browser, "background_driver") as build, \
+                patch.object(login_verifier, "personal_oa_authorization", create=True), \
+                patch.object(login_verifier, "personal_oa_ready", return_value=False, create=True) as ready:
+            for same, code in ((False, "oa_saved"), (True, "oa_mfa")):
+                with self.assertRaises(browser.LoginFailure) as failure:
+                    browser.personal("sample", "甲", 115, 11, {4}, lambda message: None, lambda: False,
+                                     check_account=lambda uid: same)
+                self.assertEqual(failure.exception.code, code)
+            ready.assert_called_once_with("example")
+            build.assert_not_called()
+
+    def test_authorized_different_windows_profile_does_not_start_browser_or_report_no_consent(self):
+        from unittest.mock import patch
+        from app_core import login_verifier, credential_repository
+        from app_core import overtime_browser as browser
+
+        with patch.object(browser, "worker_login", return_value=("example", "dummy")), \
+                patch.object(browser, "background_driver") as build, \
+                patch.object(login_verifier, "personal_oa_authorization", create=True), \
+                patch.object(login_verifier, "personal_oa_ready", return_value=False, create=True), \
+                patch.object(credential_repository, "personal_totp_record", return_value=("locked", None), create=True):
+            with self.assertRaises(browser.LoginFailure) as failure:
+                browser.personal("sample", "甲", 115, 11, {4}, lambda message: None, lambda: False,
+                                 check_account=lambda uid: uid == "example")
+            self.assertEqual(failure.exception.code, "oa_profile")
+            self.assertIn("Windows", str(failure.exception))
+            build.assert_not_called()
+
     def test_personal_uses_existing_login_once_in_background(self):
         from unittest.mock import Mock, patch
         from app_core.overtime_browser import personal
         driver=Mock()
         with patch("app_core.overtime_browser.worker_login",return_value=("demo","test")), \
                 patch("app_core.overtime_browser.background_driver",return_value=driver) as build, \
+                patch("app_core.login_verifier.personal_oa_authorization",create=True) as authorize, \
+                patch("app_core.login_verifier.personal_oa_ready",return_value=True,create=True), \
                 patch("app_core.login_verifier.run_oa_login",side_effect=RuntimeError("stop")) as login:
             with self.assertRaises(RuntimeError):
-                personal("sample","甲",115,11,{4},lambda message:None,lambda:False)
+                personal("sample","甲",115,11,{4},lambda message:None,lambda:False,check_account=lambda uid:uid=="demo")
+            self.assertEqual(authorize.call_args.args[:2], ("overtime", "demo"))
             build.assert_called_once_with()
             login.assert_called_once()
             self.assertEqual(login.call_args.args,(driver,"demo","test"))
             self.assertEqual(login.call_args.kwargs["submit_limit"],1)
             driver.quit.assert_called_once()
+
+    def test_personal_rechecks_authorization_before_read_and_before_accepting_results(self):
+        from unittest.mock import Mock, patch
+        from app_core import credential_repository, login_verifier, overtime_browser as browser
+        for revoked_at in ("login", "read", "return", "never"):
+            with self.subTest(revoked_at=revoked_at):
+                driver = Mock()
+                periods, warnings, reasons = {}, [], {}
+                allowed = True
+
+                def login(*args, **kwargs):
+                    nonlocal allowed
+                    allowed = revoked_at != "login"
+
+                def collect(driver, name, year, month, days, check, leave, output, notes, titles):
+                    nonlocal allowed
+                    allowed = revoked_at != "read"
+                    check()
+                    output[1] = ["08-18"]
+                    notes.append("核對")
+                    titles[1] = "訓練"
+                    allowed = revoked_at != "return"
+                    return {2: ["停休"]}
+
+                with patch.object(browser, "worker_login", return_value=("demo", "test")), \
+                        patch.object(browser, "background_driver", return_value=driver), \
+                        patch.object(login_verifier, "personal_oa_authorization", create=True), \
+                        patch.object(login_verifier, "personal_oa_ready", side_effect=lambda uid: allowed, create=True), \
+                        patch.object(credential_repository, "personal_totp_record", return_value=("declined", None), create=True), \
+                        patch.object(login_verifier, "run_oa_login", side_effect=login), \
+                        patch.object(browser, "completed_records", side_effect=collect) as read:
+                    def query():
+                        return browser.personal("demo", "甲", 115, 12, {2}, lambda _: None, lambda: False,
+                                                {1: "公10"}, periods, warnings, reasons=reasons,
+                                                check_account=lambda uid: uid == "demo")
+                    if revoked_at == "never":
+                        self.assertEqual(query(), {2: ["停休"]})
+                        self.assertEqual((periods, warnings, reasons), ({1: ["08-18"]}, ["核對"], {1: "訓練"}))
+                    else:
+                        with self.assertRaises(browser.LoginFailure) as error:
+                            query()
+                        self.assertEqual(error.exception.code, "oa_mfa")
+                        self.assertEqual((periods, warnings, reasons), ({}, [], {}))
+                    self.assertEqual(read.call_count, int(revoked_at != "login"))
+                    driver.quit.assert_called_once()
 
     def test_worker_boot_before_login_only_on_duty_pc(self):
         from unittest.mock import Mock, patch

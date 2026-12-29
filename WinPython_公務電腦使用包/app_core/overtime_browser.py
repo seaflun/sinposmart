@@ -1165,6 +1165,8 @@ class PortalError(RuntimeError):
 LOGIN_ERRORS = {"oa_credentials":"入口網明確拒絕帳號或密碼","oa_captcha":"入口網驗證碼未通過或未完成辨識",
     "oa_password":"入口網密碼到期或須更新","oa_locked":"入口網帳號鎖定或停用",
     "oa_timeout":"入口網頁面載入或登入確認逾時","oa_unknown":"入口網登入未完成，未確認是帳密錯誤",
+    "oa_mfa":"本人尚未授權或本機無法使用個人驗證，請本人到值班台「帳號」確認",
+    "oa_profile":"已儲存驗證，目前 Windows 帳號無法解鎖，本次未更新本人差勤",
     "oa_saved":"無法讀取唯一的本人入口網帳號","duty_credentials":"勤務系統明確拒絕帳號或密碼",
     "duty_login":"勤務登入未完成，未確認是帳密錯誤"}
 
@@ -1335,7 +1337,83 @@ def public_periods(rows, name, year, month, wanted, warnings=None, reasons=None)
     return result
 
 
-def completed_records(driver, name, year, month, wanted, check, leave=None, public_leave=None, warnings=None, reasons=None):
+def wait_for_attendance(driver, check, timeout=30):
+    from selenium.common.exceptions import NoSuchWindowException, StaleElementReferenceException
+    opened = False
+
+    def dashboard(_):
+        nonlocal opened
+        check()
+        handles = driver.window_handles
+        for handle in handles:
+            driver.switch_to.window(handle)
+            url = driver.current_url
+            if not is_flow(url):
+                continue
+            # The SSO redirect also lives under /EIP/. Wait for the actual frame set.
+            opened = True
+            if (not urlsplit(url).path.lower().startswith("/eip/login/")
+                    and len(driver.find_elements(By.CSS_SELECTOR, "frame[name=ap_frame]")) == 1
+                    and len(driver.find_elements(By.CSS_SELECTOR, "frame[name=subap_frame]")) == 1):
+                return True
+        if opened:
+            return False
+        for handle in handles:
+            driver.switch_to.window(handle)
+            url = urlsplit(driver.current_url)
+            if url.scheme != "https" or url.netloc != "oa.tyfd.gov.tw":
+                continue
+            if driver.find_elements(By.ID, "login_name"):
+                continue
+            if url.path == "/company/tyfd_dashboard/tyfd_dashboard.php":
+                tiles = [tile for tile in driver.find_elements(By.CSS_SELECTOR, "div.megaMenuItemA[onclick]")
+                         if tile.is_displayed() and tile.is_enabled() and
+                         any(p.text.strip() == "差勤管理作業" for p in tile.find_elements(By.CSS_SELECTOR, ".icon_menu p"))]
+                if len(tiles) == 1:
+                    check()
+                    tiles[0].click()
+                    opened = True
+                    return False
+            elif url.path in ("", "/", "/index.php"):
+                check()
+                if open_menu(driver, "差勤管理作業", lambda u: urlsplit(u).scheme == "https"
+                             and urlsplit(u).netloc == "oa.tyfd.gov.tw"):
+                    opened = True
+                    return False
+        return False
+
+    WebDriverWait(driver, timeout, ignored_exceptions=(NoSuchWindowException, StaleElementReferenceException)).until(dashboard)
+
+
+def supplemental_stops(rows, name, year, month, wanted, periods):
+    # 補登核准的列表僅顯示「補登」，明細沒有用途別。只保留本人時段供核對。
+    for row in rows:
+        if len(row) != 8:
+            continue
+        doc, unit, person, kind, _, period, status, _ = row
+        if (not doc or unit != "新坡分隊" or person != name or kind != "加班(停休)"
+                or status not in ("補登", "補登核准")):
+            continue
+        match = re.fullmatch(r"(\d{4}-\d\d-\d\d \d\d:\d\d)\s*[~～]\s*(\d{4}-\d\d-\d\d \d\d:\d\d)", period)
+        if not match:
+            continue
+        try:
+            start, end = map(datetime.fromisoformat, match.groups())
+        except ValueError:
+            continue
+        if not timedelta() < end - start <= timedelta(days=1):
+            continue
+        for anchor, a, b in _duty_parts(start, end):
+            if (anchor.year, anchor.month) != (year + 1911, month) or anchor.day not in wanted:
+                continue
+            span = f"{a:%H:%M}–{b:%H:%M}"
+            day = periods.setdefault(anchor.day, [])
+            if span not in day:
+                day.append(span)
+
+
+def completed_records(driver, name, year, month, wanted, check, leave=None, public_leave=None, warnings=None, reasons=None,
+                      *, supplemental=None, entry_timeout=30):
     from selenium.common.exceptions import StaleElementReferenceException, NoSuchFrameException
     wait = WebDriverWait(driver, 30, ignored_exceptions=(StaleElementReferenceException, NoSuchFrameException))
 
@@ -1373,28 +1451,9 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
         visible = [e for e in matches if e.is_displayed()]
         return visible[0] if len(visible) == 1 else None
 
-    opened = False
-
-    def dashboard(_):
-        nonlocal opened
-        check()
-        for handle in driver.window_handles:
-            driver.switch_to.window(handle)
-            url = urlsplit(driver.current_url)
-            if is_flow(driver.current_url):
-                return True
-            if not opened and url.scheme == "https" and url.netloc == "oa.tyfd.gov.tw":
-                if driver.find_elements(By.ID, "login_name"):
-                    continue
-                if open_menu(driver, "差勤管理作業", lambda u: urlsplit(u).scheme == "https"
-                             and urlsplit(u).netloc == "oa.tyfd.gov.tw"):
-                    opened = True
-                    return False
-        return False
-
     stage = "入口網差勤管理作業"
     try:
-        wait.until(dashboard)
+        wait_for_attendance(driver, check, entry_timeout)
         stage = "右上角單位與姓名核對"
         lookup("header", lambda: True)
         stage = "差勤首頁"
@@ -1433,8 +1492,11 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
 
         for page in range(1, 101):
             lookup("main", listing)
-            if leave:
+            if leave or (wanted and supplemental is not None):
                 page_rows = table_rows(driver)
+            if wanted and supplemental is not None:
+                supplemental_stops(page_rows, name, year, month, wanted, supplemental)
+            if leave:
                 leave_rows.extend(page_rows)
                 if any("綜合假單" in row for row in page_rows):
                     def combined():
@@ -1495,8 +1557,9 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
         raise PortalError(stage+"未完成") from exc
 
 
-def personal(root, name, year, month, wanted, progress, cancelled, leave=None, public_leave=None, warnings=None, *, check_account=None, reasons=None):
-    from app_core.login_verifier import run_oa_login
+def personal(root, name, year, month, wanted, progress, cancelled, leave=None, public_leave=None, warnings=None,
+             *, check_account=None, reasons=None, supplemental=None):
+    from app_core import login_verifier
 
     def check():
         if cancelled():
@@ -1505,20 +1568,58 @@ def personal(root, name, year, month, wanted, progress, cancelled, leave=None, p
     check()
     try:
         account, password = worker_login(root, name)
-        if check_account is not None and not check_account(account):
+        if check_account is None or not check_account(account):
             raise ValueError("identity")
     except Exception as exc:
         raise LoginFailure("oa_saved") from None
+    if (not hasattr(login_verifier, "personal_oa_authorization")
+            or not hasattr(login_verifier, "personal_oa_ready")):
+        raise LoginFailure("oa_mfa")
+
+    def check_authorization():
+        check()
+        if login_verifier.personal_oa_ready(account):
+            return
+        from app_core import credential_repository
+        record = getattr(credential_repository, "personal_totp_record", None)
+        if callable(record) and record(account)[0] == "locked":
+            raise LoginFailure("oa_profile")
+        raise LoginFailure("oa_mfa")
+
+    check_authorization()
     driver = background_driver()
     try:
         progress("查核本人差勤")
         try:
-            run_oa_login(driver, account, password, attempts=3, submit_limit=1, before_submit=check)
-        except InterruptedError:
+            with login_verifier.personal_oa_authorization("overtime", account, lambda: not cancelled()):
+                login_verifier.run_oa_login(driver, account, password, attempts=3, submit_limit=1,
+                                            before_submit=check_authorization)
+        except LoginFailure:
+            raise
+        except InterruptedError as exc:
+            if not cancelled() and getattr(exc, "reason_code", "") in ("mfa_required", "mfa_unconfirmed"):
+                raise LoginFailure("oa_mfa") from None
             raise
         except Exception as exc:
             raise login_failure(exc) from None
-        return completed_records(driver, name, year, month, wanted, check, leave, public_leave, warnings, reasons)
+        check_authorization()
+        # A grant may be withdrawn while the portal is loading a page.
+        periods, notes, titles = {}, [], {}
+        options = {"supplemental": {}} if supplemental is not None else {}
+        result = completed_records(driver, name, year, month, wanted, check_authorization, leave,
+                                   periods if public_leave is not None else None,
+                                   notes if warnings is not None else None,
+                                   titles if reasons is not None else None, **options)
+        check_authorization()
+        if supplemental is not None:
+            supplemental.update(options["supplemental"])
+        if public_leave is not None:
+            public_leave.update(periods)
+        if warnings is not None:
+            warnings.extend(notes)
+        if reasons is not None:
+            reasons.update(titles)
+        return result
     finally:
         driver.quit()
 

@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$OutputDir, [Parameter(Mandatory)][string]$Version)
+param([Parameter(Mandatory)][string]$OutputDir, [Parameter(Mandatory)][string]$Version, [switch]$IncludeTrial)
 $ErrorActionPreference = 'Stop'
 @'
 import hashlib, json, re, sys, zipfile
@@ -40,5 +40,34 @@ digest = hashlib.sha256(target.read_bytes()).hexdigest()
 (dest / (target.name+".sha256.txt")).write_bytes((digest+"  "+target.name+"\n").encode())
 (dest / "worker_release.json").write_text(json.dumps(dict(version=version,sha256=digest)),encoding="utf-8")
 print(version,digest)
-'@ | py -X utf8 - (Split-Path $PSScriptRoot -Parent) $OutputDir $Version
+if sys.argv[4] == "True":
+    # A separate interactive package. No supervisor, queue, updater or credentials.
+    launcher = r"""@echo off
+setlocal
+set "SINPO_TRIAL_ROOT="
+for /d %%D in ("E:\SINPOSMART\WinPython_*") do if exist "%%~fD\duty_gui.pyw" (
+  if defined SINPO_TRIAL_ROOT goto :missing
+  set "SINPO_TRIAL_ROOT=%%~fD"
+)
+if not defined SINPO_TRIAL_ROOT goto :missing
+if not exist "%SINPO_TRIAL_ROOT%\app_core\login_verifier.py" goto :missing
+for /d %%W in ("%SINPO_TRIAL_ROOT%\WPy64*") do for /d %%P in ("%%~fW\python*") do if exist "%%~fP\pythonw.exe" (
+  start "" "%%~fP\pythonw.exe" -I -B "%~dp0overtime_attendance_trial.pyw"
+  exit /b
+)
+:missing
+echo Cannot locate one SinpoSmart duty package and WinPython under E:\SINPOSMART.
+pause
+exit /b 1
+"""
+    trial = dest / f"SinpoSmart-OT-Trial-{version}.zip"
+    script = (root.parent/"scripts/overtime_attendance_trial.pyw").read_bytes()
+    compile(script, "overtime_attendance_trial.pyw", "exec")
+    with zipfile.ZipFile(trial, "w", compression=zipfile.ZIP_DEFLATED) as out, zipfile.ZipFile(target) as package:
+        for path in ("app_core/overtime.py", "app_core/overtime_browser.py"):
+            out.writestr(path, package.read(path))
+        out.writestr("overtime_attendance_trial.pyw", script)
+        out.writestr("Start-Trial.cmd", launcher.replace("\n","\r\n").encode("ascii"))
+    print(trial.name, hashlib.sha256(trial.read_bytes()).hexdigest())
+'@ | py -X utf8 - (Split-Path $PSScriptRoot -Parent) $OutputDir $Version $IncludeTrial.IsPresent
 if ($LASTEXITCODE) { throw 'Worker build failed' }
