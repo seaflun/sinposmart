@@ -146,7 +146,70 @@ class TestTeam(unittest.TestCase):
         for opts in (dict(active=False),dict(lower="公8"),dict(protected=[20]),dict(top="停1"),dict(target="未知")):
             self.assertFalse(compare(**opts)[0])
         self.assertTrue(team.revision_detail("補",["","補休","20","08","20","8",""]))
-        self.assertFalse(team.revision_detail("補",["","補休","20","08","12","4",""]))
+        self.assertTrue(team.revision_detail("補",["","補休","20","08","20","12",""]))
+        for code,label,end,h,note in (("補","補休","12","4",""),("補","補休","20","12","註記"),
+                                      ("△","請休","20","12",""),("補","補休","20","10","")):
+            self.assertFalse(team.revision_detail(code,["",label,"20","08",end,h,note]))
+
+    def test_open_sheet_rest_resize(self):
+        from app_core import overtime_browser
+        from contextlib import ExitStack
+        import sqlite3
+        for kind,role,prior,desired in (("隊員","隊員",4,2),("幹部","小隊長",2,4)):
+            with self.subTest(role=role), ExitStack() as stack:
+                entry=team.provisional(116,kind,31)
+                plan=(14,"甲",kind,{**dict.fromkeys(range(1,31),"○"),31:""},{31:[entry]})
+                top=["○"]*30+[f"休{prior}"]
+                pair=(role,top,[""]*31)
+                def changes(active=True,protected=()):
+                    return team.revision_items(plan,pair,{},116,1,protected,today=20261229,open_sheet=active)[0]
+                self.assertFalse(changes(False))
+                self.assertFalse(changes(protected=[31]))
+                pair[2][30]="停1"
+                self.assertFalse(changes())
+                pair[2][30]=""
+                choice,=changes()
+                self.assertEqual(choice.before,tuple(range(8,8+prior)))
+                self.assertEqual(choice.hours,tuple(range(8,8+desired)))
+                review=dict(no=14,name="甲",role=role,day=31,top=top[-1],lower="",target="",
+                            before=list(choice.before),hours=list(choice.hours),open_sheet=True)
+                old=rt.build_entry(31,8,8+prior,31)
+                rows=[rt.RestPopupRow(old,prior,Mock())]
+                def remove():
+                    rows.clear()
+                    top[-1]=""
+                button=rows[0].delete_button
+                button.click.side_effect=remove
+                def insert(driver,e):
+                    rows.append(rt.RestPopupRow(e,e.hours,Mock()))
+                    top[-1]=f"休{e.hours}"
+                def stub(mod,fn,**kw):
+                    return stack.enter_context(patch.object(mod,fn,**kw))
+                stub(team,"popup",side_effect=lambda *_:rows[:])
+                stub(team,"page_rows",return_value={"甲":pair})
+                note=["異動"]
+                stub(overtime_browser,"table_rows",side_effect=lambda *_:[
+                    ["","休息","31","08",str(8+r.entry.hours),str(r.entry.hours),note[0]] for r in rows])
+                stub(rt,"read_monthly_base_row",side_effect=lambda *_:dict(enumerate(top,1)))
+                for fn in ("close_current_popup","select_base_month","wait_for_alert_if_any","wait_for_rest_popup"):
+                    stub(rt,fn)
+                save=stub(rt,"click_person_row_save")
+                put=stub(rt,"fill_and_insert_entry",side_effect=insert)
+                db=sqlite3.connect(":memory:")
+                stack.callback(db.close)
+                db.execute("CREATE TABLE provisional(id TEXT PRIMARY KEY,hours INTEGER)")
+                def apply():
+                    team.save_schedule(Mock(),db,116,1,plan,[review],pair,Mock(),revision=True,before_write=Mock())
+                with self.assertRaises(ValueError):
+                    apply()
+                button.click.assert_not_called()
+                note[0]=""
+                apply()
+                button.click.assert_called_once()
+                put.assert_called_once()
+                save.assert_not_called()
+                self.assertEqual(rows[0].entry,entry)
+                self.assertFalse(changes())
 
     def test_future_swap_candidates(self):
         def preview(top,target,*,kind="隊員",role="隊員",lower="",blocked=(),previous=None,
@@ -345,7 +408,14 @@ class TestTeam(unittest.TestCase):
         with TemporaryDirectory() as temp, ExitStack() as stack:
             stack.enter_context(patch.object(q,"__file__",str(Path(temp)/"app/qt_app/mod.py")))
             stack.enter_context(patch.object(q,"current_sheet",return_value=rows))
-            stack.enter_context(patch.object(team,"page_rows",side_effect=lambda *_:{"甲":("隊員",top[:],lower[:])}))
+            final_reads=[]
+            def page(*_):
+                if len(attempts)==2:
+                    final_reads.append(1)
+                    if len(final_reads)==1:
+                        return {}
+                return {"甲":("隊員",top[:],lower[:])}
+            stack.enter_context(patch.object(team,"page_rows",side_effect=page))
             stack.enter_context(patch.object(team,"popup",return_value=[]))
             stack.enter_context(patch.object(team,"login"))
             stack.enter_context(patch.object(team,"sync_attendance"))
@@ -354,8 +424,13 @@ class TestTeam(unittest.TestCase):
             stack.enter_context(patch.object(team,"revision_items",side_effect=lambda *a,**kw:orig(*a,today=20261231,**kw)))
             for k in ("open_duty_base_table","select_base_month","close_current_popup"):
                 stack.enter_context(patch.object(rt,k))
-            stack.enter_context(patch.object(overtime_browser,"table_rows",side_effect=lambda *_:[
-                ["",{"○":"輪休","△":"請休","補":"補休"}[top[i-1]],str(i),"08","20","8",""] for i in (2,3)]))
+            attempts=[]
+            def details(*_):
+                if top[1]=="補":
+                    attempts.append(1)
+                return [["",{"○":"輪休","△":"請休","補":"補休"}[top[i-1]],str(i),"08","20",
+                         ("10" if len(attempts)==1 else "12") if top[i-1]=="補" else "8",""] for i in (2,3)]
+            stack.enter_context(patch.object(overtime_browser,"table_rows",side_effect=details))
             stack.enter_context(patch.object(rt,"read_monthly_base_row",side_effect=lambda *_:dict(enumerate(top,1))))
             def fill(driver,name,edits,days):
                 for day,value in edits.items():
@@ -415,6 +490,8 @@ class TestTeam(unittest.TestCase):
                 ids=list(run()["choices"])
                 self.assertEqual(run("confirm",ids)["confirmedDays"],[["甲",2,[]]])
                 self.assertEqual(top[1],"補")
+                self.assertEqual(len(attempts),2)
+                self.assertEqual(len(final_reads),2)
                 self.assertEqual(save.call_count,2)
 
     def test_missing_staff_readback(self):

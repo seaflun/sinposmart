@@ -375,7 +375,8 @@ def revision_detail(code,record):
                    "❤":("身心調適假",),"連病":("連休(病假)",),"連喪":("連休(喪假)",),"連❤":("連休(身心調適假)",)})
     if code.startswith("休"):
         return label=="休息"
-    return label in labels.get(code,()) and record[3:6]==["08","20","8"]
+    valid_hours=("8","12") if code=="補" else ("8",)
+    return label in labels.get(code,()) and record[3:5]==["08","20"] and record[5] in valid_hours
 
 
 def table_rows(driver):

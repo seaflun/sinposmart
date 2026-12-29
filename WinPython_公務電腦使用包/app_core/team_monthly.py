@@ -741,7 +741,9 @@ def revision_items(plan,pair,baseline,year,month,protected,allow_future_swap=Fal
     allowed = {"","△","○","⊙","連△","連○"}
     for d,target in symbols.items():
         actual = compact(top[d-1])
-        if actual==target or (not target and re.fullmatch(r"休\d+",actual)):
+        resize = (open_sheet and year>=116 and not target and actual in ("休2","休4")
+                  and actual!=f"休{provisional(year,kind,d).hours}")
+        if actual==target or (not target and re.fullmatch(r"休\d+",actual) and not resize):
             continue
         proof = baseline.get(str(d))
         slots = rest_slots(by_day.get(d,[]))
@@ -760,6 +762,10 @@ def revision_items(plan,pair,baseline,year,month,protected,allow_future_swap=Fal
             # but only a whole leave or a verified provisional rest may be changed.
             entry = provisional(year,kind,d)
             hours = tuple(rest_slots([entry]))
+            if resize and by_day.get(d)==[entry]:
+                before = tuple(range(8,8+int(actual[1])))
+                choices.append(Revision(d,actual,"",before,hours,role,actual,open_sheet=True))
+                continue
             if (actual not in SHEET_LEAVE and actual!=f"休{entry.hours}" or
                     target and (target not in SHEET_LEAVE or slots) or
                     not target and (actual not in SHEET_LEAVE or by_day.get(d)!=[entry])):
@@ -826,6 +832,16 @@ def save_schedule(driver,db,year,month,plan,review,pair,check,*,revision=False,b
                 raise ValueError("假別時段不符")
             edits[d] = target
             continue
+        if sheet_edit and not target and expected[d] in ("休2","休4"):
+            planned = provisional(year,plan[2],d)
+            prior = rt.build_entry(d,8,8+int(expected[d][1]),days)
+            if (year<116 or (role=="隊員")!=(plan[2]=="隊員") or planned==prior
+                    or by_day.get(d)!=[planned] or item["before"]!=rest_slots([prior])
+                    or item["hours"]!=rest_slots([planned])):
+                raise ValueError("預排休息時段不符")
+            remove[d],insert[d] = prior,planned
+            edits[d] = ""
+            continue
         slots = item["before"] if target else item["hours"]
         if (not isinstance(slots,list) or len(slots) not in (2,3,4) or not 8<=slots[0]<=slots[-1]<32
                 or slots!=list(range(slots[0],slots[0]+len(slots)))):
@@ -867,23 +883,41 @@ def save_schedule(driver,db,year,month,plan,review,pair,check,*,revision=False,b
                 if rests or row[1]!="輪休" or row[3:6]!=["08","20","8"]:
                     raise ValueError("輪休明細不符")
             else:
-                entry = remove.get(d) or insert[d]
+                entry = (insert[d] if d in insert and expected[d]==f"休{insert[d].hours}" else remove[d])
                 if (row[1]!="休息" or len(rests)!=1 or rests[0].key!=(entry,entry.hours,True)
                         or d in remove and rests[0].delete_button is None):
                     raise ValueError("休息明細不符")
         return rows
 
+    def return_to_month():
+        if driver.current_window_handle!=main:
+            rt.close_current_popup(driver,main)
+
+    def read_after_write():
+        # Only repeat observation, never the save, delete or insert.
+        for attempt in range(2):
+            try:
+                fresh = inspect()
+                if rt.rest_row_counts(fresh)!=+counts:
+                    raise ValueError("休息清單回查不符")
+                return fresh
+            except (ValueError,rt.TimeoutException):
+                return_to_month()
+                if attempt or not before_write:
+                    raise
+
     rows = inspect()
     if before_write:
-        before_write()
+        try:
+            before_write()
+        except Exception:
+            return_to_month()
+            raise
     counts = rt.rest_row_counts(rows)
     def refresh():
         rt.wait_for_rest_popup(driver,year,month,+counts)
         rt.close_current_popup(driver,main)
-        fresh = inspect()
-        if rt.rest_row_counts(fresh)!=+counts:
-            raise ValueError("休息清單回查不符")
-        return fresh
+        return read_after_write()
 
     check()
     db.executemany("DELETE FROM provisional WHERE id=?",[(key(year,month,name,d),) for d in edits])
@@ -899,19 +933,20 @@ def save_schedule(driver,db,year,month,plan,review,pair,check,*,revision=False,b
         counts.subtract([old.key])
         expected[d] = ""
         rows = refresh()
-    rt.close_current_popup(driver,main)
-    check()
-    if rt.read_monthly_base_row(driver,name,days)!=expected:
-        raise ValueError("儲存前資料已變動")
-    rt.fill_monthly_base_row(driver,name,edits,days)
-    expected.update(edits)
-    if rt.read_monthly_base_row(driver,name,days)!=expected:
-        raise ValueError("非預期欄位變動")
-    check()
-    rt.click_person_row_save(driver,name)
-    rows = inspect()
-    if rt.rest_row_counts(rows)!=+counts:
-        raise ValueError("假別儲存後休息明細不符")
+    # Resizing a rest uses only the detail controls. Never save a blank day.
+    base_edits = {d:v for d,v in edits.items() if d not in remove or d not in insert}
+    if base_edits:
+        rt.close_current_popup(driver,main)
+        check()
+        if rt.read_monthly_base_row(driver,name,days)!=expected:
+            raise ValueError("儲存前資料已變動")
+        rt.fill_monthly_base_row(driver,name,base_edits,days)
+        expected.update(base_edits)
+        if rt.read_monthly_base_row(driver,name,days)!=expected:
+            raise ValueError("非預期欄位變動")
+        check()
+        rt.click_person_row_save(driver,name)
+        read_after_write()
     for d,entry in insert.items():
         check()
         rt.fill_and_insert_entry(driver,entry)
@@ -1062,7 +1097,15 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                     save_schedule(driver,db,year,month,plan,review,pair,check,revision=True,
                                   **({"before_write":check_source} if open_sheet else {}))
                 except Exception as exc:
-                    lines.append(f"{no} 番 {name}　{type(exc).__name__} · 異動未確認，已停止。請先回查，勿重送。")
+                    if driver.current_window_handle!=main:
+                        rt.close_current_popup(driver,main)
+                    safe = {"勤務基準表回查不符","當日仍有明細","明細非唯一或有註記","假別明細不符",
+                            "休息明細不符","休息清單回查不符","預排休息時段不符","儲存前資料已變動",
+                            "非預期欄位變動","身分、班表或勤務已變動","來源已變動","假別時段不符"}
+                    reason = str(exc) if str(exc) in safe else {
+                        "sheet_changed":"調假表或結單時間已變更"}.get(str(exc),"勤務或來源核對未完成")
+                    dates = "、".join(str(c.day) for c in chosen)
+                    lines.append(f"{no} 番 {name}　{dates}日 {reason} · 異動未確認，已停止。請先回查，勿重送。")
                     break
                 confirmed_days.extend([name,c.day,list(c.hours)] for c in chosen)
                 completed += 1
@@ -1163,7 +1206,7 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
         if readback is not None and approved is None:
             readback["checkedPeople"] = checked_people
         if readback is not None and approved and (completed or revision):
-            try:
+            def read_first_rows():
                 check()
                 status("重新讀取勤務基準表第一列…")
                 rt.select_base_month(driver, year, month, acknowledge_alerts=True)
@@ -1182,13 +1225,28 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 targets = {name:symbols for _,name,_,symbols,_ in plans}
                 verified_days = [[name,day,hours] for name,day,hours in confirmed_days if name in observed
                                  and observed[name][day-1]==(targets[name][day] or f"休{len(hours)}")]
+                return first,reference,verified_days
+            try:
+                for attempt in range(2):
+                    try:
+                        first,reference,verified_days = read_first_rows()
+                    except (ValueError,BaseReadError,rt.TimeoutException):
+                        if attempt or not open_sheet:
+                            raise
+                        continue
+                    if not open_sheet or len(verified_days)==len(confirmed_days):
+                        break
                 if len(verified_days)!=len(confirmed_days):
                     lines.append("部分日期回讀未確認，請使用查詢勤務系統，勿重送。")
                 readback.update(firstRows=first,reference=reference,confirmedDays=verified_days)
-                from app_core.overtime_browser import preview_leave
-                readback["leaveAtEight"] = preview_leave(driver,year,month,first,check)
             except Exception:
                 lines.append("第一列回讀未確認，請使用查詢勤務系統，勿重送。")
+            else:
+                from app_core.overtime_browser import preview_leave
+                try:
+                    readback["leaveAtEight"] = preview_leave(driver,year,month,first,check)
+                except Exception:
+                    lines.append("勤務第一列已讀取，請假時段尚待查詢。")
         return preview, "\n".join([heading, *lines])
     except BaseReadError:
         raise
