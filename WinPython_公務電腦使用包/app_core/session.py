@@ -18,6 +18,7 @@ class LoginSession:
     remember: bool = False
     login_method: str = "unknown"
     login_evidence: dict | None = field(default=None, repr=False)
+    operator_confirmed: bool = field(default=False, repr=False, compare=False)
 
 
 class SessionState:

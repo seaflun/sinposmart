@@ -6,9 +6,6 @@ from PySide6.QtCore import QObject, Property, QThread, Signal, Slot
 from app_core.civilpower_service import AttendanceRequest, CivilpowerError
 
 
-CIVILPOWER_GUI_PAUSED = True
-
-
 class _CivilpowerJob(QThread):
     progress = Signal(str)
     result = Signal(object)
@@ -23,8 +20,15 @@ class _CivilpowerJob(QThread):
 
     def run(self):
         try:
-            result = (self.service.load_roster() if self.request is None
-                      else self.service.execute(self.request, self.progress.emit))
+            if self.request is None:
+                result = self.service.load_roster()
+            else:
+                from app_core.login_verifier import personal_oa_authorization
+
+                owner = self.parent()
+                with personal_oa_authorization("civilpower", self.request.user_id,
+                                               lambda: owner.current_request(self.request)):
+                    result = self.service.execute(self.request, self.progress.emit)
             self.result.emit(result)
         except CivilpowerError as exc:
             self.failure_stage = exc.failure_stage
@@ -66,9 +70,24 @@ class CivilpowerController(QObject):
         self.run_actor = {}
         self.run_context = {}
 
-    @Property(bool, constant=True)
+    def current_request(self, request):
+        session = self._session_state.session
+        return bool(not self._closing and not self._read_only and session and session.verified
+                    and session.login_method == "manual" and session.operator_confirmed
+                    and self._generation == self._session_state.generation
+                    and request and session.user_id == request.user_id and session.actor_no == request.actor_no)
+
+    def _operator_ready(self):
+        from app_core.login_verifier import personal_oa_ready
+
+        session = self._session_state.session
+        return bool(not self._read_only and not self._closing and session and session.verified
+                    and session.login_method == "manual" and session.operator_confirmed
+                    and personal_oa_ready(session.user_id))
+
+    @Property(bool, notify=stateChanged)
     def isPaused(self):
-        return CIVILPOWER_GUI_PAUSED
+        return not self._operator_ready()
 
     @Property(bool, notify=stateChanged)
     def isRunning(self):

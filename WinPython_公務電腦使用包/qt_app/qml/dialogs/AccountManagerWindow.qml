@@ -317,22 +317,10 @@ Window {
             anchors.left: parent.left
             anchors.bottom: parent.bottom
             implicitHeight: 34
-            text: "通報帳號設定"
+            text: "分隊通報設定"
             tone: "neutralStrong"
             enabled: !accountManagerWindow.hostWindow.backend.readOnlyAcceptance
             onClicked: noticeSettingsDialog.open()
-        }
-
-        AppleButton {
-            objectName: "noticeTotpButton"
-            anchors.left: noticeSettingsButton.right
-            anchors.leftMargin: 10
-            anchors.bottom: parent.bottom
-            implicitHeight: 34
-            text: "入口網動態碼"
-            tone: "neutralStrong"
-            enabled: noticeTotpDialog.allowed
-            onClicked: if (enabled) noticeTotpDialog.open()
         }
 
         AppleButton {
@@ -554,7 +542,7 @@ Window {
         objectName: "noticeSettingsDialog"
         anchors.centerIn: parent
         modal: true
-        title: "通報帳號設定"
+        title: "分隊通報設定"
         standardButtons: Dialog.Close
         width: Math.min(500, accountManagerWindow.width - 32)
         padding: 20
@@ -593,6 +581,17 @@ Window {
 
         header: Item {
             implicitHeight: 62
+            AppleButton {
+                objectName: "noticeTotpButton"
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: 18
+                implicitHeight: 34
+                text: "入口網動態碼"
+                tone: "neutralStrong"
+                enabled: noticeTotpDialog.allowed && !noticeSettingsDialog.verifying
+                onClicked: if (enabled) noticeTotpDialog.open()
+            }
             Column {
                 anchors.left: parent.left
                 anchors.right: parent.right

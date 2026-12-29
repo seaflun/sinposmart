@@ -189,6 +189,17 @@ class CredentialSyncService:
             raise CredentialSyncError("NAS 帳密同步未回報成功。")
         return len(payload["accounts"])
 
+    def report_verification(self, actor_no: str, name: str, status: str, observed_at: int) -> bool:
+        """Status-only report. Never pass an account object, password or factor to this path."""
+        if not self.enabled or not actor_no or not name or status not in ("saved", "not_saved", "unknown", "locked"):
+            return False
+        try:
+            response = self._post(dict(actor_no=actor_no, name=name, verification_status=status,
+                                       observed_at=observed_at))
+            return isinstance(response, dict) and response.get("ok") is True
+        except CredentialSyncError:
+            return False
+
     def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
         if self._poster is not None:
             return self._poster(payload)

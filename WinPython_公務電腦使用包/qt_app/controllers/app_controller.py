@@ -225,6 +225,8 @@ class AppController(QObject):
             self._session_state, civilpower_service or CivilpowerService(package_root), self,
             read_only_acceptance=self._read_only_acceptance,
         )
+        self._session_controller.sessionChanged.connect(self._civilpower_controller.stateChanged)
+        self._session_controller.personalVerificationChanged.connect(self._civilpower_controller.stateChanged)
         self._daily_vehicle_controller = DailyVehicleController(
             self._session_state,
             daily_vehicle_service or DailyVehicleService(package_root),

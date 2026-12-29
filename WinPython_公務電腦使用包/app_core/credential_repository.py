@@ -449,6 +449,12 @@ def _notice_migration_fields(data: bytes, strings: set[int], numbers: set[int]) 
 
 def import_notice_totp_qr(path: Path) -> bool:
     """Accept one complete Google Authenticator transfer for the fixed OA notice account."""
+    from app_core.notice_collection_service import FIXED_NOTICE_ACCOUNT
+
+    return _import_oa_transfer(path, FIXED_NOTICE_ACCOUNT, personal=False)
+
+
+def _import_oa_transfer(path: Path, expected: str, *, personal: bool) -> bool:
     _NOTICE_TOTP_ERROR.set("")
     try:
         uri = _read_notice_qr(path)
@@ -493,13 +499,112 @@ def import_notice_totp_qr(path: Path) -> bool:
             if not re.fullmatch(r"[a-zA-Z0-9]{1,64}", tag) or re.search(r"tyfd[0-9]", tag.lower()):
                 return _notice_totp_failure("account")
             name = account
-        if name.lower() != FIXED_NOTICE_ACCOUNT:
+        if name.lower() != expected:
             return _notice_totp_failure("account")
+        if personal:
+            if issuer.casefold() != "tyfd_gov" or not 10 <= len(entry[1]) <= 64:
+                return _notice_totp_failure("profile")
+            return _write_personal_totp(expected, entry[1])
         return save_oa_totp_secret(FIXED_NOTICE_ACCOUNT, base64.b32encode(entry[1]).decode("ascii"))
     except _NoticeTotpError as exc:
         return _notice_totp_failure(exc.reason)
     except Exception:
         return _notice_totp_failure("format")
+
+
+def personal_account_id(user_id: str) -> str:
+    from app_core.notice_collection_service import FIXED_NOTICE_ACCOUNT
+
+    account = user_id.strip().lower()
+    if account != FIXED_NOTICE_ACCOUNT and re.fullmatch(r"tyfd[0-9]{5,8}", account):
+        return account
+    return ""
+
+
+def _personal_totp_location(user_id: str) -> tuple[Path, bytes]:
+    account = personal_account_id(user_id)
+    if not account:
+        raise _NoticeTotpError("account")
+    store = create_default_credential_repository()
+    if not store.uses_shared_storage or store.dpapi is None:
+        raise PermissionError
+    binding = hashlib.sha256(b"SinpoSmart/PersonalOA/v1\0" + account.encode("ascii")).digest()
+    path = store.path.with_name("personal_oa_" + binding.hex() + ".dpapi")
+    if not re.fullmatch(r"[A-Za-z]:", path.drive):
+        raise PermissionError
+    _validate_shared_storage(path.parent, path)
+    if path.exists() and path.lstat().st_nlink != 1:
+        raise PermissionError
+    return path, binding
+
+
+def personal_totp_record(user_id: str) -> tuple[str, bytes | None]:
+    """Shared decision, user-protected material. Never fall back to the station account."""
+    try:
+        import win32crypt
+
+        path, binding = _personal_totp_location(user_id)
+        try:
+            with path.open("rb") as source:
+                data = source.read(4097)
+        except FileNotFoundError:
+            return "new", None
+        if data == b"declined":
+            return "declined", None
+        protected = data[32:]
+        if not protected or len(data) > 4096 or data[:32] != hashlib.sha256(binding + protected).digest():
+            return "unknown", None
+        try:
+            _, key = win32crypt.CryptUnprotectData(protected, binding, None, None, _CRYPTPROTECT_UI_FORBIDDEN)
+        except Exception:
+            return "locked", None
+        if 10 <= len(key) <= 64:
+            return "saved", key
+    except Exception:
+        pass
+    return "unknown", None
+
+
+def _write_personal_totp(user_id: str, key: bytes | None) -> bool:
+    try:
+        import win32crypt
+
+        path, binding = _personal_totp_location(user_id)
+        state, _ = personal_totp_record(user_id)
+        if state not in ("new", "declined", "saved"):
+            return _notice_totp_failure("storage")
+        data = b"declined"
+        if key is not None:
+            # Current-user DPAPI only, never the station's machine-wide flag.
+            protected = win32crypt.CryptProtectData(key, "SinpoSmart Personal OA", binding, None,
+                                                   None, _CRYPTPROTECT_UI_FORBIDDEN)
+            if not protected:
+                return _notice_totp_failure("encryption")
+            data = hashlib.sha256(binding + protected).digest() + protected
+        _write_oa_totp(path, data)
+        if personal_totp_record(user_id) == (("saved", key) if key else ("declined", None)):
+            return True
+    except Exception:
+        pass
+    return _notice_totp_failure("storage")
+
+
+def decline_personal_totp(user_id: str) -> bool:
+    return _write_personal_totp(user_id, None)
+
+
+def import_personal_totp_qr(user_id: str, path: Path) -> bool:
+    account = personal_account_id(user_id)
+    if not account:
+        return _notice_totp_failure("account")
+    return _import_oa_transfer(path, account, personal=True)
+
+
+def personal_totp_error_message() -> str:
+    reason = _NOTICE_TOTP_ERROR.get()
+    if reason == "profile":
+        return "請只選取官方入口網的個人 Google Authenticator 移轉碼。"
+    return notice_totp_error_message().replace("分隊通報", "本人入口網")
 
 
 def _validate_shared_storage(directory: Path, *files: Path) -> None:

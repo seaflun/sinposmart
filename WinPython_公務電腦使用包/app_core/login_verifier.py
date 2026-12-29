@@ -424,6 +424,33 @@ def notice_otp_confirmation(confirm: Callable[[], bool], active: Callable[[], bo
         _notice_otp_gate.reset(binding)
 
 
+_personal_oa_scope = ContextVar("personal_oa_scope", default=None)
+
+
+def personal_oa_ready(user_id: str) -> bool:
+    from app_core.credential_repository import personal_totp_record
+    from qt_app.controllers.alarm_controller import is_active_windows_console
+
+    return (not oa_access_paused() and is_active_windows_console()
+            and personal_totp_record(user_id)[0] == "saved")
+
+
+@contextmanager
+def personal_oa_authorization(service: str, user_id: str, active: Callable[[], bool]):
+    """Confine authorization to one employee and one request on the calling thread."""
+    from app_core.credential_repository import personal_account_id
+
+    account = personal_account_id(user_id)
+    if (service not in ("civilpower", "overtime") or not callable(active)
+            or _notice_otp_gate.get() is not None or _personal_oa_scope.get() is not None):
+        raise OAAccessStopped(OA_ACCESS_MESSAGES["mfa_required"], reason_code="mfa_required")
+    binding = _personal_oa_scope.set((account, active))
+    try:
+        yield
+    finally:
+        _personal_oa_scope.reset(binding)
+
+
 def _notice_totp(key: bytes, now: float) -> str:
     # RFC 6238, 30-second SHA-1 profile with six decimal digits.
     digest = hmac.digest(key, struct.pack(">Q", int(now) // 30), "sha1")
@@ -627,6 +654,12 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
     from selenium.webdriver.support.ui import WebDriverWait
 
     _check_oa_access()
+    personal = _personal_oa_scope.get()
+    if personal is not None:
+        account, still_active = personal
+        _require_notice_otp(bool(account) and account == user_id.strip().lower() and _notice_otp_gate.get() is None
+                            and submit_limit == 1 and callable(before_submit) and still_active()
+                            and personal_oa_ready(account))
     if not user_id or not password:
         raise LoginVerificationError("請先設定入口網帳號密碼。")
     if recognizer is None:
@@ -660,7 +693,7 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
         if target.path == "/sess_exceed.php":
             raise OASessionExpiredError("入口網作業逾時，請重新登入。")
         state = _oa_second_factor_state(current)
-        if state == "oa_totp" and not use_notice_otp:
+        if state == "oa_totp" and not use_totp:
             _require_notice_otp(False)
         if state in ("loading", "oa_totp"):
             return False
@@ -712,9 +745,8 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
             return False
         if target.path in {"/", "/index.php"}:
             return True
-        # The station portal can redirect to a new dashboard. This only permits
-        # the read-only list check, which still verifies the exact mailbox.
-        if (not use_notice_otp or state != "clear"
+        # Both downstream workflows separately check the mailbox or the employee identity.
+        if (not use_totp or state != "clear"
                 or target.path != "/company/tyfd_dashboard/tyfd_dashboard.php"):
             return False
         _require_notice_otp(active())
@@ -727,8 +759,9 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
                     + '.modal.show,.swal2-popup,.sweet-alert.showSweetAlert,[role="dialog"][aria-modal="true"]'))
                 return false;
             const text = document.body.innerText.replace(/\s+/g, '');
-            return ['登出', '新坡分隊', '公務信箱', '通報'].every(label => text.includes(label));
-        """) is True
+            const required = arguments[0] ? ['登出', '新坡分隊'] : ['登出', '新坡分隊', '公務信箱', '通報'];
+            return required.every(label => text.includes(label));
+        """, personal is not None) is True
 
     last_code = "oa_login_page_failed"
     submissions = 0
@@ -736,28 +769,45 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
     for _attempt in range(max(1, min(int(attempts), 3))):
         warning_dismissed = False
         click_started = False
-        use_notice_otp = False
+        use_totp = False
         try:
             last_code = "oa_login_page_failed"
             _check_oa_access()
             driver.get("https://oa.tyfd.gov.tw/login.php")
             target = urlsplit(str(driver.current_url or ""))
             if target.scheme == "https" and target.netloc == "oa.tyfd.gov.tw":
-                use_notice_otp = _oa_second_factor_state(driver) == "oa_totp"
-                if use_notice_otp:
+                use_totp = _oa_second_factor_state(driver) == "oa_totp"
+                if use_totp:
                     from app_core.notice_collection_service import FIXED_NOTICE_ACCOUNT
 
-                    gate = _notice_otp_gate.get()
-                    _require_notice_otp(target.path == "/login.php" and user_id == FIXED_NOTICE_ACCOUNT
-                                        and submit_limit == 1 and callable(before_submit) and gate is not None)
-                    confirm, active = gate
-                    _require_notice_otp(active() and bool(_notice_otp_key(user_id)))
+                    _require_notice_otp(target.path == "/login.php" and submit_limit == 1 and callable(before_submit))
+                    if personal is not None:
+                        from app_core.credential_repository import personal_totp_record
+
+                        def active():
+                            return still_active() and personal_oa_ready(account)
+
+                        def key_for_login():
+                            return personal_totp_record(account)[1]
+
+                        confirm = active
+                    else:
+                        gate = _notice_otp_gate.get()
+                        _require_notice_otp(user_id == FIXED_NOTICE_ACCOUNT and gate is not None)
+                        confirm, active = gate
+
+                        def key_for_login():
+                            return _notice_otp_key(user_id)
+
+                    _require_notice_otp(active() and bool(key_for_login()))
+            if personal is not None:
+                _require_notice_otp(use_totp)
             _site.probe(driver, "login_verifier.run_oa_login.open.1")
             assert_login_target()
             wait = WebDriverWait(driver, 15)
             last_code = "oa_login_form_timeout"
             set_input(wait, "#login_name", user_id)
-            if use_notice_otp:
+            if use_totp:
                 _require_notice_otp(driver.execute_script(_NOTICE_FORM_SCRIPT, user_id) is True)
                 _require_notice_otp(confirm() is True and active())
                 assert_login_target()
@@ -778,7 +828,7 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
             text = "".join(c for c in str(recognizer.classification(captcha.screenshot_as_png)) if c.isalnum())
             if not text:
                 last_code = "oa_captcha_unrecognized"
-                if use_notice_otp:
+                if use_totp:
                     raise LoginVerificationError(OA_LOGIN_FAILURE_MESSAGES[last_code], reason_code=last_code)
                 continue
             last_code = "oa_login_form_timeout"
@@ -788,7 +838,7 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
             assert_login_target()
             last_code = "oa_login_verification_timeout"
             _check_oa_access()
-            if use_notice_otp:
+            if use_totp:
                 remaining = 30 - time.time() % 30
                 if remaining < 5:
                     time.sleep(remaining + 0.1)
@@ -797,7 +847,7 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
                                     and driver.execute_script(_NOTICE_FORM_SCRIPT, user_id) is True)
                 field = driver.find_element(By.ID, "ga_2fa_pincode")
                 field.clear()
-                key = _notice_otp_key(user_id)
+                key = key_for_login()
                 _require_notice_otp(bool(key) and active())
                 assert_login_target()
                 field.send_keys(_notice_totp(key, time.time()))
@@ -807,8 +857,8 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
                 _require_notice_otp(False)
             if callable(before_submit):
                 before_submit()
-            if use_notice_otp:
-                _require_notice_otp(active())
+            if use_totp:
+                _require_notice_otp(active() and driver.execute_script(_NOTICE_FORM_SCRIPT, user_id) is True)
                 assert_login_target()
             submissions += 1
             # The browser may have dispatched this click even when WebDriver times out.
@@ -825,7 +875,7 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
                 continue
             raise
         except Exception:
-            if click_started or use_notice_otp:
+            if click_started or use_totp:
                 code = "oa_password_warning_blocked" if last_code == "oa_password_warning_blocked" else "mfa_unconfirmed"
                 raise OAAccessStopped(OA_LOGIN_FAILURE_MESSAGES[code], reason_code=code) from None
             continue

@@ -12,11 +12,13 @@ RowLayout {
     signal modeChangeRequested(int index)
     signal updateHistoryRequested()
     signal alarmSettingsRequested()
+    signal personalAccountRequested()
 
     Layout.preferredWidth: implicitWidth
     Layout.preferredHeight: Design.appTitleMenuButtonHeight
     implicitWidth: modeMenuButton.implicitWidth + systemMenuButton.implicitWidth
-                   + windowMenuButton.implicitWidth + smallToolsButton.implicitWidth + (spacing * 3)
+                   + windowMenuButton.implicitWidth + accountButton.implicitWidth
+                   + smallToolsButton.implicitWidth + (spacing * 4)
     visible: dutyOperationBar.backend.sessionController.isLoggedIn
     spacing: Design.appTitleMenuSpacing
     readonly property bool hasOpenMenu: modeMenu.visible || systemMenu.visible
@@ -194,6 +196,26 @@ RowLayout {
         onHoveredChanged: {
             if (hovered && (modeMenu.visible || systemMenu.visible || smallToolsMenu.visible))
                 dutyOperationBar.openWindowMenu()
+        }
+    }
+
+    AppleButton {
+        id: accountButton
+        objectName: "personalAccountButton"
+        implicitWidth: Design.appTitleMenuButtonWidth
+        implicitHeight: Design.appTitleMenuButtonHeight
+        leftPadding: 8
+        rightPadding: 8
+        text: "帳號"
+        tone: "menu"
+        instantFeedback: true
+        showFocusRing: true
+        focusPolicy: Qt.TabFocus
+        scale: 1
+        enabled: dutyOperationBar.backend.sessionController.personalAccountAllowed
+        onClicked: {
+            dutyOperationBar.closeOpenMenus()
+            dutyOperationBar.personalAccountRequested()
         }
     }
 

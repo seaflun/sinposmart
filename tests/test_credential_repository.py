@@ -134,6 +134,40 @@ class OaTotpRepositoryTests(unittest.TestCase):
         payload = (b"\x0a" + bytes([len(record)]) + record) * copies + batch + extra
         return "otpauth-migration://offline?data=" + quote(base64.b64encode(payload), safe="")
 
+    def test_personal_consent_is_independent_from_station_and_bound_to_user(self):
+        from app_core import credential_repository as store
+        uid = "tyfd99998"
+        record = store.personal_totp_record
+        self.assertEqual(record(uid)[0], "new")
+        self.assertTrue(store.decline_personal_totp(uid))
+        self.assertEqual(record(uid)[0], "declined")
+        self.assertFalse(store.decline_personal_totp(self.account))
+        self.assertFalse(store.decline_personal_totp("../invalid"))
+        self.assertEqual(record("tyfd99997")[0], "new")
+        official = b"\x1a\x08TYFD_GOV\x20\x01\x28\x01\x30\x02"
+        image = self.root / "fixture.png"
+        correct = self._fixture_uri(name=uid + "@Portal", options=official, batch=b"\x10\x02\x18\x01")
+        with patch.object(store, "_read_notice_qr", return_value=correct):
+            self.assertTrue(store.import_personal_totp_qr(uid.upper(), image))
+            self.assertFalse(store.import_notice_totp_qr(image))
+        self.assertEqual(record(uid), ("saved", self.raw))
+        for value in (self._fixture_uri(name=uid, copies=2), self._fixture_uri(name=uid + "0"),
+                      self._fixture_uri(name=uid, options=official.replace(b"TYFD_GOV", b"NOT_TYFD")),
+                      self._fixture_uri(name=self.account)):
+            with patch.object(store, "_read_notice_qr", return_value=value):
+                self.assertFalse(store.import_personal_totp_qr(uid, image))
+            self.assertEqual(record(uid), ("saved", self.raw))
+        path, _ = store._personal_totp_location(uid)
+        self.assertEqual(path.parent, self.shared)
+        self.assertNotIn(self.raw, path.read_bytes())
+        with patch("win32crypt.CryptUnprotectData", side_effect=OSError):
+            self.assertEqual(record(uid), ("locked", None))
+            self.assertFalse(store.decline_personal_totp(uid))
+        self.assertEqual(record(uid), ("saved", self.raw))
+        self.assertTrue(store.decline_personal_totp(uid))
+        self.assertEqual(record(uid), ("declined", None))
+        self.assertIsNone(store.load_oa_totp_secret(uid))
+
     def test_import_errors_are_specific_local_to_context_and_never_expose_inputs(self):
         from contextvars import Context
         from app_core import credential_repository as store

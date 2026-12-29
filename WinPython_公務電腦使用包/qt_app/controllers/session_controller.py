@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import ctypes
+from functools import partial
+import time
 import re
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QObject, Property, QThread, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, Property, QThread, QThreadPool, QTimer, QUrl, Signal, Slot
 
 from app_core.credential_repository import (
     CredentialRepository,
@@ -34,6 +36,7 @@ class SessionController(QObject):
     credentialSyncConfirmationRequested = Signal()
     noticeSettingsChanged = Signal()
     noticePasswordSaved = Signal()
+    personalVerificationChanged = Signal()
 
     def __init__(
         self,
@@ -68,6 +71,8 @@ class SessionController(QObject):
         self._notice_settings_state = "unconfigured"
         self._notice_settings_error_kind = ""
         self._notice_totp_import_error = ""
+        self._personal_prompt_generation = -1
+        self._personal_import_error = ""
         self._accounts: list[dict[str, str]] = []
         self._last_selected_identity = ""
         self._saved_accounts_model = SavedAccountListModel(self)
@@ -139,6 +144,101 @@ class SessionController(QObject):
             if user_id and str(account.get("user_id", "") or "").strip() == user_id
         ]
         return dict(matches[0]) if len(matches) == 1 else None
+
+    @Property(int, notify=sessionChanged)
+    def personalAccountGeneration(self) -> int:
+        return self._state.generation
+
+    @Property(bool, notify=sessionChanged)
+    def personalAccountAllowed(self) -> bool:
+        from app_core.credential_repository import personal_account_id
+
+        return bool(self.isLoggedIn and not self._shutdown_admission and not self.isBusy
+                    and self._state.session.login_method == "manual"
+                    and self.noticeTotpAllowed and personal_account_id(self.userId))
+
+    @Slot(result=str)
+    def personalVerificationState(self) -> str:
+        from app_core.credential_repository import personal_totp_record
+
+        return personal_totp_record(self.userId)[0] if self.personalAccountAllowed else "unknown"
+
+    @Slot(result=bool)
+    def takePersonalPrompt(self) -> bool:
+        if not self.personalAccountAllowed or self._personal_prompt_generation == self._state.generation:
+            return False
+        self._personal_prompt_generation = self._state.generation
+        return self.personalVerificationState() in ("new", "saved")
+
+    @Property(bool, notify=personalVerificationChanged)
+    def personalOperatorConfirmed(self) -> bool:
+        return bool(self.personalAccountAllowed and self._state.session.operator_confirmed)
+
+    @Slot(int, result=bool)
+    def confirmPersonalOperator(self, generation: int) -> bool:
+        if not self._personal_account_current(generation):
+            return False
+        self._state.session.operator_confirmed = True
+        self.personalVerificationChanged.emit()
+        return True
+
+    def _personal_account_current(self, generation: int) -> bool:
+        from qt_app.controllers.alarm_controller import is_active_windows_console
+
+        return (self.personalAccountAllowed and generation == self._state.generation
+                and is_active_windows_console())
+
+    @Slot(int, result=bool)
+    def declinePersonalTotp(self, generation: int) -> bool:
+        from app_core.credential_repository import decline_personal_totp
+
+        if (not self.personalOperatorConfirmed or not self._personal_account_current(generation)
+                or not decline_personal_totp(self.userId)):
+            return False
+        self.personalVerificationChanged.emit()
+        self._report_personal_verification()
+        return True
+
+    @Slot(int, QUrl, result=bool)
+    def importPersonalTotpQr(self, generation: int, image: QUrl) -> bool:
+        from app_core.credential_repository import import_personal_totp_qr, personal_totp_error_message
+
+        self._personal_import_error = ""
+        if not self.personalOperatorConfirmed or not self._personal_account_current(generation):
+            return False
+        path = Path(image.toLocalFile())
+        if not image.isLocalFile() or image.host() or not path.is_absolute() or not re.fullmatch("[A-Za-z]:", path.drive):
+            self._personal_import_error = "請選取本機磁碟上的單張圖片。"
+            return False
+        if not import_personal_totp_qr(self.userId, path):
+            self._personal_import_error = personal_totp_error_message()
+            return False
+        self.personalVerificationChanged.emit()
+        self._report_personal_verification()
+        return True
+
+    @Slot(result=str)
+    def takePersonalImportError(self) -> str:
+        message, self._personal_import_error = self._personal_import_error, ""
+        return message
+
+    def _report_personal_verification(self) -> None:
+        session = self._state.session
+        report = getattr(self._credential_sync_service, "report_verification", None)
+        if (not self.personalAccountAllowed or not session.actor_no or not callable(report)
+                or not self._credential_sync_service.enabled):
+            return
+        name = session.actor_name or (self._account_by_user_id(session.user_id) or {}).get("name", "")
+        if not name:
+            return
+        status = {"saved": "saved", "declined": "not_saved", "new": "not_saved",
+                  "locked": "locked"}.get(self.personalVerificationState(), "unknown")
+        # Metadata only. A late login report cannot undo a more recent change.
+        try:
+            QThreadPool.globalInstance().start(partial(report, session.actor_no, name, status, time.time_ns()))
+        except RuntimeError:
+            # A status update must not interrupt the regular account sync.
+            return
 
     @Property(bool, constant=True)
     def noticeTotpAllowed(self) -> bool:
@@ -833,6 +933,7 @@ class SessionController(QObject):
             elif self.isLoggedIn:
                 self._set_status(f"登入成功；{message}", tone="warning")
             return
+        self._report_personal_verification()
         stored = self._account_by_user_id(session.user_id)
         account = dict(extra_account or stored or {})
         account.update(

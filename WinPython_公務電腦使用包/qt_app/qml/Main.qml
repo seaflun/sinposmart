@@ -295,7 +295,9 @@ ApplicationWindow {
             if (isLoggedIn) {
                 Qt.callLater(window.positionDutyWindowAtTopLeft)
                 Qt.callLater(function() {
-                    window.updateHistoryDialog.openPendingUpdateNotice()
+                    if (window.backend.sessionController.isLoggedIn
+                            && !window.updateHistoryDialog.openPendingUpdateNotice())
+                        operatorWindow.offer()
                 })
             }
         }
@@ -444,6 +446,49 @@ ApplicationWindow {
     UpdateHistoryDialog {
         id: updateHistoryDialog
         updateController: window.backend.updateController
+        onClosed: Qt.callLater(operatorWindow.offer)
+    }
+
+    PersonalOperatorWindow {
+        id: operatorWindow
+        hostWindow: window
+        sessionController: window.backend.sessionController
+
+        function offer() {
+            if (!sessionController.personalOperatorConfirmed && sessionController.takePersonalPrompt())
+                ask(false)
+        }
+
+        onConfirmed: function(fromAccount) {
+            if (fromAccount)
+                personalAccountDialog.showSettings()
+            else
+                personalAccountDialog.showFirstPrompt()
+        }
+    }
+
+    ApplicationWindow {
+        id: personalSettingsWindow
+        objectName: "personalSettingsWindow"
+        title: "個人帳號設定"
+        transientParent: operatorWindow.hostWindow
+        flags: Qt.Tool | Qt.FramelessWindowHint
+        modality: Qt.NonModal
+        color: Design.transparent
+        readonly property int rightSpace: operatorWindow.rightEdge - transientParent.x - transientParent.width - 12
+        readonly property int leftSpace: transientParent.x - operatorWindow.edge - 12
+        width: Math.max(336, Math.min(426, Math.max(rightSpace, leftSpace)))
+        height: Math.ceil(personalAccountDialog.implicitHeight)
+        x: rightSpace >= width ? transientParent.x + transientParent.width + 12
+           : leftSpace >= width ? transientParent.x - width - 12 : operatorWindow.rightEdge - width - 8
+        y: Math.max(operatorWindow.topEdge, Math.min(operatorWindow.y, operatorWindow.bottomEdge - height - 8))
+        visible: personalAccountDialog.visible && transientParent.visible && transientParent.visibility !== Window.Minimized
+        onClosing: personalAccountDialog.close()
+
+        PersonalAccountDialog {
+            id: personalAccountDialog
+            sessionController: operatorWindow.sessionController
+        }
     }
 
     AppleDialog {
@@ -605,6 +650,14 @@ ApplicationWindow {
                 }
                 onUpdateHistoryRequested: updateHistoryDialog.openHistory()
                 onAlarmSettingsRequested: alarmWindows.openSettings()
+                onPersonalAccountRequested: {
+                    if (personalAccountDialog.visible)
+                        personalAccountDialog.close()
+                    else if (window.backend.sessionController.personalOperatorConfirmed)
+                        personalAccountDialog.showSettings()
+                    else
+                        operatorWindow.ask(true)
+                }
             }
         }
 

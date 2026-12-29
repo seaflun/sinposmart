@@ -10769,6 +10769,126 @@ class SessionControllerTests(unittest.TestCase):
         self.addCleanup(controller.shutdown)
         return controller
 
+    def test_personal_consent_is_once_and_stale_actions_do_not_change_the_next_session(self):
+        from app_core.session import LoginSession
+        from PySide6.QtCore import QUrl
+        controller = self._oa_settings_controller()
+        uid = "tyfd99998"
+        with patch("app_core.credential_repository.personal_totp_record", return_value=("new", None)) as read, \
+                patch("app_core.credential_repository.decline_personal_totp", return_value=True) as decline, \
+                patch("app_core.credential_repository.import_personal_totp_qr", return_value=True) as submit:
+            self.assertFalse(controller.personalAccountAllowed)
+            self.assertFalse(controller.takePersonalPrompt())
+            controller._state.session = LoginSession("08", uid, "dummy", verified=True, login_method="manual")
+            self.assertTrue(controller.takePersonalPrompt())
+            self.assertFalse(controller.takePersonalPrompt())
+            generation = controller.personalAccountGeneration
+            self.assertFalse(controller.declinePersonalTotp(generation))
+            self.assertFalse(controller.importPersonalTotpQr(generation, QUrl.fromLocalFile("E:/fixture.png")))
+            self.assertFalse(controller.confirmPersonalOperator(generation - 1))
+            self.assertTrue(controller.confirmPersonalOperator(generation))
+            self.assertTrue(controller.declinePersonalTotp(generation))
+            decline.assert_called_once_with(uid)
+            read.return_value = ("declined", None)
+            controller.logout()
+            controller._state.session = LoginSession("08", uid, "dummy", verified=True, login_method="manual")
+            self.assertFalse(controller.takePersonalPrompt())
+            current = controller.personalAccountGeneration
+            self.assertFalse(controller.personalOperatorConfirmed)
+            self.assertTrue(controller.confirmPersonalOperator(current))
+            self.assertFalse(controller.importPersonalTotpQr(current, QUrl("https://invalid.example/file")))
+            controller._state.session = LoginSession("09", "tyfd99997", "dummy", verified=True, login_method="manual")
+            self.assertFalse(controller.importPersonalTotpQr(current, QUrl.fromLocalFile("E:/fixture.png")))
+            self.assertFalse(controller.declinePersonalTotp(generation))
+            submit.assert_not_called()
+            decline.assert_called_once()
+            controller.prepare_shutdown_admission()
+            self.assertFalse(controller.personalAccountAllowed)
+
+    def test_personal_prompt_skips_automatic_handoff_and_read_only(self):
+        from app_core.session import LoginSession
+        with patch("app_core.credential_repository.personal_totp_record") as read:
+            for flags, method in (({}, "automatic"), (dict(read_only_acceptance=True), "manual"),
+                                  (dict(offline_fixture_acceptance=True), "manual")):
+                ctrl = self._oa_settings_controller(**flags)
+                ctrl._state.session = LoginSession("08", "tyfd99998", "test", verified=True, login_method=method)
+                self.assertFalse(ctrl.takePersonalPrompt())
+                self.assertFalse(ctrl.personalAccountAllowed)
+                self.assertFalse(ctrl.confirmPersonalOperator(ctrl.personalAccountGeneration))
+            read.assert_not_called()
+
+    def test_personal_settings_dialog_shows_scope_and_discards_on_switch(self):
+        from app_core.session import LoginSession
+        from PySide6.QtCore import QObject, QMetaObject, QUrl
+        from PySide6.QtQml import QQmlComponent, QQmlEngine
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication
+
+        self._personal_app = QApplication.instance() or QApplication(["personal-test"])
+        engine = QQmlEngine()
+        session = self._oa_settings_controller()
+        session._state.session = LoginSession("08", "tyfd99998", "test", verified=True, login_method="manual")
+        host = QQmlComponent(engine)
+        host.setData(b'import QtQuick; import QtQuick.Controls; import "dialogs"; ApplicationWindow { '
+                     b'id: host; width:550; height:680; visible:true; required property var session; '
+                     b'PersonalOperatorWindow { id: op; hostWindow: host; sessionController: host.session; '
+                     b'onConfirmed: function(explicit) { dlg.showFirstPrompt() } } '
+                     b'PersonalAccountDialog { id: dlg; sessionController: host.session } '
+                     b'function ask() { op.ask(true) } }',
+                     QUrl.fromLocalFile(str(PACKAGE_ROOT / "qt_app/qml/TestAccount.qml")))
+        self.assertTrue(host.isReady(), host.errorString())
+        root = host.createWithInitialProperties({"session": session})
+        self.addCleanup(lambda owner=engine, component=host: root.close())
+        dialog = root.findChild(QObject, "personalAccountDialog")
+        with patch("app_core.credential_repository.personal_totp_record", return_value=("new", None)), \
+                patch("app_core.credential_repository.decline_personal_totp", return_value=True) as decline:
+            from PySide6.QtCore import Qt
+            prompt = root.findChild(QObject, "personalOperatorWindow")
+            QMetaObject.invokeMethod(root, "ask")
+            QTest.qWait(80)
+            self.assertTrue(prompt.isVisible())
+            self.assertEqual(prompt.modality(), Qt.WindowModality.NonModal)
+            self.assertTrue(prompt.flags() & Qt.WindowType.WindowDoesNotAcceptFocus)
+            self.assertFalse(prompt.flags() & Qt.WindowType.WindowStaysOnTopHint)
+            QMetaObject.invokeMethod(prompt.findChild(QObject, "operatorLater"), "clicked")
+            self.assertFalse(prompt.isVisible())
+            self.assertFalse(session.personalOperatorConfirmed)
+            self.assertFalse(dialog.property("visible"))
+            decline.assert_not_called()
+            QMetaObject.invokeMethod(root, "ask")
+            QMetaObject.invokeMethod(prompt.findChild(QObject, "operatorYes"), "clicked")
+            QTest.qWait(90)
+            self.assertTrue(session.personalOperatorConfirmed)
+            self.assertTrue(dialog.property("visible"))
+            self.assertFalse(dialog.property("modal"))
+            self.assertTrue(root.findChild(QObject, "personalClose").property("visible"))
+            self.assertGreaterEqual(dialog.property("y"), 0)
+            self.assertLessEqual(dialog.property("height") + dialog.property("y"), root.height())
+            text = root.findChild(QObject, "personalScope").property("text")
+            self.assertIn("民力系統及超勤系統", text)
+            self.assertIn("超勤 Worker", text)
+            QMetaObject.invokeMethod(root.findChild(QObject, "personalDecline"), "clicked")
+            QTest.qWait(160)
+            decline.assert_called_once_with("tyfd99998")
+            self.assertFalse(dialog.property("visible"))
+            QMetaObject.invokeMethod(dialog, "showSettings")
+            QTest.qWait(100)
+            self.assertTrue(dialog.property("visible"))
+            session.logout()
+            QTest.qWait(180)
+            self.assertFalse(dialog.property("visible"))
+
+    def test_report_verification_contains_only_status_and_person_reference(self):
+        from app_core.credential_sync_service import CredentialSyncService
+
+        posted = []
+        service = CredentialSyncService(poster=lambda data: posted.append(data) or {"ok": True})
+        service.report_verification("08", "測試人員", "saved", 100)
+        self.assertEqual(posted, [dict(actor_no="08", name="測試人員",
+                                       verification_status="saved", observed_at=100)])
+        service.report_verification("08", "測試人員", "not-a-status", 101)
+        self.assertEqual(len(posted), 1)
+
     def test_notice_totp_settings_are_local_fixed_account_only_and_never_return_the_secret(self):
         from PySide6.QtCore import QUrl
         from app_core.notice_collection_service import FIXED_NOTICE_ACCOUNT
@@ -10870,6 +10990,8 @@ class SessionControllerTests(unittest.TestCase):
 
         self._settings_app = QApplication.instance() or QApplication(["notice-settings-test"])
         session = self._oa_settings_controller()
+        session._repository.notice_repository.return_value.load.return_value = SimpleNamespace(
+            accounts=[], invalid_file=False)
         engine = QQmlEngine()
         host_source = QQmlComponent(engine)
         host_source.setData(b'import QtQuick\nWindow { property var backend: ({readOnlyAcceptance:false}) }', QUrl())
@@ -10897,6 +11019,8 @@ class SessionControllerTests(unittest.TestCase):
             patch.object(session, "disableNoticeTotp", return_value=True) as disable,
         ):
             invoke(account, "open")
+            invoke(item("noticeSettingsButton"))
+            self.assertTrue(item("noticeSettingsDialog").property("visible"))
             invoke(item("noticeTotpButton"))
             dialog = item("noticeTotpDialog")
             self.assertTrue(dialog.property("visible"))
@@ -28656,7 +28780,7 @@ if return_code != 0 or loaded:
         from qt_app.controllers.civilpower_controller import CivilpowerController
 
         state = SessionState()
-        state.session = LoginSession("1", "fixture", "fixture", verified=True, actor_name="測試")
+        state.session = LoginSession("1", "fixture", "fixture", verified=True, login_method="manual", operator_confirmed=True, actor_name="測試")
         service = Mock()
         controller = CivilpowerController(state, service)
         controller._members = [{"member_id": "m1", "name": "測試義消"}]
@@ -28667,14 +28791,14 @@ if return_code != 0 or loaded:
             self.assertFalse(controller.isAwaitingConfirmation)
             service.confirmation_summary.assert_not_called()
             self.assertIn("暫停", controller.statusText)
-            with patch("qt_app.controllers.civilpower_controller.CIVILPOWER_GUI_PAUSED", False):
+            with patch("app_core.login_verifier.personal_oa_ready", new=lambda _uid: True):
                 controller.prepareRun("2026-09-23", "09:05", "m1", "到勤")
                 self.assertTrue(controller.isAwaitingConfirmation)
             controller.confirmRun()
             self.assertFalse(controller.isAwaitingConfirmation)
             start.assert_not_called()
 
-    @patch("qt_app.controllers.civilpower_controller.CIVILPOWER_GUI_PAUSED", False)
+    @patch("app_core.login_verifier.personal_oa_ready", new=lambda _uid: True)
     def test_civilpower_job_preserves_failure_stage_in_event_and_resets_next_run(self) -> None:
         from PySide6.QtTest import QTest
 
@@ -28712,7 +28836,7 @@ if return_code != 0 or loaded:
             )
             try:
                 controller._session_state.session = LoginSession(
-                    "1", "duty1", "not-a-real-password", verified=True, actor_name="測試值班員",
+                    "1", "duty1", "not-a-real-password", verified=True, login_method="manual", operator_confirmed=True, actor_name="測試值班員",
                 )
                 attendance = controller.civilpowerController
                 attendance._members = [{

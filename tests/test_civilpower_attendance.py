@@ -74,6 +74,48 @@ class OALoginTests(unittest.TestCase):
                 if scenario in ("other", "no_context", "unguarded", "changed", "missing"):
                     approve.assert_not_called()
 
+    def test_personal_portal_requires_exact_authorized_scope_and_matching_session(self):
+        from app_core.login_verifier import personal_oa_authorization, run_oa_login, LoginVerificationError
+        from app_core.notice_collection_service import FIXED_NOTICE_ACCOUNT
+
+        for scenario in ("civilpower", "overtime", "declined", "other", "station", "revoked", "paused", "inactive"):
+            with self.subTest(scenario=scenario):
+                account = "tyfd99998"
+                driver, fields, wait = self.make_login()
+                fields["ga_2fa_pincode"] = Mock()
+                fields["loginBtn"].click.side_effect = lambda: setattr(
+                    driver, "current_url", "https://oa.tyfd.gov.tw/company/tyfd_dashboard/tyfd_dashboard.php")
+                driver.find_elements.side_effect = lambda *_: []
+                recognizer = Mock()
+                recognizer.classification.return_value = "abcd"
+                def execute(script, *_):
+                    if "sinposmart-mfa" in script:
+                        return "clear" if fields["loginBtn"].click.called else "oa_totp"
+                    return True
+                driver.execute_script.side_effect = execute
+                user = FIXED_NOTICE_ACCOUNT if scenario == "station" else account
+                key = ("declined", None) if scenario == "declined" else ("saved", b"test-only-secret")
+                def active():
+                    return not (scenario == "inactive" or scenario == "revoked" and recognizer.classification.called)
+                with patch("selenium.webdriver.support.ui.WebDriverWait", wait), \
+                        patch("app_core.login_verifier.oa_access_paused", return_value=scenario == "paused"), \
+                        patch("app_core.login_verifier._notice_otp_key") as station, \
+                        patch("app_core.credential_repository.personal_totp_record", return_value=key), \
+                        patch("app_core.login_verifier.time.time", return_value=1111111100), \
+                        personal_oa_authorization("overtime" if scenario == "overtime" else "civilpower", account, active):
+                    def submit():
+                        run_oa_login(driver, "tyfd99997" if scenario == "other" else user, "test-only",
+                                     recognizer, submit_limit=1, before_submit=Mock())
+                    if scenario in ("civilpower", "overtime"):
+                        submit()
+                        fields["loginBtn"].click.assert_called_once()
+                        fields["ga_2fa_pincode"].send_keys.assert_called_once()
+                    else:
+                        with self.assertRaises(LoginVerificationError):
+                            submit()
+                        fields["loginBtn"].click.assert_not_called()
+                    station.assert_not_called()
+
     def test_notice_login_recognizes_new_portal_only_with_authenticated_navigation(self):
         from app_core.login_verifier import LoginVerificationError, notice_otp_confirmation, run_oa_login
         from app_core.notice_collection_service import FIXED_NOTICE_ACCOUNT
@@ -1073,7 +1115,7 @@ class AttendanceTests(unittest.TestCase):
         self.assertTrue(_token_matches("測試義消 退勤 退勤", "退勤"))
         self.assertFalse(_token_matches("測試義消 服勤 到勤", "退勤"))
 
-    @patch("qt_app.controllers.civilpower_controller.CIVILPOWER_GUI_PAUSED", False)
+    @patch("app_core.login_verifier.personal_oa_ready", new=lambda _uid: True)
     def test_controller_runs_in_background_and_rejects_double_submit(self):
         from PySide6.QtWidgets import QApplication
         from PySide6.QtTest import QTest
@@ -1081,7 +1123,7 @@ class AttendanceTests(unittest.TestCase):
         from qt_app.controllers.civilpower_controller import CivilpowerController
         app = QApplication.instance() or QApplication([])
         state = SessionState()
-        state.session = LoginSession("1", "duty1", "fake", verified=True, actor_name="測試")
+        state.session = LoginSession("1", "duty1", "fake", verified=True, login_method="manual", operator_confirmed=True, actor_name="測試")
         runner = Mock(return_value="已儲存並回查確認。")
         controller = CivilpowerController(state, CivilpowerService(PACKAGE, runner=runner))
         controller._members = [MEMBER]
@@ -1097,19 +1139,19 @@ class AttendanceTests(unittest.TestCase):
         self.assertIn("已儲存", controller.statusText)
         controller.shutdown()
 
-    @patch("qt_app.controllers.civilpower_controller.CIVILPOWER_GUI_PAUSED", False)
+    @patch("app_core.login_verifier.personal_oa_ready", new=lambda _uid: True)
     def test_controller_freezes_actor_and_rejects_changed_confirmation(self):
         from PySide6.QtWidgets import QApplication
         from app_core.session import LoginSession, SessionState
         from qt_app.controllers.civilpower_controller import CivilpowerController
         app = QApplication.instance() or QApplication([])
         state = SessionState()
-        state.session = LoginSession("1", "duty1", "secret1", verified=True, actor_name="甲")
+        state.session = LoginSession("1", "duty1", "secret1", verified=True, login_method="manual", operator_confirmed=True, actor_name="甲")
         controller = CivilpowerController(state, CivilpowerService(PACKAGE))
         controller._members = [MEMBER]
         controller.prepareRun("2026-09-23", "09:05", "m1", "到勤")
         self.assertIn("甲", controller.confirmationSummary)
-        state.session = LoginSession("2", "duty2", "secret2", verified=True, actor_name="乙")
+        state.session = LoginSession("2", "duty2", "secret2", verified=True, login_method="manual", operator_confirmed=True, actor_name="乙")
         with patch.object(controller, "_start_job") as start:
             controller.confirmRun()
             start.assert_not_called()
@@ -1122,13 +1164,13 @@ class AttendanceTests(unittest.TestCase):
         self.assertEqual(request.user_id, "duty2")
         self.assertEqual(request.action, "退勤")
 
-    @patch("qt_app.controllers.civilpower_controller.CIVILPOWER_GUI_PAUSED", False)
+    @patch("app_core.login_verifier.personal_oa_ready", new=lambda _uid: True)
     def test_controller_keeps_safe_failure_code_and_frozen_run_context(self):
         from PySide6.QtTest import QTest
         from app_core.session import LoginSession, SessionState
         from qt_app.controllers.civilpower_controller import CivilpowerController
         state = SessionState()
-        state.session = LoginSession("1", "duty1", "fake", verified=True, actor_name="測試")
+        state.session = LoginSession("1", "duty1", "fake", verified=True, login_method="manual", operator_confirmed=True, actor_name="測試")
         runner = Mock(side_effect=CivilpowerError("入口網帳密已遭拒絕。", failure_stage="login",
                                                 error_code="oa_credentials_rejected"))
         controller = CivilpowerController(state, CivilpowerService(PACKAGE, runner=runner))
@@ -1159,6 +1201,24 @@ class AttendanceTests(unittest.TestCase):
                                                       "action": "退勤", "member_name": "測試義消"})
         finally:
             controller.shutdown()
+
+    def test_automatic_handoff_cannot_use_civilpower_even_with_personal_consent(self):
+        from app_core.session import LoginSession, SessionState
+        from qt_app.controllers.civilpower_controller import CivilpowerController
+        state = SessionState()
+        state.session = LoginSession("1", "duty1", "fake", verified=True, login_method="automatic")
+        controller = CivilpowerController(state, Mock())
+        with patch("app_core.login_verifier.personal_oa_ready", return_value=True) as ready, \
+                patch.object(controller, "_start_job") as start:
+            self.assertTrue(controller.isPaused)
+            controller.prepareRun("2026-09-23", "09:05", "m1", "到勤")
+            controller.confirmRun()
+            ready.assert_not_called()
+            start.assert_not_called()
+            state.session.login_method = "manual"
+            self.assertTrue(controller.isPaused)
+            state.session.operator_confirmed = True
+            self.assertFalse(controller.isPaused)
 
     def test_read_only_controller_never_starts_network_or_browser(self):
         from PySide6.QtWidgets import QApplication
@@ -1216,7 +1276,7 @@ class AttendanceTests(unittest.TestCase):
                 controller.shutdown()
                 engine.deleteLater()
 
-    @patch("qt_app.controllers.civilpower_controller.CIVILPOWER_GUI_PAUSED", False)
+    @patch("qt_app.controllers.civilpower_controller.CivilpowerController._operator_ready", new=lambda _: True)
     def test_native_cards_and_attendance_panel_render_at_existing_width(self):
         from PySide6.QtWidgets import QApplication
         from PySide6.QtCore import QPointF, Qt
