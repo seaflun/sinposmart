@@ -237,11 +237,14 @@ Rectangle {
                         leftPadding: 4
                         rightPadding: 4
                         font.pixelSize: Design.captionSize
-                        text: "民力系統"
+                        text: "民力系統" + (dutyQuickToolsPanel.backend.civilpowerController.isPaused ? "（暫停）" : "")
                         tone: "review"
                         enabled: !dutyQuickToolsPanel.backend.readOnlyAcceptance
+                                 && !dutyQuickToolsPanel.backend.civilpowerController.isPaused
                         selectedState: dutyQuickToolsPanel.isSelected(dutyQuickToolsPanel.civilpowerPanel)
                         onClicked: {
+                            if (!enabled || dutyQuickToolsPanel.backend.civilpowerController.isPaused)
+                                return
                             dutyQuickToolsPanel.backend.civilpowerController.loadDefaults()
                             dutyQuickToolsPanel.civilpowerPanel.open()
                         }

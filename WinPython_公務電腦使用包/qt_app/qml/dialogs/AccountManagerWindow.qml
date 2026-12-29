@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs as NativeDialogs
 import QtQuick.Layouts
 import "../components"
 import "../styles"
@@ -25,6 +26,7 @@ Window {
     readonly property int contentHeight: 162 + listHeight
     readonly property int dialogHeight: Math.min(workAreaHeight - 2 * windowMargin,
                                                 Math.max(Design.appTitleBarHeight + contentHeight,
+                                                         noticeTotpDialog.visible ? noticeTotpDialog.implicitHeight + 2 * windowMargin : 0,
                                                          noticeSettingsDialog.visible ? noticeSettingsDialog.implicitHeight + 2 * windowMargin : 0))
     width: dialogWidth
     height: dialogHeight
@@ -78,6 +80,7 @@ Window {
         else {
             noticePasswordField.text = ""
             noticeSettingsDialog.close()
+            noticeTotpDialog.close()
         }
     }
 
@@ -309,6 +312,7 @@ Window {
         }
 
         AppleButton {
+            id: noticeSettingsButton
             objectName: "noticeSettingsButton"
             anchors.left: parent.left
             anchors.bottom: parent.bottom
@@ -317,6 +321,18 @@ Window {
             tone: "neutralStrong"
             enabled: !accountManagerWindow.hostWindow.backend.readOnlyAcceptance
             onClicked: noticeSettingsDialog.open()
+        }
+
+        AppleButton {
+            objectName: "noticeTotpButton"
+            anchors.left: noticeSettingsButton.right
+            anchors.leftMargin: 10
+            anchors.bottom: parent.bottom
+            implicitHeight: 34
+            text: "入口網動態碼"
+            tone: "neutralStrong"
+            enabled: noticeTotpDialog.allowed
+            onClicked: if (enabled) noticeTotpDialog.open()
         }
 
         AppleButton {
@@ -329,6 +345,199 @@ Window {
             tone: "neutralStrong"
             onClicked: accountManagerWindow.close()
         }
+    }
+
+    // A FileDialog retains the last selected URL even if an empty URL is assigned.
+    Loader {
+        id: noticeTotpPicker
+        objectName: "noticeTotpPicker"
+        active: false
+        sourceComponent: NativeDialogs.FileDialog {
+            objectName: "noticeTotpFileDialog"
+            title: "選取單一分隊通報帳號的 Google Authenticator 移轉 QR 圖片"
+            fileMode: NativeDialogs.FileDialog.OpenFile
+            nameFilters: ["QR 圖片 (*.png *.jpg *.jpeg)"]
+            onAccepted: {
+                noticeTotpSecretField.text = ""
+                if (noticeTotpDialog.visible && noticeTotpDialog.allowed)
+                    noticeTotpDialog.confirm("qr")
+                else
+                    noticeTotpPicker.active = false
+            }
+            onRejected: noticeTotpPicker.active = false
+        }
+    }
+
+    AppleDialog {
+        id: noticeTotpDialog
+        objectName: "noticeTotpDialog"
+        anchors.centerIn: parent
+        title: "入口網動態碼"
+        standardButtons: Dialog.Close
+        width: Math.min(540, accountManagerWindow.width - 32)
+        padding: 18
+        readonly property bool allowed: !accountManagerWindow.hostWindow.backend.readOnlyAcceptance
+                                        && accountManagerWindow.sessionController.noticeTotpAllowed
+        readonly property string sharedWarning: "僅限本機分隊通報帳號，換 Windows 使用者也能沿用，不同步到 NAS。能讀取本機共用密文的人也可能取得金鑰。"
+        property bool configured: false
+        property string pendingAction: ""
+        property string errorText: ""
+
+        function confirm(action) {
+            if (!allowed || !visible)
+                return
+            pendingAction = action
+            noticeTotpConfirmation.open()
+        }
+
+        function resetInput() {
+            noticeTotpSecretField.text = ""
+            noticeTotpPicker.active = false
+            pendingAction = ""
+        }
+
+        onOpened: {
+            if (!allowed) {
+                close()
+                return
+            }
+            errorText = ""
+            configured = accountManagerWindow.sessionController.hasNoticeTotp()
+        }
+        onAboutToHide: {
+            noticeTotpConfirmation.close()
+            resetInput()
+        }
+
+        ColumnLayout {
+            width: parent.width
+            spacing: 12
+
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    text: "分隊通報帳號（固定）"
+                    color: Design.text
+                    font.pixelSize: Design.sectionTitleSize
+                    font.weight: Font.DemiBold
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: noticeTotpDialog.configured ? "已設定" : "尚無可用設定"
+                    color: noticeTotpDialog.configured ? Design.successText : Design.secondaryText
+                    font.pixelSize: Design.labelSize
+                }
+                AppleButton {
+                    objectName: "noticeTotpDisableButton"
+                    enabled: noticeTotpDialog.allowed && noticeTotpDialog.configured
+                    text: "停用"
+                    tone: "danger"
+                    onClicked: {
+                        noticeTotpSecretField.text = ""
+                        noticeTotpDialog.confirm("disable")
+                    }
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                text: noticeTotpDialog.sharedWarning
+                wrapMode: Text.Wrap
+                color: Design.warningStrong
+                font.pixelSize: Design.labelSize
+            }
+            Label {
+                Layout.fillWidth: true
+                text: "只在官方入口網收取通報時填入動態碼，仍需本人確認送出。僅支援 TOTP（SHA1、6 位數、每 30 秒更新）。"
+                wrapMode: Text.Wrap
+                color: Design.secondaryText
+                font.pixelSize: Design.labelSize
+            }
+            PrimaryButton {
+                objectName: "noticeTotpImportButton"
+                Layout.fillWidth: true
+                text: "匯入通報 QR 圖片"
+                enabled: noticeTotpDialog.allowed
+                onClicked: {
+                    noticeTotpDialog.resetInput()
+                    noticeTotpPicker.active = true
+                    noticeTotpPicker.item.open()
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                text: "Google Authenticator 移轉時請只匯出分隊通報帳號，選取單張完整的 PNG 或 JPEG 圖片（上限 12 MB）。"
+                color: Design.secondaryText
+                wrapMode: Text.Wrap
+                font.pixelSize: Design.bodySize
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+                AppleTextField {
+                    id: noticeTotpSecretField
+                    objectName: "noticeTotpSecretField"
+                    Layout.fillWidth: true
+                    enabled: noticeTotpDialog.allowed
+                    echoMode: TextInput.Password
+                    passwordMaskDelay: 0
+                    inputMethodHints: Qt.ImhHiddenText | Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
+                    placeholderText: "或貼上獲授權的 Base32 設定金鑰"
+                }
+                AppleButton {
+                    objectName: "noticeTotpSaveButton"
+                    enabled: noticeTotpDialog.allowed && noticeTotpSecretField.length > 0
+                    text: noticeTotpDialog.configured ? "替換金鑰" : "儲存金鑰"
+                    tone: "neutralStrong"
+                    onClicked: noticeTotpDialog.confirm("save")
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: text.length > 0
+                text: noticeTotpDialog.errorText
+                wrapMode: Text.Wrap
+                color: Design.warningStrong
+                font.pixelSize: Design.labelSize
+            }
+        }
+    }
+
+    AppleDialog {
+        id: noticeTotpConfirmation
+        objectName: "noticeTotpConfirmation"
+        anchors.centerIn: parent
+        width: Math.min(440, accountManagerWindow.width - 48)
+        readonly property bool disabling: noticeTotpDialog.pendingAction === "disable"
+        title: disabling ? "停用分隊通報動態碼" : "確認儲存分隊通報金鑰"
+        standardButtons: Dialog.Yes | Dialog.No
+        acceptTone: disabling ? "dangerFilled" : "primary"
+        acceptText: disabling ? "確認停用" : noticeTotpDialog.configured ? "確認替換" : "確認儲存"
+        Label {
+            width: parent.width
+            wrapMode: Text.Wrap
+            color: Design.text
+            font.pixelSize: Design.labelSize
+            text: noticeTotpConfirmation.disabling
+                  ? "停用後，本機所有 Windows 使用者都需手動輸入分隊通報動態碼。"
+                  : "請確認已取得分隊授權。儲存將替換本機原有金鑰。\n" + noticeTotpDialog.sharedWarning
+        }
+        onAccepted: {
+            const action = noticeTotpDialog.pendingAction
+            const session = accountManagerWindow.sessionController
+            if (noticeTotpDialog.visible && noticeTotpDialog.allowed && action) {
+                const ok = action === "qr" ? noticeTotpPicker.item && session.importNoticeTotpQr(noticeTotpPicker.item.selectedFile)
+                         : action === "save" ? session.saveNoticeTotp(noticeTotpSecretField.text)
+                         : action === "disable" && session.disableNoticeTotp()
+                if (ok)
+                    noticeTotpDialog.configured = action !== "disable"
+                noticeTotpDialog.errorText = ok ? ""
+                    : action === "qr" ? "匯入失敗。請確認只匯出分隊單一通報帳號，圖片清晰、完整且未分割。"
+                    : action === "save" ? "儲存失敗。請確認輸入的是 Base32 設定金鑰，並檢查本機寫入權限。"
+                    : "停用失敗。請檢查本機寫入權限。"
+            }
+            noticeTotpDialog.resetInput()
+        }
+        onRejected: noticeTotpDialog.resetInput()
     }
 
     AppleDialog {

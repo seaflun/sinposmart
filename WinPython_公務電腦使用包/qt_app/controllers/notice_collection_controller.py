@@ -6,11 +6,14 @@ import json
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Event
+from time import monotonic
 from typing import Callable
 from uuid import uuid4
 
-from PySide6.QtCore import QLockFile, QObject, Property, QThread, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QLockFile, QObject, Property, Qt, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import QMessageBox
 
 from app_core.notice_collection_service import (
     FIXED_NOTICE_ACCOUNT,
@@ -25,11 +28,13 @@ from app_core.notice_collection_service import (
     next_check_at,
     notice_responsibility_key,
 )
-from app_core.login_verifier import OA_LOGIN_FAILURE_MESSAGES
+from app_core.login_verifier import OA_LOGIN_FAILURE_MESSAGES, notice_otp_confirmation
 from app_core.schedule_repository import business_roc_date
+from qt_app.controllers.alarm_controller import is_active_windows_console
 
 
 _SPREADSHEET_CHECK_TIMEOUT_MESSAGE = "試算表既有通報比對逾時，尚未確認本批是否已入表。"
+_NOTICE_OTP_TIMEOUT_SECONDS = 45
 
 
 def _verification_failure_message(code: str) -> str:
@@ -46,6 +51,8 @@ class _NoticeCollectionJob(QThread):
     collected = Signal(object)
     verified = Signal()
     failed = Signal(str, str)
+    otpRequested = Signal()
+    otpDismissed = Signal()
 
     def __init__(self, service, password: str, received_at: datetime, parent=None, *,
                  verify_only=False, responsibility=None, signing_backfill=None):
@@ -58,8 +65,81 @@ class _NoticeCollectionJob(QThread):
         self._responsibility = copy.deepcopy(responsibility)
         self._signing_backfill = copy.deepcopy(signing_backfill)
         self.poll_outcome: tuple[str, object] | None = None
+        self._otp_box: QMessageBox | None = None
+        self._otp_answer = Event()
+        self._otp_confirmed = False
+        self.otpRequested.connect(self._show_notice_otp, Qt.ConnectionType.QueuedConnection)
+        self.otpDismissed.connect(self.cancel_notice_otp, Qt.ConnectionType.QueuedConnection)
 
     def run(self) -> None:
+        with notice_otp_confirmation(self._confirm_notice_otp,
+                                     lambda: not self.isInterruptionRequested() and is_active_windows_console()):
+            self._run_notice()
+
+    def _confirm_notice_otp(self) -> bool:
+        if self._otp_answer.is_set() or QThread.currentThread() is not self:
+            return False
+        prompt_sent = False
+        deadline = monotonic() + _NOTICE_OTP_TIMEOUT_SECONDS
+        try:
+            while not self.isInterruptionRequested() and is_active_windows_console():
+                protection = self._service.login_protection(self._received_at)
+                remaining = deadline - monotonic()
+                if protection.get("code") == "oa_access_paused" or remaining <= 0:
+                    return False
+                if self._otp_answer.is_set():
+                    return self._otp_confirmed and not self.isInterruptionRequested()
+                if not prompt_sent:
+                    prompt_sent = True
+                    self.otpRequested.emit()
+                self._otp_answer.wait(min(0.25, remaining))
+            return False
+        except Exception:
+            return False
+        finally:
+            self._otp_answer.set()
+            self.otpDismissed.emit()
+
+    @Slot()
+    def _show_notice_otp(self) -> None:
+        if self._otp_answer.is_set() or self.isInterruptionRequested():
+            return
+        try:
+            if not is_active_windows_console():
+                self._otp_answer.set()
+                return
+            box = self._otp_box = QMessageBox()
+            box.setOption(QMessageBox.Option.DontUseNativeDialog, True)
+            box.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
+            box.setWindowTitle("分隊通報登入確認")
+            box.setText("分隊通報需要重新登入，是否以此公務機已設定的動態碼填入並送出一次？")
+            box.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+            box.button(QMessageBox.StandardButton.Ok).setText("確認送出一次")
+            box.button(QMessageBox.StandardButton.Cancel).setText("取消")
+            box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+            box.setEscapeButton(QMessageBox.StandardButton.Cancel)
+            box.finished.connect(self._notice_otp_finished)
+            box.setModal(False)
+            box.show()
+        except Exception:
+            self.cancel_notice_otp()
+
+    @Slot(int)
+    def _notice_otp_finished(self, result: int) -> None:
+        box, self._otp_box = self._otp_box, None
+        if box is not None:
+            self._otp_confirmed = (result == QMessageBox.StandardButton.Ok
+                                   and box.clickedButton() == box.button(QMessageBox.StandardButton.Ok))
+            self._otp_answer.set()
+            box.deleteLater()
+
+    @Slot()
+    def cancel_notice_otp(self) -> None:
+        self._otp_answer.set()
+        if self._otp_box is not None:
+            self._otp_box.reject()
+
+    def _run_notice(self) -> None:
         try:
             if self.verify_only:
                 self._service.verify_login(self._password, cancel=self.isInterruptionRequested)
@@ -754,6 +834,7 @@ class NoticeCollectionController(QObject):
         self._refresh_status()
         if self._job is not None:
             self._job.requestInterruption()
+            self._job.cancel_notice_otp()
         self.stateChanged.emit()
 
     def prepare_update_shutdown(self) -> str:

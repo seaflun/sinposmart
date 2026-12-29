@@ -21,6 +21,100 @@ MEMBER = {"member_id": "m1", "name": "測試義消", "title": "隊員", "unit": 
 
 
 class OALoginTests(unittest.TestCase):
+    def test_notice_otp_requires_operator_and_matching_first_page(self):
+        from app_core.login_verifier import (
+            OAAccessStopped, notice_otp_confirmation, run_oa_login,
+        )
+        from app_core.notice_collection_service import FIXED_NOTICE_ACCOUNT
+
+        for scenario in ("normal", "declined", "missing", "other", "paused", "changed", "unconfirmed",
+                         "switched", "changed_after_approval", "no_context", "unguarded"):
+            with self.subTest(scenario=scenario):
+                driver, fields, wait = self.make_login()
+                fields["ga_2fa_pincode"] = Mock()
+                account = "different-user" if scenario == "other" else FIXED_NOTICE_ACCOUNT
+                attempted = Mock()
+                approve = Mock(return_value=scenario != "declined")
+                recognizer = Mock()
+                recognizer.classification.return_value = "abcd"
+                driver.execute_script.side_effect = lambda script, *_: (
+                    ("clear" if fields["loginBtn"].click.called else "oa_totp") if "sinposmart-mfa" in script
+                    else not (scenario == "changed" or (scenario == "changed_after_approval" and approve.called))
+                    if "sinposmart-notice-form" in script else True)
+                if scenario == "unconfirmed":
+                    fields["loginBtn"].click.side_effect = RuntimeError("synthetic")
+                from contextlib import nullcontext
+                authorization = notice_otp_confirmation(approve, lambda: scenario != "switched" or not approve.called)
+                with patch("selenium.webdriver.support.ui.WebDriverWait", wait), \
+                        patch("app_core.login_verifier._notice_otp_key",
+                              return_value=None if scenario == "missing" else b"12345678901234567890") as key, \
+                        patch("app_core.login_verifier.oa_access_paused",
+                              side_effect=lambda: scenario == "paused" and approve.called), \
+                        patch("app_core.login_verifier.time.time", return_value=1111111100), \
+                        (nullcontext() if scenario == "no_context" else authorization):
+                    def login():
+                        run_oa_login(driver, account, "synthetic-password", recognizer,
+                                     submit_limit=None if scenario == "unguarded" else 1, before_submit=attempted)
+                    if scenario == "normal":
+                        login()
+                    else:
+                        with self.assertRaises(OAAccessStopped):
+                            login()
+                sent = scenario in ("normal", "unconfirmed")
+                self.assertEqual(driver.get.call_count, 1)
+                self.assertEqual(fields["loginBtn"].click.call_count, int(sent))
+                self.assertEqual(attempted.call_count, int(sent))
+                if sent:
+                    fields["ga_2fa_pincode"].send_keys.assert_called_once_with("081804")
+                    fields["verify_code"].send_keys.assert_called_once_with("abcd")
+                else:
+                    fields["ga_2fa_pincode"].send_keys.assert_not_called()
+                if scenario in ("other", "no_context", "unguarded"):
+                    key.assert_not_called()
+                if scenario in ("other", "no_context", "unguarded", "changed", "missing"):
+                    approve.assert_not_called()
+
+    def test_notice_otp_form_validates_origin_account_and_target_without_reading_otp(self):
+        import shutil
+        import subprocess
+        from app_core.login_verifier import _NOTICE_FORM_SCRIPT
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node.js not installed")
+        script = """
+        const probe = new Function(process.argv[1]);
+        global.window = global; global.top = global;
+        global.location = new URL("https://oa.tyfd.gov.tw/login.php");
+        global.getComputedStyle = el => ({visibility: "visible"});
+        const form = {action: "/login.php"};
+        const fields = {};
+        for (const id of ["login_name","password","ga_2fa_pincode","verify_code","loginBtn"]) {
+            fields[id] = {form, getClientRects: () => [1], tagName:"INPUT", type:"text",
+                get value() { if (id !== "login_name") throw Error("private"); return "unit"; }};
+        }
+        fields.password.type = "password";
+        global.document = {getElementById:id => fields[id], querySelectorAll:() => [1]};
+        const results = [probe("unit"), probe("other")];
+        fields.ga_2fa_pincode.disabled = true; results.push(probe("unit"));
+        fields.ga_2fa_pincode.disabled = false; form.action = "https://invalid.test/";
+        results.push(probe("unit")); form.action = "/login.php";
+        fields.loginBtn.formAction = "https://invalid.test/"; results.push(probe("unit"));
+        fields.loginBtn.formAction = ""; global.top = {}; results.push(probe("unit"));
+        global.top = global; location.pathname = "/other.php"; results.push(probe("unit"));
+        console.log(JSON.stringify(results));
+        """
+        result = subprocess.run([node, "-e", script, _NOTICE_FORM_SCRIPT],
+                                text=True, capture_output=True, timeout=10, check=True)
+        self.assertEqual(json.loads(result.stdout), [True] + [False] * 6)
+
+    def test_totp_matches_rfc6238_and_keeps_leading_zeroes(self):
+        from app_core.login_verifier import _notice_totp
+
+        key = b"12345678901234567890"
+        for instant, expected in ((59, "287082"), (1111111109, "081804"), (1111111111, "050471"),
+                                  (1234567890, "005924"), (2000000000, "279037")):
+            self.assertEqual(_notice_totp(key, instant), expected)
+
     def test_second_factor_page_signals_do_not_read_or_return_codes(self):
         import shutil
         import subprocess
@@ -44,6 +138,13 @@ class OALoginTests(unittest.TestCase):
         console.log(JSON.stringify(states));
         """
         cases = [
+            ("一般登入 帳號 密碼 動態碼 驗證碼 記憶帳號 登入", [
+                {"id": "login_name"}, {"id": "password", "type": "password"},
+                {"id": "ga_2fa_pincode"}, {"id": "verify_code"}], True, "oa_totp"),
+            ("動態碼", [{"id": "ga_2fa_pincode"}], False, "challenge"),
+            ("一般登入 帳號 密碼 驗證碼", [
+                {"type": "password"}, {"id": "ga_2fa_pincode", "hidden": True},
+                {"id": "verify_code"}], True, "login"),
             ("請輸入圖形驗證碼", [{"id": "verify_code", "autocomplete": "one-time-code"},
                             {"type": "password"}], True, "login"),
             ("明日啟用二階段認證，請確認公告。", [], False, "clear"),
@@ -931,6 +1032,7 @@ class AttendanceTests(unittest.TestCase):
         self.assertTrue(_token_matches("測試義消 退勤 退勤", "退勤"))
         self.assertFalse(_token_matches("測試義消 服勤 到勤", "退勤"))
 
+    @patch("qt_app.controllers.civilpower_controller.CIVILPOWER_GUI_PAUSED", False)
     def test_controller_runs_in_background_and_rejects_double_submit(self):
         from PySide6.QtWidgets import QApplication
         from PySide6.QtTest import QTest
@@ -954,6 +1056,7 @@ class AttendanceTests(unittest.TestCase):
         self.assertIn("已儲存", controller.statusText)
         controller.shutdown()
 
+    @patch("qt_app.controllers.civilpower_controller.CIVILPOWER_GUI_PAUSED", False)
     def test_controller_freezes_actor_and_rejects_changed_confirmation(self):
         from PySide6.QtWidgets import QApplication
         from app_core.session import LoginSession, SessionState
@@ -978,6 +1081,7 @@ class AttendanceTests(unittest.TestCase):
         self.assertEqual(request.user_id, "duty2")
         self.assertEqual(request.action, "退勤")
 
+    @patch("qt_app.controllers.civilpower_controller.CIVILPOWER_GUI_PAUSED", False)
     def test_controller_keeps_safe_failure_code_and_frozen_run_context(self):
         from PySide6.QtTest import QTest
         from app_core.session import LoginSession, SessionState
@@ -1071,6 +1175,7 @@ class AttendanceTests(unittest.TestCase):
                 controller.shutdown()
                 engine.deleteLater()
 
+    @patch("qt_app.controllers.civilpower_controller.CIVILPOWER_GUI_PAUSED", False)
     def test_native_cards_and_attendance_panel_render_at_existing_width(self):
         from PySide6.QtWidgets import QApplication
         from PySide6.QtCore import QPointF, Qt

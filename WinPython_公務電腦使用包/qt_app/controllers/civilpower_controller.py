@@ -6,6 +6,9 @@ from PySide6.QtCore import QObject, Property, QThread, Signal, Slot
 from app_core.civilpower_service import AttendanceRequest, CivilpowerError
 
 
+CIVILPOWER_GUI_PAUSED = True
+
+
 class _CivilpowerJob(QThread):
     progress = Signal(str)
     result = Signal(object)
@@ -63,6 +66,10 @@ class CivilpowerController(QObject):
         self.run_actor = {}
         self.run_context = {}
 
+    @Property(bool, constant=True)
+    def isPaused(self):
+        return CIVILPOWER_GUI_PAUSED
+
     @Property(bool, notify=stateChanged)
     def isRunning(self):
         return self._job is not None
@@ -77,7 +84,7 @@ class CivilpowerController(QObject):
 
     @Property(str, notify=stateChanged)
     def statusText(self):
-        return self._status
+        return "民力系統暫停使用。" if self.isPaused else self._status
 
     @Property(str, notify=stateChanged)
     def failureStage(self):
@@ -105,7 +112,7 @@ class CivilpowerController(QObject):
 
     @Slot()
     def loadDefaults(self):
-        if self.isRunning or self._closing:
+        if self.isPaused or self.isRunning or self._closing:
             return
         now = datetime.now()
         self._date, self._time = now.strftime("%Y-%m-%d"), now.strftime("%H:%M")
@@ -116,14 +123,14 @@ class CivilpowerController(QObject):
 
     @Slot()
     def refreshRoster(self):
-        if self.isRunning or self._closing or self._read_only:
+        if self.isPaused or self.isRunning or self._closing or self._read_only:
             return
         self._status = "讀取救護台名冊與常用人員…"
         self._start_job(None)
 
     @Slot(str, str, str, str)
     def prepareRun(self, date_text, time_text, member_id, action):
-        if self.isRunning or self._closing or self._read_only:
+        if self.isPaused or self.isRunning or self._closing or self._read_only:
             return
         self._pending = None
         self._summary = ""
@@ -150,6 +157,9 @@ class CivilpowerController(QObject):
 
     @Slot()
     def confirmRun(self):
+        if self.isPaused:
+            self.cancelPendingRun()
+            return
         if self._read_only or self._closing or self.isRunning or self._pending is None:
             return
         session = self._session_state.session

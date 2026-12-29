@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import ctypes
 import re
+from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QObject, Property, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, Property, QThread, QTimer, QUrl, Signal, Slot
 
 from app_core.credential_repository import (
     CredentialRepository,
@@ -137,6 +138,52 @@ class SessionController(QObject):
             if user_id and str(account.get("user_id", "") or "").strip() == user_id
         ]
         return dict(matches[0]) if len(matches) == 1 else None
+
+    @Property(bool, constant=True)
+    def noticeTotpAllowed(self) -> bool:
+        return not (self._read_only_acceptance or self._offline_fixture_acceptance)
+
+    @Slot(result=bool)
+    def hasNoticeTotp(self) -> bool:
+        if not self.noticeTotpAllowed or self._shutdown_admission:
+            return False
+        from app_core.credential_repository import load_oa_totp_secret
+        from app_core.notice_collection_service import FIXED_NOTICE_ACCOUNT
+
+        return bool(load_oa_totp_secret(FIXED_NOTICE_ACCOUNT))
+
+    @Slot(str, result=bool)
+    def saveNoticeTotp(self, secret: str) -> bool:
+        if not self.noticeTotpAllowed or self._shutdown_admission or not secret.strip():
+            return False
+        from app_core.credential_repository import save_oa_totp_secret
+        from app_core.notice_collection_service import FIXED_NOTICE_ACCOUNT
+
+        return save_oa_totp_secret(FIXED_NOTICE_ACCOUNT, secret)
+
+    @Slot(result=bool)
+    def disableNoticeTotp(self) -> bool:
+        if not self.noticeTotpAllowed or self._shutdown_admission:
+            return False
+        from app_core.credential_repository import disable_oa_totp_secret
+        from app_core.notice_collection_service import FIXED_NOTICE_ACCOUNT
+
+        return disable_oa_totp_secret(FIXED_NOTICE_ACCOUNT)
+
+    @Slot(QUrl, result=bool)
+    def importNoticeTotpQr(self, image: QUrl) -> bool:
+        if not self.noticeTotpAllowed or self._shutdown_admission or not image.isLocalFile() or image.host():
+            return False
+        try:
+            from app_core.credential_repository import import_notice_totp_qr
+
+            path = Path(image.toLocalFile())
+            if not path.is_absolute() or path.drive.startswith("\\\\"):
+                return False
+            return import_notice_totp_qr(path)
+        except Exception:
+            # Keep file names and decoder errors out of Qt diagnostics.
+            return False
 
     @Property(str, notify=noticeSettingsChanged)
     def noticeSettingsStatus(self) -> str:

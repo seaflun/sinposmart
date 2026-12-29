@@ -1055,6 +1055,8 @@ class AppController(QObject):
 
         if self._worker_admissions_closed or self._update_shutdown_started:
             return "程式正在關閉"
+        if getattr(self._operational_sync_service, "notice_oa_ready", True) is False:
+            return "NAS 入口網開關同步"
         if self._automatic_prepare_workers:
             return "勤務表資料正在讀取"
         if (self._logout_pending or self._background_manual_workers

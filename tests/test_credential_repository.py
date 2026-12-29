@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import base64
+import importlib.util
 import json
 import os
 import shutil
@@ -10,6 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import quote
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +32,163 @@ class FakeDpapi:
         if not data.startswith(prefix):
             raise ValueError("invalid protected payload")
         return None, data[len(prefix) :][::-1]
+
+
+@unittest.skipUnless(os.name == "nt", "Windows DPAPI")
+class OaTotpRepositoryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        from app_core import credential_repository as store, notice_collection_service
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.shared = self.root / "shared"
+        self.shared.mkdir()
+        self.enterContext(patch.dict(os.environ, {
+            "LOCALAPPDATA": str(self.root), "SINPOSMART_SHARED_CREDENTIALS_DIR": str(self.shared),
+        }))
+        self.guard = self.enterContext(patch.object(store, "_validate_shared_storage"))
+        self.raw = os.urandom(20)
+        self.key = base64.b32encode(self.raw).decode("ascii")
+        self.account = "tyfd00000"
+        self.enterContext(patch.object(notice_collection_service, "FIXED_NOTICE_ACCOUNT", self.account))
+
+    def test_machine_dpapi_and_guarded_shared_storage_for_fixed_notice_account_only(self):
+        import win32crypt
+        from app_core import credential_repository as store
+
+        formatted = " ".join(self.key[i:i + 4].lower() for i in range(0, len(self.key), 4))
+        with patch.object(win32crypt, "CryptProtectData", wraps=win32crypt.CryptProtectData) as protect:
+            self.assertTrue(store.save_oa_totp_secret(self.account.upper(), formatted))
+            self.assertEqual(protect.call_args.args[-1] & 4, 4)
+            self.assertTrue(protect.call_args.args[2])
+        files = [path for path in self.root.rglob("*") if path.is_file()]
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].parent, self.shared)
+        self.guard.assert_any_call(self.shared, files[0])
+        self.assertNotIn(self.account, files[0].name.lower())
+        self.assertNotIn(self.raw, files[0].read_bytes())
+        self.assertNotIn(self.key.encode(), files[0].read_bytes())
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(self.root / "next-profile")}):
+            self.assertEqual(store.load_oa_totp_secret(self.account), self.raw)
+
+    def test_wrong_account_and_corruption_are_rejected_and_disable_writes_a_tombstone(self):
+        from app_core import credential_repository as store
+
+        other = "tyfd00001"
+        self.assertIsNone(store.load_oa_totp_secret(self.account))
+        self.assertTrue(store.save_oa_totp_secret(self.account, self.key))
+        first = next(path for path in self.root.rglob("*") if path.is_file())
+        self.assertIsNone(store.load_oa_totp_secret(other))
+        self.assertFalse(store.save_oa_totp_secret(other, self.key))
+        self.assertFalse(store.disable_oa_totp_secret(other))
+        original = first.read_bytes()
+        for damaged in (original[:-1], original + b"x", b"x" * 4097):
+            first.write_bytes(damaged)
+            self.assertIsNone(store.load_oa_totp_secret(self.account))
+        first.write_bytes(original)
+        self.assertTrue(store.disable_oa_totp_secret(self.account))
+        self.assertEqual(first.read_bytes(), b"")
+        self.assertIsNone(store.load_oa_totp_secret(self.account))
+        self.assertTrue(store.disable_oa_totp_secret(self.account))
+
+    def test_invalid_inputs_and_failed_writes_preserve_the_last_good_key(self):
+        from app_core import credential_repository as store
+
+        raw = os.urandom(16)
+        padded = base64.b32encode(raw).decode("ascii")
+        for text in (padded, padded.rstrip("=")):
+            self.assertTrue(store.save_oa_totp_secret(self.account, text))
+            self.assertEqual(store.load_oa_totp_secret(self.account), raw)
+        for text in ("", "123456", "A" * 8, "A" * 112, self.key + "=", self.key + "\n",
+                     "otpauth://totp/test", "0" + self.key[1:], padded[:-1], "Ａ" * 16, None):
+            self.assertFalse(store.save_oa_totp_secret(self.account, text))
+        for account in ("", "../other", "test", "tyfd", "tyfd00/1", "tyfd１２", None):
+            self.assertFalse(store.save_oa_totp_secret(account, self.key))
+            self.assertIsNone(store.load_oa_totp_secret(account))
+            self.assertFalse(store.disable_oa_totp_secret(account))
+        with patch.object(Path, "replace", side_effect=PermissionError):
+            self.assertFalse(store.save_oa_totp_secret(self.account, self.key))
+            self.assertFalse(store.disable_oa_totp_secret(self.account))
+        self.assertEqual(store.load_oa_totp_secret(self.account), raw)
+
+    def test_no_fallback_for_missing_dpapi_denied_acl_or_remote_storage(self):
+        import win32crypt
+        from app_core import credential_repository as store
+
+        self.assertTrue(store.save_oa_totp_secret(self.account, self.key))
+        with patch.object(win32crypt, "CryptUnprotectData", side_effect=PermissionError(self.key)):
+            self.assertIsNone(store.load_oa_totp_secret(self.account))
+        for blocked in (patch.dict(sys.modules, {"win32crypt": None}),
+                        patch.dict(os.environ, {"SINPOSMART_SHARED_CREDENTIALS_DIR": r"\\example.invalid\share"}),
+                        patch.object(store, "_validate_shared_storage", side_effect=PermissionError)):
+            with blocked:
+                self.assertFalse(store.save_oa_totp_secret(self.account, self.key))
+                self.assertIsNone(store.load_oa_totp_secret(self.account))
+        self.assertEqual(store.load_oa_totp_secret(self.account), self.raw)
+
+    def _fixture_uri(self, *, name=None, options=b"\x20\x01\x28\x01\x30\x02", copies=1,
+                     batch=b"\x10\x01\x18\x01\x20\x00", extra=b""):
+        label = (name or self.account).encode()
+        record = b"\x0a" + bytes([len(self.raw)]) + self.raw + b"\x12" + bytes([len(label)]) + label + options
+        payload = (b"\x0a" + bytes([len(record)]) + record) * copies + batch + extra
+        return "otpauth-migration://offline?data=" + quote(base64.b64encode(payload), safe="")
+
+    @unittest.skipUnless(importlib.util.find_spec("cv2"), "OpenCV unavailable")
+    def test_single_notice_transfer_from_a_local_photo(self):
+        import cv2
+        from PIL import Image
+        from app_core import credential_repository as store, notice_collection_service
+
+        qr = cv2.QRCodeEncoder_create().encode(self._fixture_uri())
+        square = Image.fromarray(qr).resize((700, 700), Image.Resampling.NEAREST)
+        photo = Image.new("L", (1200, 2100), 255)
+        photo.paste(square, (250, 700))
+        path = self.root / "測試照片.jpg"
+        photo.save(path)
+        with patch.object(notice_collection_service, "FIXED_NOTICE_ACCOUNT", self.account):
+            self.assertTrue(store.import_notice_totp_qr(path))
+        self.assertEqual(store.load_oa_totp_secret(self.account), self.raw)
+
+    @unittest.skipUnless(importlib.util.find_spec("cv2"), "OpenCV unavailable")
+    def test_reject_multiple_codes_or_disallowed_images_before_writing(self):
+        import cv2
+        from PIL import Image
+        from app_core import credential_repository as store
+
+        photo = Image.new("L", (1600, 800), 255)
+        for offset in (50, 850):
+            qr = cv2.QRCodeEncoder_create().encode(self._fixture_uri())
+            photo.paste(Image.fromarray(qr).resize((700, 700), Image.Resampling.NEAREST), (offset, 50))
+        path = self.root / "pair.png"
+        photo.save(path)
+        self.assertFalse(store.import_notice_totp_qr(path))
+        self.assertFalse(store.import_notice_totp_qr(Path(r"\\example.invalid\share\image.png")))
+        with patch.dict(sys.modules, {"cv2": None}):
+            self.assertFalse(store.import_notice_totp_qr(path))
+        with path.open("wb") as output:
+            output.truncate(12 * 1024 * 1024 + 1)
+        self.assertFalse(store.import_notice_totp_qr(path))
+        self.assertFalse(list(self.shared.iterdir()))
+
+    def test_transfer_rejects_wrong_account_batch_or_unsupported_parameters(self):
+        from app_core import credential_repository as store, notice_collection_service
+
+        invalid = (
+            self._fixture_uri(name="tyfd00001"), self._fixture_uri(name=self.account + "1"),
+            self._fixture_uri(copies=2), self._fixture_uri(batch=b"\x10\x01\x18\x02"),
+            self._fixture_uri(batch=b"\x10\x01\x18\x01\x20\x01"),
+            self._fixture_uri(options=b"\x20\x02\x28\x01\x30\x02"),
+            self._fixture_uri(options=b"\x20\x01\x28\x02\x30\x02"),
+            self._fixture_uri(options=b"\x20\x01\x28\x01\x30\x01"),
+            self._fixture_uri(extra=b"\x18\x01"), self._fixture_uri(extra=b"\x80" * 11),
+            self._fixture_uri() + "&data=1", "otpauth://totp/test", "https://example.invalid",
+        )
+        with patch.object(notice_collection_service, "FIXED_NOTICE_ACCOUNT", self.account):
+            for uri in invalid:
+                with patch.object(store, "_read_notice_qr", return_value=uri):
+                    self.assertFalse(store.import_notice_totp_qr(self.root / "test.png"))
+        self.assertIsNone(store.load_oa_totp_secret(self.account))
 
 
 class CredentialRepositoryTests(unittest.TestCase):
@@ -90,6 +250,18 @@ class CredentialRepositoryTests(unittest.TestCase):
             self.assertNotIn(account["password"], duty_file.read_text(encoding="utf-8"))
             reopened = SharedCredentialRepository(duty_file, "SinpoSmart", win32crypt)
             self.assertEqual(reopened.load().accounts[0]["password"], account["password"])
+            from app_core import credential_repository as store, notice_collection_service
+
+            original_duty_file = duty_file.read_bytes()
+            raw = os.urandom(20)
+            with patch.dict(os.environ, {"SINPOSMART_SHARED_CREDENTIALS_DIR": str(data)}), patch.object(
+                notice_collection_service, "FIXED_NOTICE_ACCOUNT", "tyfd00000",
+            ):
+                self.assertTrue(store.save_oa_totp_secret("tyfd00000", base64.b32encode(raw).decode("ascii")))
+                self.assertEqual(store.load_oa_totp_secret("tyfd00000"), raw)
+                self.assertTrue(store.disable_oa_totp_secret("tyfd00000"))
+                self.assertIsNone(store.load_oa_totp_secret("tyfd00000"))
+                self.assertEqual(duty_file.read_bytes(), original_duty_file)
             configured_again = subprocess.run(command, capture_output=True, timeout=20)
             self.assertEqual(configured_again.returncode, 0, configured_again.stderr.decode(errors="replace"))
 

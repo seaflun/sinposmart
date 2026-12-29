@@ -278,6 +278,7 @@ class OperationalSyncService:
         self._last_board_hash = ""
         self._board_inflight_hashes: set[str] = set()
         self._heartbeat_lock = threading.Lock()
+        self._notice_oa_ready = threading.Event()
         self._heartbeat_server_id = ""
         self._heartbeat_endpoint = self._heartbeat_base_url()
         self._heartbeat_token = os.environ.get("SINPOSMART_CREDENTIAL_SYNC_TOKEN", "").strip()
@@ -297,6 +298,11 @@ class OperationalSyncService:
     @property
     def heartbeat_enabled(self) -> bool:
         return bool(self._heartbeat_endpoint and self._heartbeat_token)
+
+    @property
+    def notice_oa_ready(self) -> bool:
+        """A cached resume cannot confirm the current NAS policy after startup."""
+        return not self.heartbeat_enabled or self._notice_oa_ready.is_set()
 
     def overtime_request(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         if not self.heartbeat_enabled:
@@ -423,7 +429,7 @@ class OperationalSyncService:
                 outgoing = {**payload, "route": {"name": "configured", "identity_status": "verified",
                                                 "instance_id": self._heartbeat_server_id}}
                 if payload["component"] == "gui":
-                    from app_core.login_verifier import apply_oa_access, load_oa_access
+                    from app_core.login_verifier import apply_oa_access, load_oa_access, valid_oa_access
 
                     try:
                         applied = load_oa_access(self.package_root)
@@ -436,8 +442,18 @@ class OperationalSyncService:
                         or type(response.get("accepted")) is not bool
                         or not isinstance(response.get("received_at"), str)):
                     raise ValueError("心跳伺服器身分或確認不符。")
-                if payload["component"] == "gui" and response["accepted"] and response.get("oa_access") != applied:
-                    apply_oa_access(self.package_root, response.get("oa_access"))
+                if payload["component"] == "gui" and response["accepted"]:
+                    policy = response.get("oa_access")
+                    if "oa_access" not in response:
+                        # No command for this station. Never erase a locally saved pause.
+                        self._notice_oa_ready.set()
+                    elif not valid_oa_access(policy):
+                        self._notice_oa_ready.clear()
+                    else:
+                        if policy != applied:
+                            self._notice_oa_ready.clear()
+                            apply_oa_access(self.package_root, policy)
+                        self._notice_oa_ready.set()
             if payload["component"] == "gui":
                 from app_core import site_observation
                 site_observation.background_tick(

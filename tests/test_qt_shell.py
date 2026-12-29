@@ -10758,6 +10758,159 @@ class RescueVideoServiceTests(unittest.TestCase):
 
 
 class SessionControllerTests(unittest.TestCase):
+    def _oa_settings_controller(self, **options):
+        from qt_app.controllers.session_controller import SessionController
+
+        repository = Mock()
+        repository.load.return_value = SimpleNamespace(
+            accounts=[], last_selected="", can_persist=True, needs_rewrite=False, invalid_file=False,
+        )
+        controller = SessionController(repository=repository, verifier=Mock(), credential_sync_service=Mock(), **options)
+        self.addCleanup(controller.shutdown)
+        return controller
+
+    def test_notice_totp_settings_are_local_fixed_account_only_and_never_return_the_secret(self):
+        from PySide6.QtCore import QUrl
+        from app_core.notice_collection_service import FIXED_NOTICE_ACCOUNT
+
+        controller = self._oa_settings_controller()
+        verify_notice = Mock()
+        controller.noticePasswordSaved.connect(verify_notice)
+        with (
+            patch("app_core.credential_repository.load_oa_totp_secret", return_value=b"fixture") as load,
+            patch("app_core.credential_repository.save_oa_totp_secret", return_value=True) as save,
+            patch("app_core.credential_repository.disable_oa_totp_secret", return_value=True) as disable,
+            patch("app_core.credential_repository.import_notice_totp_qr", return_value=True) as decode,
+            patch.object(controller, "_start_credential_sync") as sync,
+        ):
+            self.assertIs(controller.hasNoticeTotp(), True)
+            load.assert_called_once_with(FIXED_NOTICE_ACCOUNT)
+            self.assertFalse(controller.saveNoticeTotp("  "))
+            self.assertIs(controller.saveNoticeTotp("fixture-key"), True)
+            save.assert_called_once_with(FIXED_NOTICE_ACCOUNT, "fixture-key")
+            self.assertIs(controller.disableNoticeTotp(), True)
+            disable.assert_called_once_with(FIXED_NOTICE_ACCOUNT)
+            image = PROJECT_ROOT / "fixture.png"
+            self.assertFalse(controller.importNoticeTotpQr(QUrl("https://invalid.example/qr.png")))
+            self.assertFalse(controller.importNoticeTotpQr(QUrl("file://invalid.example/share/qr.png")))
+            self.assertIs(controller.importNoticeTotpQr(QUrl.fromLocalFile(str(image))), True)
+            decode.assert_called_once_with(image)
+            decode.side_effect = ValueError("fixture-private")
+            self.assertIs(controller.importNoticeTotpQr(QUrl.fromLocalFile(str(image))), False)
+            verify_notice.assert_not_called()
+            sync.assert_not_called()
+            controller._verifier.verify.assert_not_called()
+            controller._repository.save.assert_not_called()
+            self.assertFalse(controller.hasRunningWorkers)
+
+    def test_notice_totp_settings_reject_unavailable_sessions_before_storage(self):
+        from PySide6.QtCore import QUrl
+
+        with (
+            patch("app_core.credential_repository.load_oa_totp_secret") as load,
+            patch("app_core.credential_repository.save_oa_totp_secret") as save,
+            patch("app_core.credential_repository.disable_oa_totp_secret") as disable,
+            patch("app_core.credential_repository.import_notice_totp_qr") as decode,
+        ):
+            closing = self._oa_settings_controller()
+            closing.prepare_shutdown_admission()
+            for controller in (
+                self._oa_settings_controller(read_only_acceptance=True),
+                self._oa_settings_controller(offline_fixture_acceptance=True),
+                closing,
+            ):
+                self.assertFalse(controller.hasNoticeTotp())
+                self.assertFalse(controller.saveNoticeTotp("fixture-key"))
+                self.assertFalse(controller.disableNoticeTotp())
+                self.assertFalse(controller.importNoticeTotpQr(QUrl.fromLocalFile(str(PROJECT_ROOT / "fixture.png"))))
+            load.assert_not_called()
+            save.assert_not_called()
+            disable.assert_not_called()
+            decode.assert_not_called()
+
+    def test_notice_totp_dialog_masks_and_forgets_input_and_confirms_qr_before_reading(self):
+        from PySide6.QtCore import QMetaObject, QObject, QUrl
+        from PySide6.QtQml import QQmlComponent, QQmlEngine
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication
+
+        self._settings_app = QApplication.instance() or QApplication(["notice-settings-test"])
+        session = self._oa_settings_controller()
+        engine = QQmlEngine()
+        host_source = QQmlComponent(engine)
+        host_source.setData(b'import QtQuick\nWindow { property var backend: ({readOnlyAcceptance:false}) }', QUrl())
+        host = host_source.create()
+        source = QQmlComponent(engine, QUrl.fromLocalFile(str(PACKAGE_ROOT / "qt_app/qml/dialogs/AccountManagerWindow.qml")))
+        self.assertTrue(source.isReady(), source.errorString())
+        account = source.createWithInitialProperties({"hostWindow": host, "sessionController": session})
+        self.assertIsNotNone(account, source.errorString())
+
+        def item(name):
+            result = account.findChild(QObject, name)
+            self.assertIsNotNone(result, name)
+            return result
+
+        def invoke(target, method="clicked"):
+            self.assertTrue(QMetaObject.invokeMethod(target, method))
+            QTest.qWait(25)
+
+        with (
+            patch.object(session, "hasNoticeTotp", return_value=False) as load,
+            patch.object(session, "saveNoticeTotp", return_value=True) as save,
+            patch.object(session, "importNoticeTotpQr", return_value=True) as decode,
+            patch.object(session, "disableNoticeTotp", return_value=True) as disable,
+        ):
+            invoke(account, "open")
+            invoke(item("noticeTotpButton"))
+            dialog = item("noticeTotpDialog")
+            self.assertTrue(dialog.property("visible"))
+            self.assertGreaterEqual(dialog.property("y"), 0)
+            self.assertLessEqual(dialog.property("y") + dialog.property("height"), account.height())
+            field = item("noticeTotpSecretField")
+            field.setProperty("text", "fixture-key")
+            self.assertNotIn("fixture-key", field.property("displayText"))
+            load.assert_called_once_with()
+            invoke(item("noticeTotpSaveButton"))
+            confirm = item("noticeTotpConfirmation")
+            save.assert_not_called()
+            invoke(confirm, "accept")
+            save.assert_called_once_with("fixture-key")
+            self.assertEqual(field.property("text"), "")
+            field.setProperty("text", "fixture-unsaved")
+            loader = item("noticeTotpPicker")
+            loader.setProperty("active", True)
+            picker = item("noticeTotpFileDialog")
+            # FileDialog requires an existing path. The mocked slot never opens it.
+            local = QUrl.fromLocalFile(str(Path(__file__).resolve()))
+            picker.setProperty("selectedFile", local)
+            invoke(picker, "accepted")
+            self.assertEqual(field.property("text"), "")
+            self.assertTrue(confirm.property("visible"))
+            invoke(confirm, "reject")
+            decode.assert_not_called()
+            self.assertFalse(loader.property("active"))
+            loader.setProperty("active", True)
+            picker = item("noticeTotpFileDialog")
+            self.assertTrue(picker.property("selectedFile").isEmpty())
+            picker.setProperty("selectedFile", local)
+            invoke(picker, "accepted")
+            invoke(confirm, "accept")
+            decode.assert_called_once_with(local)
+            self.assertFalse(loader.property("active"))
+            self.assertTrue(dialog.property("configured"))
+            invoke(item("noticeTotpDisableButton"))
+            disable.assert_not_called()
+            invoke(confirm, "accept")
+            disable.assert_called_once_with()
+            self.assertFalse(dialog.property("configured"))
+            field.setProperty("text", "fixture-unsaved")
+            invoke(dialog, "close")
+            self.assertEqual(field.property("text"), "")
+            invoke(item("noticeTotpButton"))
+            field.setProperty("text", "fixture-unsaved")
+            account.close()
+            self.assertEqual(field.property("text"), "")
+
     def test_login_page_shows_dns_failure_for_manual_and_automatic_login(self):
         from PySide6.QtTest import QTest
         from PySide6.QtWidgets import QApplication
@@ -14523,8 +14676,18 @@ class OperationalSyncServiceTests(unittest.TestCase):
             root = Path(directory)
             service = OperationalSyncService(root)
             self.assertFalse(oa_access_paused(root))
+            self.assertFalse(service.notice_oa_ready)
+            response["accepted"] = False
+            service.send_heartbeat(pulse)
+            self.assertFalse(service.notice_oa_ready)
+            response["accepted"] = True
+            with patch("app_core.login_verifier.apply_oa_access", side_effect=OSError):
+                with self.assertRaises(RuntimeError):
+                    service.send_heartbeat(pulse)
+            self.assertFalse(service.notice_oa_ready)
             service.send_heartbeat(pulse)
             self.assertNotIn("oa_access_ack", send.call_args.args[1])
+            self.assertTrue(service.notice_oa_ready)
             self.assertTrue(oa_access_paused(root))
             service = OperationalSyncService(root)
             for invalid in (None, {**resume, "paused": 0}, {**resume, "revision": resume["revision"].upper()},
@@ -14532,6 +14695,7 @@ class OperationalSyncServiceTests(unittest.TestCase):
                             {**resume, "extra": "ignored"}):
                 response["oa_access"] = invalid
                 service.send_heartbeat(pulse)
+                self.assertFalse(service.notice_oa_ready)
                 self.assertEqual(send.call_args.args[1]["oa_access_ack"], pause)
                 self.assertTrue(oa_access_paused(root))
             response.update(accepted=False, oa_access=resume)
@@ -14539,12 +14703,22 @@ class OperationalSyncServiceTests(unittest.TestCase):
             self.assertTrue(oa_access_paused(root))
             response.update(accepted=True)
             service.send_heartbeat(pulse)
+            self.assertTrue(service.notice_oa_ready)
             self.assertFalse(oa_access_paused(root))
             service.send_heartbeat(pulse)
             self.assertEqual(send.call_args.args[1]["oa_access_ack"], resume)
             self.assertNotIn("oa_access_ack", pulse)
             with self.assertRaises(RuntimeError):
                 service.send_heartbeat({**pulse, "oa_access_ack": pause})
+
+            # A previously saved resume does not confirm this process's first check.
+            service = OperationalSyncService(root)
+            self.assertFalse(service.notice_oa_ready)
+            response.pop("oa_access")
+            service.send_heartbeat(pulse)
+            self.assertTrue(service.notice_oa_ready)
+            with patch.dict(os.environ, {"SINPOSMART_CREDENTIAL_SYNC_TOKEN": ""}):
+                self.assertTrue(OperationalSyncService(root).notice_oa_ready)
 
     def test_remote_notice_storage_failure_and_manual_override_do_not_verify_remote_request(self):
         from app_core.operational_sync_service import OperationalSyncService
@@ -16414,7 +16588,7 @@ class QtShellTests(unittest.TestCase):
                 self._flush_qt_deferred_deletes()
 
     def test_qml_tool_run_buttons_wait_for_background_actor_resolution(self) -> None:
-        from PySide6.QtCore import QObject
+        from PySide6.QtCore import QMetaObject, QObject
         from app_core.credential_repository import CredentialRepository
         from app_core.schedule_repository import ScheduleRepository
         from app_core.session import LoginSession
@@ -16452,6 +16626,12 @@ class QtShellTests(unittest.TestCase):
                         self.assertFalse(button.isEnabled())
                         self.assertEqual(button.property("visualFillColor"), button.property("disabledFillColor"))
                 self.assertTrue(controller.sessionController.resolve_actor_no("10", "測試值班員"))
+                quick = root.findChild(QObject, "quickCivilpowerToolButton")
+                self.assertFalse(quick.isEnabled())
+                self.assertIn("暫停", quick.property("text"))
+                self.assertTrue(root.findChild(QObject, "quickRescueVideoToolButton").isEnabled())
+                self.assertTrue(QMetaObject.invokeMethod(quick, "clicked"))
+                self.assertFalse(root.findChild(QObject, "civilpowerDialog").property("opened"))
                 for name, button in zip(names, buttons):
                     with self.subTest(button=name, state="resolved"):
                         self.assertTrue(button.isEnabled())
@@ -17752,11 +17932,14 @@ ApplicationWindow {
             entered.set()
             release.wait(2)
 
-        service = SimpleNamespace(heartbeat_enabled=True, send_heartbeat=send)
+        service = SimpleNamespace(heartbeat_enabled=True, send_heartbeat=send, notice_oa_ready=False)
         controller = AppController(operational_sync_service=service)
         try:
             self.app.processEvents()
             self.assertTrue(entered.wait(1))
+            self.assertIn("入口網", controller._notice_collection_busy_reason())
+            service.notice_oa_ready = True
+            self.assertEqual(controller._notice_collection_busy_reason(), "")
             controller._heartbeat_timer.setInterval(10)
             started = time.monotonic()
             while time.monotonic() - started < 0.06:
@@ -28411,6 +28594,30 @@ if return_code != 0 or loaded:
         self.assertEqual(failure["snapshot"]["failure_stage"], "browser_start")
         self.assertEqual(failure["snapshot"]["failure_detail"], "browser_startup")
 
+    def test_civilpower_pause_blocks_gui_jobs_and_discards_an_earlier_confirmation(self):
+        from app_core.session import LoginSession, SessionState
+        from qt_app.controllers.civilpower_controller import CivilpowerController
+
+        state = SessionState()
+        state.session = LoginSession("1", "fixture", "fixture", verified=True, actor_name="測試")
+        service = Mock()
+        controller = CivilpowerController(state, service)
+        controller._members = [{"member_id": "m1", "name": "測試義消"}]
+        with patch.object(controller, "_start_job") as start:
+            controller.loadDefaults()
+            controller.refreshRoster()
+            controller.prepareRun("2026-09-23", "09:05", "m1", "到勤")
+            self.assertFalse(controller.isAwaitingConfirmation)
+            service.confirmation_summary.assert_not_called()
+            self.assertIn("暫停", controller.statusText)
+            with patch("qt_app.controllers.civilpower_controller.CIVILPOWER_GUI_PAUSED", False):
+                controller.prepareRun("2026-09-23", "09:05", "m1", "到勤")
+                self.assertTrue(controller.isAwaitingConfirmation)
+            controller.confirmRun()
+            self.assertFalse(controller.isAwaitingConfirmation)
+            start.assert_not_called()
+
+    @patch("qt_app.controllers.civilpower_controller.CIVILPOWER_GUI_PAUSED", False)
     def test_civilpower_job_preserves_failure_stage_in_event_and_resets_next_run(self) -> None:
         from PySide6.QtTest import QTest
 

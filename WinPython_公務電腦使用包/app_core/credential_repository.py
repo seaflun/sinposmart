@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import stat
 import tempfile
 from dataclasses import dataclass, replace
@@ -223,7 +224,206 @@ _WINDOWS_ADMINS = "S-1-5-32-544"
 _WINDOWS_SYSTEM = "S-1-5-18"
 _WINDOWS_OWNER_RIGHTS = "S-1-3-4"
 _CRYPTPROTECT_LOCAL_MACHINE = 0x4
+_CRYPTPROTECT_UI_FORBIDDEN = 0x1
 _DRIVE_FIXED = 3
+
+
+def _oa_totp_location(user_id: str) -> tuple[Path, bytes]:
+    """Restrict machine-scoped TOTP to the one shared OA notice account."""
+    from app_core.notice_collection_service import FIXED_NOTICE_ACCOUNT
+
+    account = user_id.strip().lower()
+    if account != FIXED_NOTICE_ACCOUNT:
+        raise ValueError
+    store = create_default_credential_repository()
+    if not store.uses_shared_storage or store.dpapi is None:
+        raise PermissionError
+    path = store.path.with_name("notice_totp.dpapi")
+    if not re.fullmatch(r"[A-Za-z]:", path.drive):
+        raise PermissionError
+    _validate_shared_storage(path.parent, path)
+    if path.exists() and path.lstat().st_nlink != 1:
+        raise PermissionError
+    binding = hashlib.sha256(b"SinpoSmart/https://oa.tyfd.gov.tw/TOTP/v1\0" + account.encode("ascii")).digest()
+    return path, binding
+
+
+def _write_oa_totp(path: Path, data: bytes) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete_on_close=False) as output:
+        pending = Path(output.name)
+        output.write(data)
+        output.flush()
+        os.fsync(output.fileno())
+        output.close()
+        _validate_shared_storage(path.parent, pending, path)
+        pending.replace(path)
+
+
+def save_oa_totp_secret(user_id: str, secret: str) -> bool:
+    """Persist the fixed notice account's Base32 key on this workstation only."""
+    try:
+        import win32crypt
+
+        if not isinstance(secret, str) or not secret.isascii() or len(secret) > 256:
+            return False
+        text = secret.replace(" ", "").upper()
+        unpadded = text.rstrip("=")
+        raw = base64.b32decode(unpadded + "=" * (-len(unpadded) % 8))
+        canonical = base64.b32encode(raw).decode("ascii")
+        if not 10 <= len(raw) <= 64 or text not in (canonical, canonical.rstrip("=")):
+            return False
+        path, binding = _oa_totp_location(user_id)
+        payload = hashlib.sha256(binding + raw).digest() + raw
+        protected = win32crypt.CryptProtectData(
+            payload, "SinpoSmart OA TOTP", binding, None, None,
+            _CRYPTPROTECT_LOCAL_MACHINE | _CRYPTPROTECT_UI_FORBIDDEN,
+        )
+        if not protected:
+            return False
+        # DPAPI can accept a valid blob with trailing data. Check the complete file too.
+        _write_oa_totp(path, hashlib.sha256(protected).digest() + protected)
+        return True
+    except Exception:
+        return False
+
+
+def load_oa_totp_secret(user_id: str) -> bytes | None:
+    """Missing, disabled, inaccessible or invalid keys never authorize a login."""
+    try:
+        import win32crypt
+
+        path, binding = _oa_totp_location(user_id)
+        with path.open("rb") as source:
+            data = source.read(4097)
+        protected = data[32:]
+        if not protected or len(data) > 4096 or data[:32] != hashlib.sha256(protected).digest():
+            return None
+        _, payload = win32crypt.CryptUnprotectData(
+            protected, binding, None, None, _CRYPTPROTECT_UI_FORBIDDEN,
+        )
+        raw = payload[32:]
+        if 10 <= len(raw) <= 64 and payload[:32] == hashlib.sha256(binding + raw).digest():
+            return raw
+    except Exception:
+        return None
+    return None
+
+
+def disable_oa_totp_secret(user_id: str) -> bool:
+    """Replace only this account's protected key with an empty tombstone."""
+    try:
+        path, _ = _oa_totp_location(user_id)
+        _write_oa_totp(path, b"")
+        return True
+    except Exception:
+        return False
+
+
+def _read_notice_qr(path: Path) -> str:
+    """Read only the operator-selected local photo. Never follow links or save crops."""
+    import io
+    import cv2
+    import numpy as np
+    import win32file
+    from PIL import Image
+
+    if (path.suffix.lower() not in {".png", ".jpeg", ".jpg"} or not path.is_absolute()
+            or ".." in path.parts or not re.fullmatch(r"[A-Za-z]:", path.drive)
+            or win32file.GetDriveType(path.anchor) != _DRIVE_FIXED):
+        return ""
+    for entry in (*reversed(path.parents), path):
+        if entry.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return ""
+    limit = 12 * 1024 * 1024
+    if not path.is_file() or path.stat().st_size > limit:
+        return ""
+    with path.open("rb") as source:
+        data = source.read(limit + 1)
+    if len(data) > limit:
+        return ""
+    with Image.open(io.BytesIO(data), formats=("JPEG", "PNG")) as photo:
+        if photo.width * photo.height > 24_000_000 or getattr(photo, "n_frames", 1) != 1:
+            return ""
+        photo.thumbnail((1800, 1800))
+        gray = photo.convert("L")
+    side = min(gray.size)
+    x, y = (gray.width - side) // 2, (gray.height - side) // 2
+    detector = cv2.QRCodeDetector()
+    for frame in (gray, gray.crop((x, y, x + side, y + side)).resize((900, 900))):
+        pixels = np.asarray(frame)
+        _, labels, points, _ = detector.detectAndDecodeMulti(pixels)
+        if len(labels) > 1 or (points is not None and len(points) > 1):
+            return ""
+        label = labels[0] if labels else detector.detectAndDecode(pixels)[0]
+        if label:
+            return label
+    return ""
+
+
+def _notice_migration_fields(data: bytes, strings: set[int], numbers: set[int]) -> dict:
+    """Only the two single-record migration messages. Reject repeats and unknown fields."""
+    offset = 0
+
+    def varint() -> int:
+        nonlocal offset
+        value = 0
+        for shift in range(0, 64, 7):
+            if offset >= len(data):
+                raise ValueError
+            part = data[offset]
+            offset += 1
+            if shift == 63 and part > 1:
+                raise ValueError
+            value |= (part & 127) << shift
+            if part < 128:
+                return value
+        raise ValueError
+
+    fields = {}
+    while offset < len(data):
+        field, wire = divmod(varint(), 8)
+        if field in fields:
+            raise ValueError
+        if wire == 0 and field in numbers:
+            fields[field] = varint()
+        elif wire == 2 and field in strings:
+            size = varint()
+            if size > len(data) - offset:
+                raise ValueError
+            fields[field] = data[offset:offset + size]
+            offset += size
+        else:
+            raise ValueError
+    return fields
+
+
+def import_notice_totp_qr(path: Path) -> bool:
+    """Accept one complete Google Authenticator transfer for the fixed OA notice account."""
+    try:
+        from urllib.parse import unquote_to_bytes
+        from app_core.notice_collection_service import FIXED_NOTICE_ACCOUNT
+
+        uri = _read_notice_qr(path)
+        prefix = "otpauth-migration://offline?data="
+        if not uri.startswith(prefix) or len(uri) > 4096:
+            return False
+        data = base64.b64decode(unquote_to_bytes(uri[len(prefix):]), validate=True)
+        transfer = _notice_migration_fields(data, {1}, {2, 3, 4, 5})
+        if transfer.get(2) != 1 or transfer.get(3) != 1 or transfer.get(4, 0) != 0:
+            return False
+        entry = _notice_migration_fields(transfer[1], {1, 2, 3}, {4, 5, 6, 7})
+        # Algorithm SHA1, six digits, time-based, no HOTP counter.
+        if (entry.get(4), entry.get(5), entry.get(6), entry.get(7, 0)) != (1, 1, 2, 0):
+            return False
+        issuer = entry.get(3, b"").decode("utf-8").strip()
+        name = entry[2].decode("utf-8").strip()
+        if issuer and name.startswith(issuer + ":"):
+            name = name[len(issuer) + 1:].strip()
+        if name.lower() != FIXED_NOTICE_ACCOUNT:
+            return False
+        return save_oa_totp_secret(FIXED_NOTICE_ACCOUNT, base64.b32encode(entry[1]).decode("ascii"))
+    except Exception:
+        return False
 
 
 def _validate_shared_storage(directory: Path, *files: Path) -> None:
