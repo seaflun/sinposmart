@@ -649,6 +649,9 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
                  *, attempts: int = 3, submit_limit: int | None = None,
                  before_submit=None, password_expiry_callback=None) -> None:
     """Log into the OA portal with the existing in-memory CAPTCHA recognizer."""
+    from selenium.common.exceptions import (
+        InvalidSessionIdException, NoSuchWindowException, StaleElementReferenceException, TimeoutException,
+    )
     from selenium.webdriver.common.by import By
     from selenium.webdriver.support import expected_conditions as EC
     from selenium.webdriver.support.ui import WebDriverWait
@@ -874,7 +877,15 @@ def run_oa_login(driver: Any, user_id: str, password: str, recognizer: Any = Non
                     raise
                 continue
             raise
-        except Exception:
+        except Exception as exc:
+            # A station form that never became ready has not consumed a sign-in attempt.
+            # End this poll instead of reusing the job's one-shot authorization.
+            if (not click_started and not submissions and personal is None and _notice_otp_gate.get() is not None
+                    and submit_limit == 1 and callable(before_submit)
+                    and last_code in {"oa_login_page_failed", "oa_login_form_timeout", "oa_captcha_not_ready"}
+                    and isinstance(exc, (TimeoutException, StaleElementReferenceException,
+                                         InvalidSessionIdException, NoSuchWindowException))):
+                raise LoginVerificationError(OA_LOGIN_FAILURE_MESSAGES[last_code], reason_code=last_code) from None
             if click_started or use_totp:
                 code = "oa_password_warning_blocked" if last_code == "oa_password_warning_blocked" else "mfa_unconfirmed"
                 raise OAAccessStopped(OA_LOGIN_FAILURE_MESSAGES[code], reason_code=code) from None

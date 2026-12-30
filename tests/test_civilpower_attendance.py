@@ -74,6 +74,63 @@ class OALoginTests(unittest.TestCase):
                 if scenario in ("other", "no_context", "unguarded", "changed", "missing"):
                     approve.assert_not_called()
 
+    def test_station_next_poll_clears_stale_code_and_waits_for_new_period(self):
+        from app_core.login_verifier import notice_otp_confirmation, run_oa_login
+        from app_core.notice_collection_service import FIXED_NOTICE_ACCOUNT
+
+        for instant, expected, wait_for_rollover in ((1111111100, "081804", False), (1111111109, "050471", True)):
+            with self.subTest(instant=instant), ExitStack() as context:
+                driver, fields, wait = self.make_login()
+                otp = fields["ga_2fa_pincode"] = Mock()
+                driver.execute_script.side_effect = lambda js, *_: (
+                    ("clear" if fields["loginBtn"].click.called else "oa_totp") if "sinposmart-mfa" in js else True)
+                clock = context.enter_context(patch("app_core.login_verifier.time"))
+                clock.time.return_value = instant
+                clock.sleep.side_effect = lambda seconds: setattr(clock.time, "return_value", instant + seconds)
+                context.enter_context(patch("selenium.webdriver.support.ui.WebDriverWait", wait))
+                context.enter_context(patch("app_core.login_verifier.oa_access_paused", return_value=False))
+                context.enter_context(patch("app_core.login_verifier._notice_otp_key", return_value=b"12345678901234567890"))
+                context.enter_context(notice_otp_confirmation(lambda: True, lambda: True))
+                guard = Mock()
+                run_oa_login(driver, FIXED_NOTICE_ACCOUNT, "synthetic", Mock(classification=lambda _: "abcd"),
+                             submit_limit=1, before_submit=guard)
+                self.assertEqual(clock.sleep.call_count, int(wait_for_rollover))
+                self.assertEqual([call[0] for call in otp.method_calls], ["clear", "send_keys"])
+                otp.send_keys.assert_called_once_with(expected)
+                guard.assert_called_once()
+                fields["loginBtn"].click.assert_called_once()
+
+    def test_station_browser_failure_before_and_after_submit(self):
+        from selenium.common.exceptions import TimeoutException, StaleElementReferenceException
+        from app_core.login_verifier import LoginVerificationError, notice_otp_confirmation, run_oa_login
+        from app_core.notice_collection_service import FIXED_NOTICE_ACCOUNT
+
+        for stage, reason in (("form", "oa_login_form_timeout"), ("image", "oa_captcha_not_ready"),
+                              ("click", "mfa_unconfirmed")):
+            with self.subTest(stage=stage), ExitStack() as context:
+                driver, fields, wait = self.make_login()
+                fields["ga_2fa_pincode"] = Mock()
+                driver.execute_script.side_effect = lambda js, *_: "oa_totp" if "sinposmart-mfa" in js else True
+                if stage == "form":
+                    fields["login_name"].clear.side_effect = StaleElementReferenceException()
+                elif stage == "image":
+                    fields["checkcodeImg"].get_attribute.side_effect = TimeoutException()
+                else:
+                    fields["loginBtn"].click.side_effect = TimeoutException()
+                context.enter_context(patch("selenium.webdriver.support.ui.WebDriverWait", wait))
+                context.enter_context(patch("app_core.login_verifier.oa_access_paused", return_value=False))
+                context.enter_context(patch("app_core.login_verifier._notice_otp_key", return_value=b"fixture"))
+                context.enter_context(patch("app_core.login_verifier.time.time", return_value=1111111100))
+                context.enter_context(notice_otp_confirmation(lambda: True, lambda: True))
+                guard = Mock()
+                with self.assertRaises(LoginVerificationError) as failure:
+                    run_oa_login(driver, FIXED_NOTICE_ACCOUNT, "synthetic", Mock(classification=lambda _: "abcd"),
+                                 submit_limit=1, before_submit=guard)
+                self.assertEqual(failure.exception.reason_code, reason)
+                self.assertEqual(driver.get.call_count, 1)
+                self.assertEqual(guard.call_count, int(stage == "click"))
+                self.assertEqual(fields["loginBtn"].click.call_count, int(stage == "click"))
+
     def test_personal_portal_requires_exact_authorized_scope_and_matching_session(self):
         from app_core.login_verifier import personal_oa_authorization, run_oa_login, LoginVerificationError
         from app_core.notice_collection_service import FIXED_NOTICE_ACCOUNT

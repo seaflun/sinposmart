@@ -867,7 +867,8 @@ class NoticeCollectionControllerTests(unittest.TestCase):
             self.wait_for(lambda: not self.controller.isRunning)
             self.assertEqual(reports, [])
             def fail_scan(_password, cancel=None):
-                raise NoticeLoginRequired("fixture-password https://example.invalid/private")
+                service.login_guard.pause("oa_credentials_rejected")
+                raise NoticeLoginRequired("fixture-password https://example.invalid/private", code="oa_credentials_rejected")
             browser.scan_unread = fail_scan
             self.controller.collectNow()
             self.wait_for(lambda: not self.controller.isRunning)
@@ -877,6 +878,9 @@ class NoticeCollectionControllerTests(unittest.TestCase):
             self.assertIsNone(reports[-1]["marked_read_count"])
             self.assertNotIn("fixture-password", str(reports))
             self.assertNotIn("example.invalid", str(reports))
+            self.now += timedelta(minutes=3)
+            self.controller.check_due()
+            self.assertEqual([row["state"] for row in reports], ["running", "failed"])
 
     def test_login_verification_checks_saved_fixed_password_without_collecting_notices(self):
         self.enable_saved_account()
@@ -1064,6 +1068,48 @@ class NoticeCollectionControllerTests(unittest.TestCase):
         self.service.collect.assert_not_called()
         self.service.verify_login.assert_not_called()
         self.assertFalse(self.controller.isRunning)
+
+    def test_overnight_guard_read_block_is_reported_once_and_recovered_without_login_retry(self):
+        from app_core.notice_collection_service import NoticeCollectionService
+        from tests.test_notice_collection import FakeBrowser
+        self.now = datetime(2026, 12, 30, 2, 0, tzinfo=TAIPEI)
+        self.enable_saved_account()
+        self.controller.shutdown()
+        with tempfile.TemporaryDirectory() as directory:
+            browser = FakeBrowser()
+            service = NoticeCollectionService(Path(directory), browser=browser, now_factory=lambda: self.now)
+            service.login_guard.record_expiry("2027-01-15")
+            self.controller = NoticeCollectionController(service, self.lookup, self.busy,
+                                                         now_factory=lambda: self.now, timer_start=False)
+            reports = []
+            self.controller.reportReady.connect(reports.append)
+            self.controller.check_due()
+            self.wait_for(lambda: not self.controller.isRunning)
+            self.assertEqual([r["state"] for r in reports], ["running", "success"])
+            self.now += timedelta(minutes=30)
+            with patch.object(Path, "read_text", side_effect=PermissionError("private detail")):
+                self.controller.check_due()
+                self.now += timedelta(seconds=12)
+                self.controller.check_due()
+                self.controller.check_due()
+            self.assertEqual(browser.events, ["scan"])
+            self.assertEqual([r["state"] for r in reports], ["running", "success", "failed"])
+            self.assertEqual(reports[-1]["error_code"], "oa_login_guard_unavailable")
+            self.assertIsNone(reports[-1]["unread_count"])
+            self.assertNotIn("private detail", str(reports))
+            self.controller.check_due()
+            self.wait_for(lambda: not self.controller.isRunning)
+            self.assertEqual(browser.events, ["scan", "scan"])
+            self.assertEqual(reports[-1]["state"], "success")
+            service.login_guard.pause("oa_account_locked")
+            self.now = self.now.replace(hour=8, minute=0)
+            self.controller.check_due()
+            self.now += timedelta(minutes=3)
+            self.controller.check_due()
+            self.assertEqual(reports[-1]["error_code"], "oa_account_locked")
+            self.assertEqual(len(reports), 6)
+            self.assertEqual(browser.events, ["scan", "scan"])
+            self.controller.shutdown()
 
     def test_due_work_waits_for_busy_gate_then_runs_once_without_a_gui_session(self):
         self.enable_saved_account()

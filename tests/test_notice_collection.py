@@ -63,6 +63,34 @@ def write_response(payload, written, *, handled=None, errors=0):
 
 
 class NoticeLoginProtectionTests(unittest.TestCase):
+    def test_transient_guard_read_recovers_only_after_valid_record_returns(self):
+        from app_core.notice_collection_service import NoticeLoginGuard
+        at = datetime(2026, 12, 30, 2, 30)
+        with tempfile.TemporaryDirectory() as directory:
+            guard = NoticeLoginGuard(Path(directory))
+            guard.record_expiry("2027-02-01")
+            before = guard.path.read_bytes()
+            with patch.object(Path, "read_text", side_effect=PermissionError("sharing violation")):
+                self.assertEqual(guard.status(at)["code"], "oa_login_guard_unavailable")
+            with patch.object(Path, "stat", side_effect=FileNotFoundError()):
+                self.assertTrue(guard.status(at)["paused"])
+            self.assertFalse(guard.status(at)["paused"])
+            self.assertEqual(guard.path.read_bytes(), before)
+            guard.pause("oa_account_locked")
+            with patch.object(Path, "stat", side_effect=PermissionError()):
+                self.assertTrue(guard.status(at)["paused"])
+            self.assertEqual(guard.status(at)["code"], "oa_account_locked")
+
+    def test_failed_guard_write_does_not_resume_from_previous_valid_file(self):
+        from app_core.notice_collection_service import NoticeLoginGuard, NoticeLoginRequired
+        with tempfile.TemporaryDirectory() as directory:
+            guard = NoticeLoginGuard(Path(directory))
+            guard.record_expiry("2027-02-01")
+            with patch.object(Path, "replace", side_effect=PermissionError()):
+                with self.assertRaises(NoticeLoginRequired):
+                    guard.pause("oa_account_locked")
+            self.assertEqual(guard.status(datetime(2026, 12, 30))["code"], "oa_login_guard_unavailable")
+
     def test_permission_error_is_not_treated_as_a_missing_guard(self):
         from app_core.notice_collection_service import NoticeLoginGuard, NoticeLoginRequired
         with tempfile.TemporaryDirectory() as directory:
@@ -218,6 +246,23 @@ class NoticeCollectionTests(unittest.TestCase):
             diagnostic = json.loads((root / "runtime_outputs/browser/notice_collection_failure.json").read_text(encoding="utf-8"))
             self.assertEqual(len(diagnostic["failures"]), 3)
             self.assertEqual(service.last_result.error_code, "list_navigation_failed")
+
+    def test_pre_submit_page_failures_recycle_only_on_schedule(self):
+        from app_core.notice_collection_service import NoticeCollectionService, NoticeLoginRequired
+        with tempfile.TemporaryDirectory() as directory:
+            browser = FakeBrowser()
+            failures = [NoticeLoginRequired("safe", code=code) for code in
+                        ("oa_login_form_timeout", "oa_captcha_not_ready", "oa_login_page_failed")]
+            browser.scan_unread = Mock(side_effect=[*failures, []])
+            service = NoticeCollectionService(Path(directory), browser=browser)
+            for index in range(3):
+                now = datetime(2026, 10, 31, 10, index * 3)
+                with self.assertRaises(NoticeLoginRequired):
+                    service.collect("synthetic-password", now)
+                self.assertFalse(service.login_guard.status(now)["paused"])
+                self.assertEqual(browser.events.count("close"), int(index == 2))
+                self.assertEqual(browser.scan_unread.call_count, index + 1)
+            self.assertEqual(service.collect("synthetic-password", datetime(2026, 10, 31, 10, 9)).status, "success")
 
     def test_complete_collection_breaks_scan_failure_streak(self):
         from app_core.notice_collection_service import NoticeCollectionError, NoticeCollectionService

@@ -84,6 +84,7 @@ class NoticeLoginGuard:
     def __init__(self, package_root: Path):
         self.path = Path(package_root) / "runtime_outputs" / "notice_collection" / "login_guard.json"
         self._unavailable = False
+        self._record_required = False
 
     def _load(self) -> dict:
         try:
@@ -92,8 +93,11 @@ class NoticeLoginGuard:
             try:
                 size = self.path.stat().st_size
             except FileNotFoundError:
+                if self._record_required:
+                    raise
                 return {"schema_version": 1, "account": FIXED_NOTICE_ACCOUNT,
                         "expiry_date": "", "pending_expiry": "", "pause_reason": ""}
+            self._record_required = True
             if size > 16_384:
                 raise ValueError("invalid guard size")
             value = json.loads(self.path.read_text(encoding="utf-8"))
@@ -108,7 +112,11 @@ class NoticeLoginGuard:
                 if value[field]:
                     date.fromisoformat(value[field])
             return value
-        except (OSError, ValueError, TypeError, KeyError):
+        except OSError:
+            # Retry only the local read. A missing file cannot clear a previous pause.
+            self._record_required = True
+            raise NoticeLoginRequired("通報登入保護紀錄無法確認，已停止自動登入。", code="oa_login_guard_unavailable") from None
+        except (ValueError, TypeError, KeyError):
             self._unavailable = True
             raise NoticeLoginRequired("通報登入保護紀錄無法確認，已停止自動登入。", code="oa_login_guard_unavailable") from None
 
@@ -118,6 +126,7 @@ class NoticeLoginGuard:
             temporary = self.path.with_name("login-guard-" + uuid4().hex + ".tmp")
             temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
             temporary.replace(self.path)
+            self._record_required = True
         except OSError:
             self._unavailable = True
             raise NoticeLoginRequired("通報登入保護紀錄無法儲存，未送出登入。", code="oa_login_guard_unavailable") from None
@@ -776,6 +785,9 @@ class NoticeCollectionService:
         code = _safe_notice_error_code(getattr(error, "code", ""))
         recoverable = (self._collection_stage == "scan" and isinstance(error, NoticeCollectionError)
                        and code in {"list_navigation_failed", "list_wait_timeout"})
+        if (self._collection_stage == "scan" and isinstance(error, NoticeCollectionError)
+                and code in {"login_page_failed", "oa_login_page_failed", "oa_login_form_timeout", "oa_captcha_not_ready"}):
+            recoverable = not self.login_guard.status(self._now())["paused"]
         if self._collection_stage == "scan" and code == "origin_mismatch":
             context = getattr(error, "page_context", {})
             origin = context.get("origin_class") if isinstance(context, dict) else None

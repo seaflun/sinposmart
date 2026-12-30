@@ -216,6 +216,9 @@ class NoticeCollectionController(QObject):
         self._status_text = ""
         self._status_tone = "muted"
         self._login_paused = False
+        self._pause_code = ""
+        self._reported_pause_code = ""
+        self._guard_read_failed_at = None
         self._oa_paused = False
         self._login_expired = False
         self._protection_text = ""
@@ -514,13 +517,19 @@ class NoticeCollectionController(QObject):
         try:
             protection = self._service.login_protection(now)
         except Exception:
-            protection = {"paused": True, "message": "通報登入保護狀態無法確認，已停止自動登入。"}
+            protection = {"paused": True, "code": "oa_login_guard_unavailable",
+                          "message": "通報登入保護狀態無法確認，已停止自動登入。"}
         protection = protection if isinstance(protection, dict) else {}
         was_oa_paused = self._oa_paused
         self._oa_paused = protection.get("code") == "oa_access_paused"
         if was_oa_paused and not self._oa_paused:
             self._next_check = now
         self._login_paused = protection.get("paused") is True
+        self._pause_code = str(protection.get("code") or "") if self._login_paused else ""
+        if self._pause_code != "oa_login_guard_unavailable":
+            self._guard_read_failed_at = None
+        if not self._login_paused:
+            self._reported_pause_code = ""
         self._login_expired = protection.get("expired") is True
         self._protection_text = str(protection.get("message") or "")
         had_notices = self._has_shift_notices
@@ -610,6 +619,8 @@ class NoticeCollectionController(QObject):
             except NoticeCollectionError:
                 self._refresh_status()
         if self._login_paused and not verify_only:
+            if now >= self._next_check:
+                self._report_due_pause(now)
             return
         if not verify_only and now < self._next_check:
             return
@@ -713,6 +724,21 @@ class NoticeCollectionController(QObject):
                           error_stage=(result.error_stage if result is not None else "login" if tone == "warning" else "unknown"))
         self._clear_poll_run()
 
+    def _report_due_pause(self, now: datetime) -> None:
+        """Report a blocked scheduled check once, without claiming a scan or submitting a login."""
+        code = self._pause_code
+        if not code or code == self._reported_pause_code or code not in NOTICE_ERROR_CODES:
+            return
+        if code == "oa_login_guard_unavailable":
+            if self._guard_read_failed_at is None:
+                self._guard_read_failed_at = now
+            if now - self._guard_read_failed_at < timedelta(seconds=10):
+                return
+        self._ensure_poll_run()
+        self._poll_started_at = now
+        self._emit_report("failed", error_stage="login", pause_code=code)
+        self._clear_poll_run()
+
     def _ensure_poll_run(self) -> None:
         if not self._poll_run_id:
             self._poll_run_id = str(uuid4())
@@ -722,7 +748,7 @@ class NoticeCollectionController(QObject):
         self._poll_started_at = None
         self._last_wait_report_at = None
 
-    def _emit_report(self, state: str, *, result=None, error_stage="", next_check=None) -> None:
+    def _emit_report(self, state: str, *, result=None, error_stage="", next_check=None, pause_code="") -> None:
         if self._read_only or not self._poll_run_id:
             return
         now = self._now()
@@ -734,6 +760,10 @@ class NoticeCollectionController(QObject):
             return  # Reporting cannot repeat or interrupt an official collection action.
         if isinstance(parts, list):
             for report in parts:
+                if pause_code:
+                    report.update(error_code=pause_code, message="通報登入保護已暫停收取，請人工確認通報。")
+                if state == "failed" and report.get("error_stage") == "login":
+                    self._reported_pause_code = report.get("error_code", "")
                 self.reportReady.emit(report)
 
     @Slot()
@@ -751,6 +781,7 @@ class NoticeCollectionController(QObject):
         self._set_verification_status(safe_message, "error")
         self._notice, self._status_tone = safe_message, tone
         if self._verification_started_at is not None:
+            self._reported_pause_code = code
             self._emit_verification_report("failed", code=code)
         self._clear_verification_report()
 
