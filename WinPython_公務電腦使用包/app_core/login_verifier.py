@@ -424,6 +424,11 @@ def notice_otp_confirmation(confirm: Callable[[], bool], active: Callable[[], bo
         _notice_otp_gate.reset(binding)
 
 
+def notice_login_in_scope() -> bool:
+    """Check ownership without consuming the notice job's single submission."""
+    return _notice_otp_gate.get() is not None
+
+
 _personal_oa_scope = ContextVar("personal_oa_scope", default=None)
 
 

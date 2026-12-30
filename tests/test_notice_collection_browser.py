@@ -93,6 +93,34 @@ class FakeDriver:
 
 
 class NoticeBrowserTests(unittest.TestCase):
+    def test_overtime_lookup_without_notice_job_cannot_pause_scheduled_collection(self):
+        from datetime import datetime
+        from app_core.login_verifier import LoginVerificationError, notice_otp_confirmation
+        from app_core.notice_collection_browser import NoticeBrowser, OA_LOGIN_URL
+        from app_core.notice_collection_service import NoticeLoginGuard, NoticeLoginRequired
+
+        driver = FakeDriver([snapshot(login=True)])
+        driver.on_get = lambda current: setattr(current, "current_url", OA_LOGIN_URL)
+        with tempfile.TemporaryDirectory() as directory, patch("app_core.login_verifier.run_oa_login") as login:
+            root = Path(directory)
+            guard = NoticeLoginGuard(root)
+            guard.record_expiry("2027-02-01")
+            original = guard.path.read_bytes()
+            login.side_effect = LoginVerificationError("challenge", reason_code="mfa_required")
+            lookup = NoticeBrowser(root, driver_factory=lambda: driver, now_factory=lambda: datetime(2026, 12, 30))
+            with self.assertRaises(NoticeLoginRequired):
+                lookup._scan_with_login("synthetic", read_filter=2, date_range=("115-12-30", "115-12-30"))
+            self.assertEqual(guard.path.read_bytes(), original)
+            login.assert_not_called()
+
+            # A real challenge in the owning job must still stop further submissions.
+            owner = NoticeBrowser(root, driver_factory=lambda: driver, now_factory=lambda: datetime(2026, 12, 30))
+            with notice_otp_confirmation(lambda: True, lambda: True):
+                with self.assertRaises(NoticeLoginRequired):
+                    owner.scan_unread("synthetic")
+            login.assert_called_once()
+            self.assertEqual(guard.status(datetime(2026, 12, 30))["code"], "mfa_required")
+
     def test_oa_mfa_stops_notice_retries_without_a_password_rejection(self):
         from datetime import datetime
         from app_core.login_verifier import LoginVerificationError

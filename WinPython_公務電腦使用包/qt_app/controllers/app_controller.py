@@ -1766,6 +1766,21 @@ class AppController(QObject):
             return False
         return True
 
+    def _recover_notice_after_update(self) -> None:
+        # One approved repair for the shared guard affected by overtime lookups.
+        # The update intent is already consumed. Also claim once across Windows profiles.
+        if self._update_controller.currentVersion != "2026.12.30.2136":
+            return
+        sync = self._operational_sync_service
+        try:
+            if sync.load_notice_credential_receipt().get("state") != "verified":
+                return
+            directory = sync.package_root / "runtime_outputs" / "notice_collection"
+            (directory / "recheck-202612302136.claim").touch(exist_ok=False)
+        except (OSError, ValueError):
+            return
+        self._notice_collection_controller.recheck_interrupted_login()
+
     @Slot()
     def resumePendingAutoLogin(self) -> None:
         if self._read_only_acceptance or self._worker_admissions_closed:
@@ -1786,6 +1801,7 @@ class AppController(QObject):
         if not self._clear_auto_login_marker():
             self._session_controller.setOperationalStatus("無法保存更新後登入狀態，請手動確認值班人員並登入。", "warning")
             return
+        self._recover_notice_after_update()
         if self._session_controller.isLoggedIn:
             return
         identity = self._duty_controller._repository.current_duty_identity(datetime.now())

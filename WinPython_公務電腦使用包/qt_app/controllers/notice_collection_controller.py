@@ -228,6 +228,7 @@ class NoticeCollectionController(QObject):
         self._verification_status = "尚未驗證通報帳號。"
         self._verification_state = "configured"
         self._verification_pending = False
+        self._update_recheck = False
         self._verification_run_id = ""
         self._verification_started_at = None
         self._last_verification_wait_at = None
@@ -584,10 +585,17 @@ class NoticeCollectionController(QObject):
         self._next_check = self._now()
         self.check_due()
 
+    def recheck_interrupted_login(self) -> None:
+        if self._read_only or self._closing or self.isRunning or self._verification_pending:
+            return
+        self._update_recheck = True
+        self.check_due()
+
     @Slot()
     def verifyLogin(self) -> None:
         if self._read_only or self._closing:
             return
+        self._update_recheck = False
         self._verification_pending = True
         if self.isRunning:
             self._set_verification_status("等待目前作業完成後驗證通報帳號。", "waiting")
@@ -604,6 +612,14 @@ class NoticeCollectionController(QObject):
         if self._read_only or self._closing or self.isRunning:
             return
         now = self._now()
+        rechecking = self._update_recheck and self._pause_code == "mfa_required" and not self._login_expired
+        if self._update_recheck:
+            # Recheck protection on every tick while waiting for NAS policy or handoff.
+            if rechecking:
+                if self._busy_reason():
+                    return
+                self._verification_pending = True
+            self._update_recheck = False
         verify_only = self._verification_pending
         if self._oa_paused:
             if verify_only:
@@ -624,7 +640,7 @@ class NoticeCollectionController(QObject):
             return
         if not verify_only and now < self._next_check:
             return
-        reason = self._busy_reason()
+        reason = "" if rechecking else self._busy_reason()
         if reason:
             if verify_only:
                 self._set_verification_status(f"等待{reason}完成後驗證通報帳號。", "waiting")

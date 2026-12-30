@@ -285,6 +285,54 @@ class NoticeCollectionControllerTests(unittest.TestCase):
         self.assertEqual(reports, [])
         self.service.verify_login.assert_not_called()
 
+    def test_update_recovery_requires_verified_receipt_and_one_machine_claim(self):
+        from qt_app.controllers.app_controller import AppController
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "runtime_outputs" / "notice_collection").mkdir(parents=True)
+            sync = Mock(package_root=root)
+            notice = Mock()
+            update = SimpleNamespace(currentVersion="2026.12.30.1108")
+            gui = SimpleNamespace(_operational_sync_service=sync, _update_controller=update,
+                                  _notice_collection_controller=notice)
+            sync.load_notice_credential_receipt.return_value = {"state": "verified"}
+            AppController._recover_notice_after_update(gui)
+            update.currentVersion = "2026.12.30.2136"
+            for state in ("failed", "stored", "verifying"):
+                sync.load_notice_credential_receipt.return_value = {"state": state}
+                AppController._recover_notice_after_update(gui)
+            notice.recheck_interrupted_login.assert_not_called()
+            sync.load_notice_credential_receipt.return_value = {"state": "verified"}
+            AppController._recover_notice_after_update(gui)
+            AppController._recover_notice_after_update(gui)
+            notice.recheck_interrupted_login.assert_called_once()
+
+    def test_update_rechecks_only_the_interrupted_notice_job_once(self):
+        self.enable_saved_account()
+        self.service.login_protection.return_value = {"paused": True, "code": "mfa_required"}
+        self.busy.return_value = "交接"
+        self.controller.recheck_interrupted_login()
+        self.service.verify_login.assert_not_called()
+        self.busy.return_value = ""
+        self.controller.check_due()
+        self.wait_for(lambda: not self.controller.isRunning)
+        self.controller.check_due()
+        self.service.verify_login.assert_called_once()
+        self.service.collect.assert_not_called()
+
+    def test_update_recheck_cancels_when_guard_changes_while_busy(self):
+        self.enable_saved_account()
+        for code in ("oa_account_locked", "oa_password_expired", "oa_access_paused", "mfa_unconfirmed",
+                     "oa_credentials_rejected", "oa_login_unconfirmed", "oa_login_guard_unavailable"):
+            self.service.login_protection.return_value = {"paused": True, "code": "mfa_required"}
+            self.busy.return_value = "交接"
+            self.controller.recheck_interrupted_login()
+            self.service.login_protection.return_value = {"paused": True, "code": code}
+            self.busy.return_value = ""
+            self.controller.check_due()
+        self.service.verify_login.assert_not_called()
+
     def test_expiry_pauses_scheduler_and_collect_now_but_password_verification_can_resume(self):
         from app_core.notice_collection_service import NoticeLoginGuard
         self.now = datetime(2026, 10, 31, 23, 58, tzinfo=TAIPEI)

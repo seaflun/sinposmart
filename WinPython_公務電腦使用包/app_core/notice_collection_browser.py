@@ -44,7 +44,7 @@ class NoticeBrowser:
                  max_pages: int = 100, login_guard=None, now_factory=None) -> None:
         self.package_root = Path(package_root)
         self._driver_factory = driver_factory or self._create_driver
-        self._login_runner = login_runner or self._run_oa_login
+        self._login_runner = login_runner
         self._driver = None
         local_root = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "SinpoSmart"
         self._profile_root = local_root
@@ -64,12 +64,6 @@ class NoticeBrowser:
         return build_driver(headless=True, profile_root=self._profile_dir,
             prune_profiles=False, write_diagnostics=False, option_arguments=("--window-size=1120,800",),
             preferences={"credentials_enable_service": False, "profile.password_manager_enabled": False})
-
-    @staticmethod
-    def _run_oa_login(driver, account: str, password: str, *, attempts: int, **options) -> None:
-        from app_core.login_verifier import run_oa_login
-
-        run_oa_login(driver, account, password, attempts=attempts, **options)
 
     def begin_login_verification(self, password: str) -> None:
         if not password:
@@ -211,11 +205,20 @@ class NoticeBrowser:
                     raise NoticeCollectionError("通報登入頁重新整理失敗，請確認連線。", code="login_page_failed") from None
             self._assert_login_target()
             self._check_cancel(cancel)
+            login = self._login_runner
+            if login is None:
+                from app_core.login_verifier import notice_login_in_scope, run_oa_login
+
+                # A signed-document lookup can use an existing session, but it
+                # cannot start a station login or pause the shared collector.
+                if not notice_login_in_scope():
+                    raise
+                login = run_oa_login
             self._attempt_started = False
             try:
                 options = ({"submit_limit": 1, "before_submit": self._before_login_submit,
                             "password_expiry_callback": self._record_password_expiry} if self._login_guard else {})
-                self._login_runner(self._driver, FIXED_NOTICE_ACCOUNT, password, attempts=3, **options)
+                login(self._driver, FIXED_NOTICE_ACCOUNT, password, attempts=3, **options)
                 self._check_cancel(cancel)
                 return self._scan_pages(cancel, confirm_login=not self._verifying_password, **filters)
             except OASessionExpiredError:
