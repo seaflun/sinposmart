@@ -394,6 +394,22 @@ def reuse_attendance(before,fresh):
                 fresh.attendance_checked[key]=before.attendance_checked[key]
 
 
+def check_refresh_roster(task,previous,roster):
+    # Excel numbers locate this workbook's slots. Partial results belong to the saved month.
+    if len(previous)!=len(roster):
+        raise ValueError("book")
+    directory=task.get("_staff")
+    names, numbers = set(), set()
+    for raw,current in zip(previous,roster):
+        if (not current.name or raw["name"]!=current.name or current.name in names
+                or not raw["number"] or not current.number or str(current.number) in numbers):
+            raise ValueError("book")
+        names.add(current.name)
+        numbers.add(str(current.number))
+        if str(raw["number"])!=str(current.number) and not same_person(raw,current.name,current.number,directory):
+            raise ValueError("identity")
+
+
 def excel_only(task,old,workbook,year,month,rule,progress,cancelled):
     from app_core.overtime_browser import read_schedule, check_history_leave
     if not task.get("nasBook") or not old.get("people") or old.get("month",task["month"])!=task["month"]:
@@ -405,17 +421,20 @@ def excel_only(task,old,workbook,year,month,rule,progress,cancelled):
     read_schedule(people,workbook(year,month),year,month)
     if cancelled():
         raise InterruptedError
-    for raw,p in zip(old["people"],people):
-        if (not raw["number"] or str(raw["number"])!=str(p.number)
-                or set(getattr(p,"_excel_leave",None) or {})!=set(range(1,len(p.top)+1))):
+    check_refresh_roster(task,old["people"],people)
+    for p in people:
+        if set(getattr(p,"_excel_leave",None) or {})!=set(range(1,len(p.top)+1)):
             raise ValueError("book")
     check_history_leave(people,year,month,saved_only=True)
+    for raw,p in zip(old["people"],people):
+        p.number=raw["number"]
     return dict(old,people=[snapshot(p,month,rule) for p in people])
 
 
 def rest_sheet_only(task,old,workbook,year,month,rule,progress,cancelled):
     from app_core.overtime_browser import read_changes, read_schedule
-    if not task.get("nasBook") or not task.get("restSheet") or not old.get("people"):
+    if (not task.get("nasBook") or not task.get("restSheet") or not old.get("people")
+            or old.get("month",task["month"])!=task["month"]):
         raise ValueError("book")
     people=[restore_person(raw) for raw in old["people"]]
     roster=[Person(p.name,p.role,p.top,p.lower) for p in people]
@@ -425,10 +444,9 @@ def rest_sheet_only(task,old,workbook,year,month,rule,progress,cancelled):
         raise InterruptedError
     if any(not hasattr(p,"_rest_slots") for p in roster):
         raise ValueError("book")
+    check_refresh_roster(task,old["people"],roster)
     read_changes(task["restSheet"],roster,year,month,task.get("restEdges"),rule)
     for p,source in zip(people,roster):
-        if str(p.number)!=str(source.number):
-            raise ValueError("book")
         p.plan,p.duty_slots=source.plan,source.duty_slots
         p.rest_changes,p.rest_sheet=source.rest_changes,source.rest_sheet
         p.warnings=[w for w in p.warnings if not w.startswith("休息異動表")]+source.warnings
@@ -1578,7 +1596,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.31.1227"
+WORKER_VERSION = "2026.12.31.1245"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

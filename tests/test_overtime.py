@@ -1272,6 +1272,39 @@ class TestOvertime(unittest.TestCase):
             login.assert_not_called()
             duty.assert_not_called()
 
+    def test_partial_refresh_uses_new_numbers_without_rewriting_snapshot(self):
+        from unittest.mock import patch
+        from qt_app import overtime_dialog as q
+        raw=[q.snapshot(Person(n,"隊員",["休0"],[""],no),12,defaults(115))
+             for n,no in (("甲","9"),("乙","22"))]
+        staff={"甲":"a"*32,"乙":"b"*32}
+        for row in raw:
+            row["personId"]=staff[row["name"]]
+        def schedule(people,*args):
+            for p,no,hours in zip(people,("10","9"),(2,1)):
+                p.number=no
+                p.plan={1:hours}
+                p._rest_slots={1:[8,9][:hours]}
+                p._excel_leave={1:""}
+        def changes(key,people,*args):
+            self.assertEqual([p.number for p in people],["10","9"])
+        for action in ("excelOnly","restSheet"):
+            task=dict(action=action,month="115-12",nasBook=True,restSheet="x"*44,
+                      previous=dict(people=raw,queried="old"),_staff=staff)
+            def run():
+                return q.process(task,{},None,lambda *_:b"book",lambda *_:None,lambda:False)
+            with self.subTest(action=action), patch("app_core.overtime_browser.read_schedule",side_effect=schedule), \
+                    patch("app_core.overtime_browser.read_changes",side_effect=changes):
+                result=run()["people"]
+                self.assertEqual([(r["number"],r["plan"]) for r in result],[("9",{1:2}),("22",{1:1})])
+                for invalid in ({},dict(staff,甲="c"*32)):
+                    task["_staff"]=invalid
+                    with self.assertRaises(ValueError):
+                        run()
+                task["_staff"]=staff
+                with patch.dict(raw[1],name="甲"), self.assertRaises(ValueError):
+                    run()
+
     def test_rest_sheet_only_never_logs_in(self):
         from unittest.mock import patch
         from qt_app import overtime_dialog as q
