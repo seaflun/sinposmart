@@ -279,6 +279,7 @@ class AppController(QObject):
         self._pending_logout_message = ""
         self._pending_logout_method = "unknown"
         self._pending_auto_login_actor_no = ""
+        self._pending_auto_login_name = ""
         self._pending_update_auto_login = False
         self._update_login_notice_retries = 40
         self._pending_update_logout = False
@@ -1664,25 +1665,32 @@ class AppController(QObject):
 
     def _schedule_auto_login_successor(self) -> None:
         actor_no = self._pending_auto_login_actor_no
+        actor_name = self._pending_auto_login_name
         self._pending_auto_login_actor_no = ""
+        self._pending_auto_login_name = ""
         if not actor_no:
             return
         QTimer.singleShot(
             0,
-            lambda successor_actor_no=actor_no: self._auto_login_successor(
-                successor_actor_no
-            ),
+            lambda: self._auto_login_successor(actor_no, actor_name),
         )
 
-    def _auto_login_successor(self, actor_no: str) -> None:
+    def _auto_login_successor(self, actor_no: str, actor_name: str) -> None:
         if (
             self._worker_admissions_closed
             or self._session_controller.isLoggedIn
             or self._session_controller.isBusy
         ):
             return
-        credentials = self._session_controller.saved_credentials_for_actor(actor_no)
+        identity = self._duty_controller._repository.current_duty_identity(datetime.now())
+        if (not identity or not actor_name
+                or "".join(identity["actor_name"].split()) != "".join(actor_name.split())):
+            self._session_controller.setOperationalStatus("無法核對接班人姓名及當班時段，請手動登入。", "warning")
+            return
+        actor_no = identity["actor_no"]
+        credentials = self._session_controller.saved_credentials_for_person(actor_no, actor_name)
         if credentials is None:
+            self._session_controller.setOperationalStatus("找不到接班人唯一的已儲存帳密，請手動登入。", "warning")
             return
         user_id, password = credentials
         self._tray_controller.notify(
@@ -1943,9 +1951,9 @@ class AppController(QObject):
         actor_no = str(actor_no or self._provisional_actor_no or "").strip()
         if session is None or not session.verified:
             return
-        if not actor_no and session.actor_name:
+        if session.actor_name:
             actor_no = actor_no_from_schedule(schedule_data, session.actor_name)
-            if actor_no:
+            if actor_no and actor_no != session.actor_no:
                 self._duty_controller.set_actor_no(actor_no)
                 self._session_controller.resolve_actor_no(actor_no, session.actor_name)
         if not actor_no:
@@ -3747,6 +3755,9 @@ class AppController(QObject):
         ):
             return
         self._pending_auto_login_actor_no = str(successor_actor_no or "").strip()
+        schedule = self._duty_controller._schedule_data
+        name = str(schedule.get("today", {}).get("staff", {}).get(self._pending_auto_login_actor_no, {}).get("name") or "")
+        self._pending_auto_login_name = name if actor_no_from_schedule(schedule, name) == self._pending_auto_login_actor_no else ""
         remote_update = self._update_controller.remoteUpdateActive
         if remote_update and self._pending_auto_login_actor_no:
             self._persist_auto_login_marker(self._pending_auto_login_actor_no)

@@ -4879,6 +4879,85 @@ process.stdout.write(JSON.stringify({result,state:controls.map(c=>({id:c.id,tagN
             action["time"] = "08:00"
         return SimpleNamespace(execute_script=execute), action, controls
 
+    def test_renumbered_day_preserves_real_attendance_and_handoff(self) -> None:
+        import datetime as dt
+        import duty_rehearsal as planner
+        from app_core.duty_task_projection import action_staff
+        from dataclasses import asdict
+
+        def day(roc, people, duty, standby):
+            rows = [planner.DutyRow(slot, {"值班": [duty], "備勤": [standby], "緊急救護": []})
+                    for slot in ("08-22", "22-24", "00-08")]
+            return planner.DutySheet(roc, rows=rows, staff_complete=True,
+                                     staff={no: {"name": name} for no, name in people.items()})
+
+        first = day("1151231", {"9": "甲", "10": "乙", "22": "丙"}, "9", "10")
+        second = day("1160101", {"10": "甲", "22": "乙", "9": "丙"}, "9", "10")
+        payload = {"today": asdict(first), "tomorrow": asdict(second), "target_date": first.roc_date}
+        actions = planner.planned_actions(first, None, [], dt.date(2026, 12, 31), [], second)
+        def morning(actions):
+            return {(a["fields"]["出或入"], action_staff(payload, a)[a["target"]]["name"], a["actor"])
+                    for a in actions if a["kind"] == "entry_log" and a["date_offset"] == 1}
+        expected = {("入", "丙", "9"), ("出", "乙", "9"), ("值退", "甲", "9"), ("值班", "丙", "9")}
+        self.assertEqual(morning([asdict(a) for a in actions]), expected)
+        self.assertEqual(second.rows[0].columns["值班"], ["9"])
+        payload["actions"] = [dict(asdict(a), staff_roc_date="") for a in actions]
+        planner.refresh_ambulance_schedule_actions(payload)
+        self.assertEqual(morning(payload["actions"]), expected)
+        second.staff["22"]["name"] = "甲"
+        with self.assertRaises(ValueError):
+            planner.planned_actions(first, None, [], dt.date(2026, 12, 31), [], second)
+
+    def test_work_picker_requires_the_correct_name_for_each_selected_account(self) -> None:
+        import duty_rehearsal as planner
+        people = [{"name": "甲"}, {"name": "乙"}]
+        for names, ok in (("乙,甲", True), ("甲,乙", False), ("甲", False)):
+            result = {"ok": True, "selected": [{"value": "a,甲"}, {"value": "b,乙"}],
+                      "hidManId": "b,a", "areMan": names}
+            with patch.object(planner, "set_form_people", return_value=result):
+                self.assertEqual(planner.set_work_people(None, people)["ok"], ok)
+
+    def test_entry_picker_matches_identity_across_duty_number_changes(self) -> None:
+        import duty_rehearsal as automation
+
+        driver = Mock(current_window_handle="main")
+        driver.execute_script.side_effect = [{"ok": False}, {}]
+        with patch.object(automation, "WebDriverWait"), patch.object(automation._site, "probe"):
+            type(driver).window_handles = unittest.mock.PropertyMock(
+                side_effect=[["main"], ["main", "popup"], ["main", "popup"]])
+            automation.set_entry_people(driver, [{"duty_no": "9", "name": "甲員"}])
+        script = driver.execute_script.call_args_list[0].args[0]
+        harness = r"""
+        const [script, cases] = process.argv.slice(1).map(JSON.parse);
+        const select = new Function(script);
+        const result = cases.map(([people, target]) => {
+          const checks = people.map(([no, id, name]) => ({
+            value: id + ',' + name, checked: false,
+            closest: () => ({innerText: no + ' ' + name, children: [{innerText:no}, {innerText:name}]}),
+            scrollIntoView() {}, click() {this.checked = true}, dispatchEvent() {}
+          }));
+          global.document = {querySelectorAll: () => checks};
+          const r = select([target]);
+          return [r.ok, checks.filter(c => c.checked).map(c => c.value)];
+        });
+        process.stdout.write(JSON.stringify(result));
+        """
+        people = [["9", "b", "乙員"], ["10", "a", "甲員"]]
+        same_name = people + [["12", "c", "甲員"]]
+        target = {"duty_no": "9", "name": "甲員"}
+        cases = [
+            [people, target], [people[::-1], target], [same_name, target],
+            [same_name, dict(target, id="a")], [people, dict(target, id="b")],
+            [people, dict(target, name="甲")], [people, dict(target, name="")],
+            [people[:1], target], [people, dict(target, duty_no="10")],
+        ]
+        result = subprocess.run(["node", "-e", harness, json.dumps(script), json.dumps(cases)],
+                                capture_output=True, text=True, encoding="utf-8", timeout=10, check=True)
+        matched, blocked = [True, ["a,甲員"]], [False, []]
+        self.assertEqual(json.loads(result.stdout), [
+            matched, matched, blocked, matched, blocked, blocked, blocked, blocked, matched,
+        ])
+
     def test_entry_form_uses_picker_person_for_all_four_directions(self) -> None:
         from contextlib import ExitStack
         from itertools import product
@@ -14650,6 +14729,7 @@ class UpdateControllerTests(unittest.TestCase):
                         attempt, LoginSession("27", "user27", "synthetic-password", verified=True)
                     )
                     controller.sessionController.sessionChanged.emit()
+                    controller.dutyController._schedule_data = {"today": {"staff": {"10": {"name": "接班人"}}}}
                     controller.dutyController._last_auto_logout_successor_actor_no = "10"
                     update = controller.updateController
                     update._remote_update_active = True
@@ -14679,11 +14759,11 @@ class UpdateControllerTests(unittest.TestCase):
                                 update._fail_remote_update("更新等待超過 5 分鐘")
                             self.assertFalse(update.remoteUpdateActive)
                             QTest.qWait(1)
-                            resume.assert_called_once_with("10")
+                            resume.assert_called_once_with("10", "接班人")
                             clear_marker.assert_called_once_with()
                             update.stateChanged.emit()
                             QTest.qWait(1)
-                            resume.assert_called_once_with("10")
+                            resume.assert_called_once_with("10", "接班人")
                     finally:
                         controller.dutyExecutionController._entry_active_request_id = None
                         controller.shutdown()
@@ -14713,6 +14793,7 @@ class UpdateControllerTests(unittest.TestCase):
 
             try:
                 login("27")
+                controller.dutyController._schedule_data = {"today": {"staff": {"10": {"name": "接班人"}}}}
                 controller.dutyController._last_auto_logout_successor_actor_no = "10"
                 with patch.object(update, "_check_remote_stage"), patch.object(
                     update, "_send_remote_status", return_value=False
@@ -14727,7 +14808,7 @@ class UpdateControllerTests(unittest.TestCase):
                     self.assertFalse(update.updateDeferred)
                     self.assertIn("1 筆到點自動登打", report.call_args.args[1])
                     update._remote_process_launcher.assert_not_called()
-                    resume.assert_called_once_with("10")
+                    resume.assert_called_once_with("10", "接班人")
                     clear_marker.assert_called_once_with()
 
                     controller._discard_background_manual_chain("waiting")
@@ -29649,11 +29730,12 @@ if return_code != 0 or loaded:
             def __init__(self) -> None:
                 self.accounts = [
                     {
-                        "actor_no": "11",
+                        "actor_no": "9",
                         "user_id": "user11",
                         "password": "secret11",
-                        "display_name": "11番 接班人",
-                    }
+                        "display_name": "9番 接班人",
+                    },
+                    {"actor_no": "11", "user_id": "wrong", "password": "dummy", "name": "另一人"},
                 ]
 
             @staticmethod
@@ -29698,7 +29780,10 @@ if return_code != 0 or loaded:
         )
         controller.sessionController.sessionChanged.emit()
 
-        controller.dutyController._last_auto_logout_successor_actor_no = "11"
+        controller.dutyController._repository.current_duty_identity = Mock(
+            return_value={"actor_no": "11", "actor_name": "接班人"})
+        controller.dutyController._schedule_data = {"today": {"staff": {"9": {"name": "接班人"}}}}
+        controller.dutyController._last_auto_logout_successor_actor_no = "9"
         controller.dutyController.autoLogoutRequested.emit("10")
         for _ in range(40):
             if (
@@ -29710,6 +29795,7 @@ if return_code != 0 or loaded:
 
         self.assertTrue(controller.sessionController.isLoggedIn)
         self.assertEqual(controller.sessionController.actorNo, "11")
+        self.assertEqual(controller._session_state.session.user_id, "user11")
         self.assertEqual(controller._session_state.session.login_method, "automatic")
         controller._read_only_acceptance = False
         with patch.object(controller, "_start_operational_sync") as send:

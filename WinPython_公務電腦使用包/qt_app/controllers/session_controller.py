@@ -708,6 +708,14 @@ class SessionController(QObject):
         ]
         return candidates[0] if len(candidates) == 1 else None
 
+    @staticmethod
+    def _saved_person_name(account: dict) -> str:
+        name = str(account.get("name", "") or "").strip()
+        if not name:
+            name = re.sub(r"^\s*\d{1,2}\s*番\s*", "", str(account.get("display_name", "") or "")).strip()
+            name = re.sub(r"^(?:分隊長|副分隊長|小隊長|隊員)\s+", "", name)
+        return "".join(name.split())
+
     def saved_credentials_for_person(self, actor_no: str, actor_name: str) -> tuple[str, str] | None:
         """Match a person independently of duty numbers that change at 08:00."""
 
@@ -716,11 +724,7 @@ class SessionController(QObject):
             return None
         candidates = []
         for account in self._accounts:
-            name = str(account.get("name", "") or "").strip()
-            if not name:
-                name = re.sub(r"^\s*\d{1,2}\s*番\s*", "", str(account.get("display_name", "") or "")).strip()
-                name = re.sub(r"^(?:分隊長|副分隊長|小隊長|隊員)\s+", "", name)
-            if "".join(name.split()) != expected_name:
+            if self._saved_person_name(account) != expected_name:
                 continue
             user_id = str(account.get("user_id", "") or "").strip()
             password = str(account.get("password", "") or "")
@@ -729,13 +733,9 @@ class SessionController(QObject):
         return candidates[0] if len(candidates) == 1 else None
 
     def _actor_no_from_name(self, name: str) -> str:
-        name = str(name or "").strip()
-        for account in self._accounts:
-            account_name = str(account.get("name", "") or "").strip()
-            display_name = str(account.get("display_name", "") or "").strip()
-            if name and (account_name == name or name in display_name):
-                return str(account.get("actor_no", "") or "").strip()
-        return ""
+        expected = "".join(str(name or "").split())
+        matches = [account for account in self._accounts if expected and self._saved_person_name(account) == expected]
+        return str(matches[0].get("actor_no") or "").strip() if len(matches) == 1 else ""
 
     @Slot(int, object)
     def _login_succeeded(self, attempt_id: int, result: LoginResult) -> None:

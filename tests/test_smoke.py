@@ -3049,6 +3049,75 @@ try {
 
         self.assertEqual(module.validate_daily_sheet_assignments(workbook, sheet, 7, set()), [])
 
+    def test_duty_number_sync_checks_leave_by_name_and_preserves_extra_rows(self):
+        module = legacy_duty_sheet_module()
+        workbook = module.openpyxl.Workbook()
+        roster = workbook.active
+        roster.title = "輪休基準表"
+        roster.append(["姓名", "班表欄位", "番號"])
+        roster.append(["主管", "幹部", 1])
+        roster.append(["甲", "隊員", 10])
+        roster.append(["乙", "隊員", 9])
+        roster.append(["丙", "實習生", 29])
+        roster.append([None, "", 30])
+        rows = [{"staff_no": "01", "name": "主管", "leave_type": ""},
+                {"staff_no": "10", "name": "乙", "leave_type": "○"},
+                {"staff_no": "09", "name": " 甲 ", "leave_type": ""},
+                {"staff_no": "31", "name": "其他", "leave_type": ""}]
+        driver = mock.Mock(current_window_handle="main")
+
+        def check():
+            with mock.patch.object(module, "open_duty_number_popup", return_value=("popup", {})), \
+                 mock.patch.object(module, "read_duty_number_leave_rows", return_value=rows), \
+                 mock.patch.object(module.time, "sleep"), mock.patch.object(module, "log_status"):
+                return module.preflight_duty_number_popup(driver, None, ["10", "29"], {"9", "29"}, workbook, {"9"})
+
+        main, (before, after) = check()
+        self.assertEqual(main, "main")
+        self.assertEqual([r["staff_no"] for r in after], ["01", "9", "10", "31"])
+        self.assertEqual([r["staff_no"] for r in before], ["01", "10", "09", "31"])
+        self.assertEqual(module.plan_duty_numbers(workbook, after, {"9", "10"}), after)
+        with self.assertRaisesRegex(RuntimeError, "找不到 Excel 番號 30"):
+            module.plan_duty_numbers(workbook, after, {"30"})
+        rows[2]["leave_type"] = "⊙"
+        with self.assertRaisesRegex(RuntimeError, "休假別"):
+            check()
+        rows[2]["leave_type"] = ""
+        for extra in ({"staff_no": "27", "name": "甲"}, {"staff_no": "9", "name": "丁"}):
+            rows.append(extra)
+            with self.assertRaisesRegex(RuntimeError, "重複"):
+                check()
+            rows.pop()
+        rows[2]["name"] = "丁"
+        with self.assertRaisesRegex(RuntimeError, "找不到|重複"):
+            check()
+        rows[2]["name"] = "甲"
+        roster.append(["甲", "隊員", 27])
+        with self.assertRaisesRegex(RuntimeError, "重複"):
+            check()
+        driver.execute_script.assert_not_called()
+
+    def test_duty_number_sync_requires_fresh_readback_before_external_setup(self):
+        module = legacy_duty_sheet_module()
+        old = [{"staff_no": "9", "name": "甲", "leave_type": ""}]
+        new = [dict(old[0], staff_no="10")]
+        driver = mock.Mock()
+        driver.window_handles = ["main"]
+        for readback, expected in ((old, "回查"), (new, "已進入外勤設定")):
+            with mock.patch.object(module, "read_duty_number_leave_rows", side_effect=[new, readback]), \
+                 mock.patch.object(module, "save_duty_number_popup") as save, \
+                 mock.patch.object(module, "step_prepare_content", return_value=True), \
+                 mock.patch.object(module, "open_duty_number_popup", return_value=("fresh", {})) as reopen, \
+                 mock.patch.object(module, "wait_for_popup_close_and_return_to_main"), \
+                 mock.patch.object(module, "click_duty_external_setup_button_when_ready",
+                                   side_effect=RuntimeError("已進入外勤設定")) as external, \
+                 mock.patch.object(module.time, "sleep"), mock.patch.object(module, "log_status"):
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    module.step_config_popups(driver, mock.Mock(), [], "1", "main", (old, new))
+                save.assert_called_once()
+                reopen.assert_called_once()
+                self.assertEqual(external.called, readback == new)
+
     def test_daily_standby_members_require_blank_duty_number_leave_type(self) -> None:
         module = legacy_duty_sheet_module()
         website_rows = [
@@ -5281,7 +5350,7 @@ try {
                     module, "build_driver", side_effect=AssertionError("測試不得啟動瀏覽器")
                 ) as build_driver, mock.patch.object(
                     module, "retry_duty_number_popup_preflight", side_effect=use_mock_browser
-                ), mock.patch.object(module, "preflight_duty_number_popup", return_value="main"), mock.patch.object(
+                ), mock.patch.object(module, "preflight_duty_number_popup", return_value=("main", None)), mock.patch.object(
                     module, "step_config_popups"
                 ) as configure, mock.patch.object(
                     module, "wait_for_duty_result_grid", return_value=True
@@ -5362,7 +5431,7 @@ try {
                     module, "build_driver", side_effect=AssertionError("測試不得啟動瀏覽器")
                 ) as build_driver, mock.patch.object(
                     module, "retry_duty_number_popup_preflight", side_effect=use_mock_browser
-                ), mock.patch.object(module, "preflight_duty_number_popup", return_value="main") as preflight, mock.patch.object(
+                ), mock.patch.object(module, "preflight_duty_number_popup", return_value=("main", None)) as preflight, mock.patch.object(
                     module, "step_config_popups"
                 ) as configure, mock.patch.object(module, "wait_for_duty_result_grid", return_value=True), mock.patch.object(
                     module, "resolve_duty_annotation_field", return_value={"field_id": "_areMEMO", "frame_path": []}
@@ -5464,7 +5533,7 @@ try {
             module, "ThreadPoolExecutor"
         ), mock.patch.object(module, "build_driver", side_effect=AssertionError("測試不得啟動瀏覽器")) as build_driver, mock.patch.object(
             module, "retry_duty_number_popup_preflight", side_effect=use_mock_browser
-        ), mock.patch.object(module, "preflight_duty_number_popup", return_value="main"), mock.patch.object(
+        ), mock.patch.object(module, "preflight_duty_number_popup", return_value=("main", None)), mock.patch.object(
             module, "step_config_popups"
         ), mock.patch.object(module, "wait_for_duty_result_grid", return_value=True), mock.patch.object(
             module, "resolve_duty_annotation_field", return_value={"field_id": "_areMEMO", "frame_path": []}
@@ -9437,7 +9506,7 @@ process.stdout.write(JSON.stringify({result, state}));
             for name, options in {
                 "ThreadPoolExecutor": {}, "log_status": {},
                 "retry_duty_number_popup_preflight": {"side_effect": use_mock_browser},
-                "preflight_duty_number_popup": {"return_value": "main"},
+                "preflight_duty_number_popup": {"return_value": ("main", None)},
                 "expected_on_duty_numbers": {"return_value": ["1", "2", "8", "9", "16", "20", "28", "30", "31"]},
                 "resolve_duty_annotation_field": {"return_value": {"field_id": "_areMEMO", "frame_path": [0]}},
                 "step_config_popups": {}, "wait_for_duty_result_grid": {"return_value": True},
@@ -10379,7 +10448,7 @@ process.stdout.write(JSON.stringify([out,clicks]));
                 "click_duty_query_button_when_ready": {},
                 "wait_for_duty_query_completion": {"side_effect": ["existing", "setup", "existing"]},
                 "preflight_duty_number_popup": ({"side_effect": module.DutyNumberPopupOpenError({})}
-                    if popup_failure else {"return_value": "main"}),
+                    if popup_failure else {"return_value": ("main", None)}),
                 "wait_for_duty_result_grid": {"return_value": True}, "step_navigate_to_task_table": {},
                 "step_open_mission_vehicle_settings": {"return_value": True}, "step_select_vehicles_popup": {},
                 "start_duty_postback": {"return_value": "saved-token"},
@@ -10470,7 +10539,7 @@ class DutyAmbulanceSplitTests(unittest.TestCase):
             for name, options in {
                 "ThreadPoolExecutor": {}, "log_status": {},
                 "retry_duty_number_popup_preflight": {"side_effect": use_mock_browser},
-                "preflight_duty_number_popup": {"return_value": "main"},
+                "preflight_duty_number_popup": {"return_value": ("main", None)},
                 "step_config_popups": {}, "wait_for_duty_result_grid": {"return_value": True},
                 "resolve_duty_annotation_field": {"return_value": {"field_id": "_areMEMO", "frame_path": []}},
                 "start_duty_postback": {"return_value": "saved-token"},

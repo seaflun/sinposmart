@@ -72,15 +72,7 @@ def actor_identity_from_name(
         for actor_no, info in staff.items()
         if "".join(str(info.get("name", "") or "").split()) == normalized_name
     ]
-    if len(exact) == 1:
-        return exact[0]
-    contained = [
-        (str(actor_no or "").strip(), str(info.get("name", "") or "").strip())
-        for actor_no, info in staff.items()
-        if (staff_name := "".join(str(info.get("name", "") or "").split()))
-        and (staff_name in normalized_name or normalized_name in staff_name)
-    ]
-    return contained[0] if len(contained) == 1 else ("", "")
+    return exact[0] if len(exact) == 1 else ("", "")
 
 
 class ScheduleCaptureService:
@@ -249,7 +241,14 @@ class ScheduleCaptureService:
             yesterday = target - timedelta(days=1)
             stage = "yesterday_duty_sheet"
             yesterday_sheet = automation.query_duty_sheet(driver, automation.roc_date(yesterday))
-            identity_staff = {**yesterday_sheet.staff, **today_sheet.staff}
+            # An outgoing person can be absent today. Never reuse a reassigned number
+            # or add the old number of someone already listed under a new one.
+            identity_staff = dict(today_sheet.staff)
+            current_names = {"".join(str(info.get("name") or "").split()) for info in identity_staff.values()}
+            for number, info in yesterday_sheet.staff.items():
+                name = "".join(str(info.get("name") or "").split())
+                if name and name not in current_names:
+                    identity_staff.setdefault(number, info)
             authenticated_actor_no, authenticated_actor_name = actor_identity_from_name(
                 identity_staff,
                 request.actor_name,

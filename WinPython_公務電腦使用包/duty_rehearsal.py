@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 from contextlib import suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
@@ -491,12 +491,10 @@ def set_people_direct(driver: webdriver.Chrome, people: list[Any]) -> dict[str, 
         const selected = [];
         const missing = [];
         for (const target of targets) {
-          const person = available.find(p =>
-            (target.id && p.id === target.id) ||
-            (target.name && (p.name === target.name || p.name.includes(target.name) || target.name.includes(p.name)))
+          const matches = available.filter(p =>
+            target.name && p.name === target.name && (!target.id || p.id === target.id)
           );
-          if (person) selected.push({...target, ...person});
-          else if (target.id && target.name) selected.push(target);
+          if (matches.length === 1) selected.push(matches[0]);
           else missing.push(target.name || target.id);
         }
 
@@ -513,7 +511,7 @@ def set_people_direct(driver: webdriver.Chrome, people: list[Any]) -> dict[str, 
           const selMan = document.getElementById('_selMan');
           if (selMan) {
             const option = Array.from(selMan.options || []).find(opt =>
-              String(opt.value || '').split(',')[0].trim() === selected[0].id ||
+              String(opt.value || '').split(',')[0].trim() === selected[0].id &&
               String(opt.text || '').trim() === selected[0].name
             );
             if (option) selMan.value = option.value;
@@ -579,23 +577,15 @@ def select_people_via_popup(driver: webdriver.Chrome, people: list[Any]) -> dict
         }));
 
         for (const target of targets) {
-          const box = checks.find(el => {
+          // 番號可能已換成次月名冊，只接受唯一符合姓名及已知帳號的人員。
+          const matches = checks.filter(el => {
             const parts = String(el.value || '').split(',');
             const id = parts[0].trim();
             const personName = parts.slice(1).join(',').trim();
-            const row = el.closest('tr');
-            const rowText = String(row?.innerText || el.parentElement?.innerText || '');
-            const cells = Array.from(row?.children || []).map(cell => String(cell.innerText || '').trim());
-            return (target.id && id === target.id) ||
-                   (target.dutyNo && cells.some(text => text === target.dutyNo)) ||
-                   (target.name && personName && (
-                     personName === target.name ||
-                     personName.includes(target.name) ||
-                     target.name.includes(personName) ||
-                     rowText.includes(target.name)
-                   ));
+            return id && target.name && personName === target.name && (!target.id || id === target.id);
           });
-          if (box) {
+          const box = matches.length === 1 ? matches[0] : null;
+          if (box && !box.disabled) {
             box.scrollIntoView({block: 'center'});
             if (!box.checked) box.click();
             box.dispatchEvent(new Event('change', {bubbles: true}));
@@ -686,7 +676,17 @@ def set_entry_people(driver: webdriver.Chrome, names: list[str], fallback_popup:
 
 
 def set_work_people(driver: webdriver.Chrome, people: list[Any], fallback_popup: bool = True) -> dict[str, Any]:
-    return set_form_people(driver, people, fallback_popup)
+    result = set_form_people(driver, people, fallback_popup)
+    if result.get("ok"):
+        selected = result.get("selected", [])
+        ids = [str(item.get("id") or item.get("value", "").split(",")[0]).strip() for item in selected]
+        names = [str(item.get("name", "") if isinstance(item, dict) else item).strip() for item in people]
+        actual_ids = [v.strip() for v in result.get("hidManId", "").split(",")]
+        actual_names = [v.strip() for v in result.get("areMan", "").split(",")]
+        result["ok"] = (len(set(ids)) == len(ids) == len(names) == len(actual_ids) == len(actual_names)
+                        and "" not in ids and "" not in names
+                        and sorted(zip(ids, names)) == sorted(zip(actual_ids, actual_names)))
+    return result
 
 
 # Form controls and submit helpers
@@ -1209,6 +1209,8 @@ def fill_work_log_form_for_test(
     fill_result["content"] = content_result
 
     people_result = set_work_people(driver, people, fallback_popup=True) if people else {"ok": False, "missing": []}
+    if people and not people_result.get("ok"):
+        raise WorkLogFormValidationError("工作表單服勤人員無法唯一核對，已停止送出。", field_codes=("people",))
     if fields.get("事由"):
         verification = verify_work_log_reason_field(driver, fields, reason_result)
         fill_result["reason_verification"] = verification
@@ -3423,6 +3425,39 @@ def physical_entry_key(base_date: date, action: PlannedAction) -> tuple[str, dat
     )
 
 
+def adjacent_roster_numbers(source: DutySheet | None, today: DutySheet) -> dict[str, str]:
+    """Only translate adjacent shifts into the planning day's numbers, never modify the source."""
+    if not source or not source.staff or not today.staff:
+        return {}
+
+    def names(sheet):
+        return {no: "".join(str(info.get("name") or "").split()) for no, info in sheet.staff.items()}
+
+    before, current = names(source), names(today)
+    if before == current:
+        return {}
+    by_name = {name: no for no, name in current.items()}
+    moved = any(name and name in by_name and by_name[name] != no for no, name in before.items())
+    if not moved and not any(before[no] != current[no] for no in before.keys() & current.keys()):
+        return {}
+    if (not source.staff_complete or not today.staff_complete or "" in by_name
+            or len(by_name) != len(current) or len(set(before.values())) != len(before)
+            or set(before.values()) != set(by_name)):
+        raise ValueError("跨日番號變動，兩日名冊的完整姓名無法一對一核對，請確認勤務表。")
+    return {no: by_name[name] for no, name in before.items()}
+
+
+def aligned_shift(sheet: DutySheet | None, numbers: dict[str, str]) -> DutySheet | None:
+    if not numbers or not sheet:
+        return sheet
+
+    def translate(columns):
+        return {key: [numbers.get(no, no) for no in values] for key, values in columns.items()}
+
+    return replace(sheet, rows=[replace(row, columns=translate(row.columns)) for row in sheet.rows],
+                   summary=translate(sheet.summary), staff={numbers[no]: info for no, info in sheet.staff.items()})
+
+
 def planned_actions(
     today: DutySheet,
     yesterday: DutySheet | None,
@@ -3435,6 +3470,11 @@ def planned_actions(
     yesterday_cases = yesterday_cases or []
     work_log_defaults = load_work_log_defaults()
 
+    # Keep actor/target in one roster for attendance, handoff, notices and rest comparisons.
+    yesterday = aligned_shift(yesterday, adjacent_roster_numbers(yesterday, today))
+    original_tomorrow = tomorrow
+    next_numbers = adjacent_roster_numbers(tomorrow, today)
+    tomorrow = aligned_shift(tomorrow, next_numbers)
     # 08 boundary, including rest-start exceptions.
     today_on = active_assignment_numbers(today)
     yesterday_on = active_assignment_numbers(yesterday)
@@ -3767,7 +3807,7 @@ def planned_actions(
         next_morning_sources = {"今日在勤且昨日未在勤", "昨日在勤且今日未在勤", "值班交接"}
         existing_entry_keys = {key for action in actions if (key := physical_entry_key(target, action)) is not None}
         existing_work_keys = {action.duplicate_key for action in actions if action.kind == "work_log" and action.duplicate_key}
-        next_actions = planned_actions(tomorrow, today, [], next_target, today_cases, None)
+        next_actions = planned_actions(original_tomorrow, today, [], next_target, today_cases, None)
         external_departures = [
             action for action in next_actions
             if action.source == "外勤簽出" and action.time == "08:00" and action.date_offset == 0
@@ -3780,12 +3820,20 @@ def planned_actions(
             if external_preview:
                 action.date_offset += 1
                 action.staff_roc_date = tomorrow.roc_date
+                if action.source == "外勤簽出":
+                    action.actor = next_numbers.get(action.actor, action.actor)
             else:
                 if action.source not in next_morning_sources:
                     continue
                 if action.time not in ("06:00", "07:00", "07:55", "08:00", "08:05"):
                     continue
                 action.date_offset = 1
+                if next_numbers:
+                    # Keep the actual next-day radio and duplicate key, resolve people in this GUI's roster.
+                    action.actor = next_numbers.get(action.actor, action.actor)
+                    action.target = next_numbers.get(action.target, action.target)
+                    if "服勤人員" in action.fields:
+                        action.fields["服勤人員"] = [next_numbers[no] for no in action.fields["服勤人員"]]
             if not external_preview and action.kind == "entry_log" and action.target in today_rest_checkouts and action.fields.get("出或入") in ("出", "值退"):
                 continue
             if action.kind == "entry_log":
@@ -3941,6 +3989,9 @@ def refresh_ambulance_schedule_actions(data: dict[str, Any]) -> None:
     by_key = {str(action.get("duplicate_key", "")): action for action in existing
         if action.get("duplicate_key")}
     refreshed_sources = {"外勤簽出", "外勤簽入", "休息簽出", "休息結束", "休息後退勤", "在隊訓練"}
+    if any(adjacent_roster_numbers(sheet_from_payload(key), sheet_from_payload("today"))
+           for key in ("yesterday", "tomorrow")):
+        refreshed_sources.update({"今日在勤且昨日未在勤", "昨日在勤且今日未在勤", "值班交接"})
     actions = []
     generated_keys = set()
     for action in generated:

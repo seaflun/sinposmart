@@ -1771,23 +1771,81 @@ def click_duty_external_setup_button_when_ready(driver, wait):
     return True
 
 
-def read_duty_number_leave_rows(driver):
+def plan_duty_numbers(workbook, website_rows, required_numbers):
+    """按姓名建立整份換號結果，先檢查最終番號，允許互換及連續換號。"""
+    roster = next((sheet for sheet in workbook.worksheets if "輪休" in sheet.title), None)
+    headers = roster_header_columns(roster) if roster is not None else {}
+    if not headers:
+        raise RuntimeError("找不到輪休基準表的姓名及番號，已停止登打。")
+    by_name = {}
+    for row in range(headers["row"] + 1, roster.max_row + 1):
+        text = str(roster.cell(row, headers["no"]).value or "").strip()
+        if not re.fullmatch(r"[0-9]+", text) or int(text) == 0:
+            continue
+        name = normalize_header_text(roster.cell(row, headers["name"]).value)
+        if not name:  # 預留空位若有排勤，仍會由下方缺少人員檢查擋下。
+            continue
+        number = str(int(text))
+        if name in by_name or number in by_name.values():
+            raise RuntimeError(f"輪休基準表 {number} 番姓名或番號重複，已停止登打。")
+        by_name[name] = number
+
+    planned = []
+    seen_names, seen_numbers, matched = set(), set(), set()
+    for row in website_rows:
+        name = normalize_header_text(row["name"])
+        old = row["staff_no"].strip()
+        if not name or name in seen_names:
+            raise RuntimeError("勤務番號維護有空白或重複姓名，已停止登打。")
+        seen_names.add(name)
+        if old and not re.fullmatch(r"[0-9]+", old):
+            raise RuntimeError("勤務番號維護含非數字番號，已停止登打。")
+        current = str(int(old)) if old else ""
+        number = by_name.get(name, current)
+        if number and number in seen_numbers:
+            raise RuntimeError(f"勤務番號維護換號後 {number} 番重複，已停止登打。")
+        seen_numbers.add(number)
+        if name in by_name:
+            matched.add(number)
+        planned.append(dict(row, staff_no=old if current == number else number))
+    missing = (set(required_numbers) | {"1"}) - matched
+    if missing:
+        raise RuntimeError("勤務番號維護依姓名找不到 Excel 番號 " + "、".join(sorted(missing, key=int)) + "，已停止登打。")
+    return planned
+
+
+def read_duty_number_leave_rows(driver, *number_plan):
     _site.probe(driver, "sinposmart_1.read_duty_number_leave_rows.1")
     return driver.execute_script(r"""
         function cellText(cell) {
             return cell ? (cell.innerText || cell.textContent || '').trim() : '';
         }
-        return Array.from(document.querySelectorAll('input[name^="_DESIGNATION"]')).map(function(numberInput) {
+        const inputs = Array.from(document.querySelectorAll('input[name^="_DESIGNATION"]'));
+        function readRow(numberInput) {
             var row = numberInput.closest('tr');
             if (!row) return null;
             var nameInput = row.querySelector('input[name^="_hidName"]');
             return {
                 staff_no: (numberInput.value || '').trim(),
                 leave_type: cellText(row.cells[0]),
-                name: nameInput ? (nameInput.value || '').trim() : cellText(row.cells[4])
+                name: (nameInput && nameInput.value.trim()) || cellText(row.cells[4])
             };
-        }).filter(Boolean);
-    """) or []
+        }
+        const [before, after] = arguments;
+        if (before) {
+            if (inputs.length !== before.length || inputs.length !== after.length) return [];
+            for (const [i, input] of inputs.entries()) {
+                const row = readRow(input);
+                if (!row || row.name !== before[i].name || row.staff_no !== before[i].staff_no ||
+                    row.leave_type !== before[i].leave_type) return [];
+                if (row.staff_no !== after[i].staff_no && (input.disabled || input.readOnly)) return [];
+            }
+            inputs.forEach((input, i) => {
+                if (before[i].staff_no !== after[i].staff_no) input.value = after[i].staff_no;
+            });
+        }
+        return inputs.map(readRow).filter(Boolean);
+    """, *number_plan) or []
 
 class DutyNumberPopupOpenError(RuntimeError):
     """The read-only duty-number popup preflight did not reach a usable window."""
@@ -1908,7 +1966,7 @@ def open_duty_number_popup(driver, wait):
     return popup_handle, diagnostic
 
 
-def preflight_duty_number_popup(driver, wait, daily_standby_numbers, excluded_numbers):
+def preflight_duty_number_popup(driver, wait, daily_standby_numbers, excluded_numbers, workbook, crew_numbers):
     main_window = driver.current_window_handle
     _popup_handle, diagnostic = open_duty_number_popup(driver, wait)
     time.sleep(1.5)
@@ -1922,9 +1980,12 @@ def preflight_duty_number_popup(driver, wait, daily_standby_numbers, excluded_nu
         )
         diagnostic["popup_read_error"] = type(error).__name__
         raise DutyNumberPopupOpenError(diagnostic) from error
+    required = {normalize_staff_number(n) for n in daily_standby_numbers}
+    required.difference_update(normalize_staff_number(n) for n in excluded_numbers)
+    planned = plan_duty_numbers(workbook, leave_rows, required | crew_numbers)
     leave_issues = validate_daily_standby_against_duty_number_leave_types(
         daily_standby_numbers,
-        leave_rows,
+        planned,
         excluded_numbers,
     )
     if leave_issues:
@@ -1934,7 +1995,7 @@ def preflight_duty_number_popup(driver, wait, daily_standby_numbers, excluded_nu
             "Excel 每日備勤與勤務番號維護休假別不一致，已停止登打。\n" + detail
         )
     log_status("✅ 輪休查找通過：每日備勤人員休假別均為空白")
-    return main_window
+    return main_window, (leave_rows, planned)
 
 
 def retry_duty_number_popup_preflight(open_browser, preflight, cleanup=quit_driver, attempts=2):
@@ -1979,6 +2040,23 @@ def retry_duty_number_popup_preflight(open_browser, preflight, cleanup=quit_driv
     raise RuntimeError("勤務番號小視窗預檢未取得瀏覽器。")
 
 
+def verify_saved_duty_numbers(driver, wait, main_window, planned):
+    """儲存後重新開窗讀取，不使用儲存前的輸入值當作成功依據。"""
+    def identities(rows):
+        return sorted((normalize_header_text(row["name"]), row["staff_no"].lstrip("0"),
+                       row["leave_type"].strip()) for row in rows)
+
+    popup, _ = open_duty_number_popup(driver, wait)
+    try:
+        time.sleep(1.5)
+        if identities(read_duty_number_leave_rows(driver)) != identities(planned):
+            raise RuntimeError("勤務番號維護儲存後回查姓名、番號或休假別不符，已停止登打。")
+    finally:
+        driver.close()
+        wait_for_popup_close_and_return_to_main(driver, wait, main_window, popup)
+    log_status("✅ 勤務番號維護已儲存並回查通過")
+
+
 def save_duty_number_popup(driver, wait, daily_commander, main_window):
     popup_window = driver.current_window_handle
     js_select_v2 = f"""
@@ -2017,15 +2095,27 @@ def save_duty_number_popup(driver, wait, daily_commander, main_window):
     )
 
 
-def step_config_popups(driver, wait, out_duty_names, daily_commander, main_window):
+def step_config_popups(driver, wait, out_duty_names, daily_commander, main_window, number_plan=None):
     if len(out_duty_names) > 5:
         raise RuntimeError("外勤項目超過 5 項，無法對應勤務設定第 2–6 欄，已停止登打。")
     # --- 1. 設定勤務番號 ---
     log_status("➡️ 正在設定勤務番號...")
+    if number_plan:
+        before, planned = number_plan
+        if read_duty_number_leave_rows(driver, before, planned) != planned:
+            raise RuntimeError("勤務番號維護名冊已變動或番號無法修改，未儲存。")
+        changes = [f"{a['staff_no'] or '空白'}→{b['staff_no']}" for a, b in zip(before, planned)
+                   if a["staff_no"] != b["staff_no"]]
+        if changes:
+            log_status("勤務番號依 Excel 更新：" + "、".join(changes))
     save_duty_number_popup(driver, wait, daily_commander, main_window)
 
     if not step_prepare_content(driver, wait):
         raise RuntimeError("勤務番號設定後，勤務基準表未重新載入。")
+    if number_plan and changes:
+        verify_saved_duty_numbers(driver, wait, main_window, planned)
+        if not step_prepare_content(driver, wait):
+            raise RuntimeError("勤務番號回查後，勤務基準表未重新載入。")
 
     # --- 2. 設定外勤項目 ---
     log_status(f"➡️ 開始設定外勤項目 (從 Excel 讀取到 {len(out_duty_names)} 項)...")
@@ -3132,6 +3222,7 @@ def start_automation(
         log_status("勤務表截圖與網站登打同步進行...")
         report_stage("browser_start")
         popup_main_window = ""
+        number_plan = None
         annotation_field = None
         delete_dispatched = False
 
@@ -3187,14 +3278,16 @@ def start_automation(
             return candidate
 
         def verify_duty_number_popup(candidate):
-            nonlocal popup_main_window
+            nonlocal popup_main_window, number_plan
             popup_main_window = ""
             report_stage("duty_number_popup_preflight")
-            popup_main_window = preflight_duty_number_popup(
+            popup_main_window, number_plan = preflight_duty_number_popup(
                 candidate,
                 WebDriverWait(candidate, 20),
                 daily_standby_numbers,
                 excluded_numbers,
+                wb,
+                {normalize_staff_number(n) for emergency, _, _ in daily_crews.values() for n in emergency},
             )
 
         driver = retry_duty_number_popup_preflight(
@@ -3211,6 +3304,7 @@ def start_automation(
                 out_names,
                 daily_commander,
                 popup_main_window,
+                number_plan,
             )
 
             wait_for_duty_result_grid(
