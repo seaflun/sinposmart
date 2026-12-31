@@ -24,6 +24,7 @@ class DutyTaskListModel(QAbstractListModel):
     GroupRole = Qt.UserRole + 13
     FullDetailTextRole = Qt.UserRole + 14
     ErrorTextRole = Qt.UserRole + 15
+    StatusHintRole = Qt.UserRole + 16
 
     _ROLE_NAMES = {
         TaskIndexRole: QByteArray(b"taskIndex"),
@@ -41,6 +42,7 @@ class DutyTaskListModel(QAbstractListModel):
         GroupRole: QByteArray(b"group"),
         FullDetailTextRole: QByteArray(b"fullDetailText"),
         ErrorTextRole: QByteArray(b"errorText"),
+        StatusHintRole: QByteArray(b"statusHint"),
     }
     _ROLE_KEYS = {
         TaskIndexRole: "taskIndex",
@@ -58,6 +60,7 @@ class DutyTaskListModel(QAbstractListModel):
         GroupRole: "group",
         FullDetailTextRole: "fullDetailText",
         ErrorTextRole: "errorText",
+        StatusHintRole: "statusHint",
     }
 
     def __init__(self, parent=None) -> None:

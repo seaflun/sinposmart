@@ -578,6 +578,19 @@ def _case_location_without_incident_note(value: str) -> str:
     return location
 
 
+def _incident_display_kind(reason: str) -> str:
+    value = clean(unescape(reason))
+    case = _CASE_CATEGORY.match(value)
+    category = case.group(1) if case else value
+    if category.startswith(("緊急救護", "救護")):
+        return "救護"
+    if re.match(r"^(?:[一二三四五1-5]級)?(?:火警|火災)", category):
+        return "火警"
+    if category.startswith(("救災", "災害搶救", "其他類災害")):
+        return "救災"
+    return ""
+
+
 def find_open_external_assignment(
     rows: list[str],
     target_date: str,
@@ -590,6 +603,7 @@ def find_open_external_assignment(
     end_at: datetime | None = None,
     time_order_warnings: list[str] | None = None,
     known_open_at: datetime | None = None,
+    display_details: dict[str, str] | None = None,
 ) -> str | None:
     target_name = staff.get(str(action.get("target", "")), {}).get("name", "")
     if not target_name:
@@ -608,6 +622,7 @@ def find_open_external_assignment(
             return None
     events: list[tuple[datetime, bool, tuple[str, ...] | None]] = []
     case_events: dict[tuple[str, ...], tuple[set[datetime], set[datetime]]] = {}
+    departures_for_display = []
     for row in rows:
         if not row_has_primary_person(row, target_name):
             continue
@@ -648,6 +663,8 @@ def find_open_external_assignment(
                 (departures if is_out else returns).add(row_at)
                 break
         events.append((row_at, is_out, case_key))
+        if is_out and display_details is not None:
+            departures_for_display.append((row_at, case_key, reason))
     closed_departures: set[tuple[datetime, tuple[str, ...]]] = set()
     for case_key, (departures, returns) in case_events.items():
         # Only one distinct pair can prove a case has returned.
@@ -696,6 +713,11 @@ def find_open_external_assignment(
             active_at = row_at
         else:
             active_at = None
+    if active_at is not None and display_details is not None:
+        kinds = {_incident_display_kind(reason) for at, key, reason in departures_for_display
+                 if at == active_at and (at, key) not in closed_departures}
+        if len(kinds) == 1 and "" not in kinds:
+            display_details["incident_kind"] = kinds.pop()
     return active_at.isoformat(timespec="minutes") if active_at is not None else None
 
 

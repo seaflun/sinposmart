@@ -971,6 +971,7 @@ class DutySubmissionService:
             **checker_kwargs,
         ):
             return None
+        display_details: dict[str, str] = {}
         entry_at = find_open_external_assignment(
             rows,
             action_date,
@@ -981,8 +982,9 @@ class DutySubmissionService:
             start_at=query_range.get("start_at") if query_range else None,
             end_at=query_range.get("end_at") if query_range else None,
             known_open_at=known_open_at,
+            display_details=display_details,
         )
-        return {"unreturned_entry_at": entry_at} if entry_at else {}
+        return {"unreturned_entry_at": entry_at, **display_details} if entry_at else {}
 
     @staticmethod
     def _return_evidence_issues(

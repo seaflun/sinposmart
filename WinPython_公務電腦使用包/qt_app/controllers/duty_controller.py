@@ -2163,6 +2163,7 @@ class DutyController(QObject):
                 queue_id,
                 str(action.get("target") or ""),
                 str(comparison.get("unreturned_entry_at") or ""),
+                str(comparison.get("incident_kind") or ""),
             )
         record, resolved = self._unreturned_return_queue.complete_action(
             queue_id,
@@ -2314,6 +2315,7 @@ class DutyController(QObject):
                 owner_actor_no=self._actor_no,
                 unreturned_entry_at=unreturned_entry_at,
                 unreturned_actor_no=str(action.get("target") or ""),
+                incident_kind=str(comparison.get("incident_kind") or "") if isinstance(comparison, Mapping) else "",
             )
             self._external_return_queue_ids_by_action_index[action_index] = str(record["queue_id"])
             self._retry_after[action_index] = datetime.now() + timedelta(minutes=5)
@@ -2742,8 +2744,43 @@ class DutyController(QObject):
             schedule_data=self._schedule_data,
         )
 
+    def _decorate_unreturned_rows(self, rows: list[dict[str, Any]]) -> None:
+        for row in rows:
+            if row.get("statusText") != "未返隊暫停":
+                continue
+            index = row["taskIndex"]
+            queue_id = self._external_return_queue_ids_by_action_index.get(index)
+            if not queue_id:
+                continue
+            record = self._unreturned_return_queue.get(queue_id)
+            if not record:
+                continue
+            action = self._actions[index]
+            actor = str(record.get("blocked_actor_no") or "")
+            departures = record.get("known_departures", {})
+            if not actor or not departures.get(actor):
+                continue
+            kind = record.get("departure_kinds", {}).get(actor)
+            if kind not in ("救護", "火警", "救災"):
+                kind = ""
+            handoff = record.get("record_type") == "handoff_group"
+            incoming = action.get("kind") == "entry_log" and action.get("fields", {}).get("出或入") == "值班"
+            if handoff and (not incoming or str(action.get("target")) != actor):
+                row["statusText"] = f"等待{actor}番返隊"
+            elif kind:
+                row["statusText"] = f"{kind}未返隊"
+            hint = [f"{actor}番 · {kind or '案件類別待確認'}"]
+            for label, value in (("出勤時間", departures[actor]), ("下次查詢", record.get("next_retry_at"))):
+                try:
+                    at = datetime.fromisoformat(str(value))
+                except ValueError:
+                    continue
+                hint.append(f"{label}　{at:%m/%d %H:%M}")
+            row["statusHint"] = "\n".join(hint)
+
     def _refresh_projection(self) -> None:
         rows = project_duty_tasks(self._actions, self._projection_state())
+        self._decorate_unreturned_rows(rows)
         self._task_model.replace_tasks(rows)
         summary_rows = project_audit_tasks(
             self._actions,
@@ -2777,6 +2814,7 @@ class DutyController(QObject):
             status_filter=self._audit_status_filter,
             schedule_data=self._schedule_data,
         )
+        self._decorate_unreturned_rows(audit_rows)
         self._audit_model.replace_tasks(audit_rows)
         self._refresh_due_tasks(emit_signal=False)
         self.scheduleChanged.emit()
@@ -3435,8 +3473,9 @@ class DutyController(QObject):
         )
         action = request.schedule_data["actions"][request.action_index]
         blocked_actor_no = str(action.get("target") or "").strip()
+        incident_kind = str(comparison.get("incident_kind") or "") if isinstance(comparison, Mapping) else ""
         if queue_id:
-            self._unreturned_return_queue.remember_departure(queue_id, blocked_actor_no, unreturned_entry_at)
+            self._unreturned_return_queue.remember_departure(queue_id, blocked_actor_no, unreturned_entry_at, incident_kind)
             record = self._unreturned_return_queue.defer(queue_id, self._actor_no)
         else:
             record, created = self._unreturned_return_queue.pause_group(
@@ -3445,6 +3484,7 @@ class DutyController(QObject):
                 owner_actor_no=self._actor_no,
                 unreturned_entry_at=unreturned_entry_at,
                 unreturned_actor_no=blocked_actor_no,
+                incident_kind=incident_kind,
             )
             queue_id = str(record.get("queue_id") or "")
             if created:

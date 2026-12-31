@@ -153,6 +153,7 @@ Rectangle {
                 required property string detailText
                 required property string peopleText
                 required property string statusText
+                required property string statusHint
                 required property string statusTone
                 required property string actorText
                 required property string targetText
@@ -274,6 +275,11 @@ Rectangle {
                         Layout.preferredHeight: implicitHeight
                         tone: taskRow.statusTone
                         statusText: taskRow.statusText
+                        HoverHandler { id: statusHover }
+                        ToolTip.visible: statusHover.hovered && taskRow.statusHint.length > 0
+                        ToolTip.text: taskRow.statusHint
+                        ToolTip.delay: 400
+                        ToolTip.timeout: 10000
                     }
                 }
 

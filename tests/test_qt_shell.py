@@ -6483,7 +6483,12 @@ process.stdout.write(JSON.stringify({result,state:controls.map(c=>({id:c.id,tagN
             with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
                 departed = ["115/11/01 08:15", "測試單位", "測試16", "隊員", "出", "否", reason]
                 service, request, fill = self._entry_evidence_fixture(directory, [departed])
-                self.assertEqual(service.execute(request).status, expected)
+                result = service.execute(request)
+                self.assertEqual(result.status, expected)
+                if expected == "paused_external":
+                    kind = next((label for word, label in (("救護", "救護"), ("火災", "火警"),
+                                ("火警", "火警"), ("災害", "救災"), ("救災", "救災")) if word in reason), "")
+                    self.assertEqual(result.comparison.get("incident_kind", ""), kind)
                 fill.assert_not_called()
 
     def test_ordinary_external_return_does_not_close_an_open_fire_departure(self) -> None:
@@ -22205,6 +22210,7 @@ if return_code != 0 or loaded:
                 "detailText",
                 "peopleText",
                 "statusText",
+                "statusHint",
                 "statusTone",
                 "selected",
                 "actorText",
@@ -22222,6 +22228,7 @@ if return_code != 0 or loaded:
         self.assertEqual(model.rowCount(), 1)
         self.assertEqual(model.data(model.index(0, 0), model.TaskIndexRole), 7)
         self.assertEqual(model.data(model.index(0, 0), model.TimeTextRole), "08:00")
+        self.assertEqual(model.data(model.index(0, 0), model.StatusHintRole), "")
         self.assertTrue(model.data(model.index(0, 0), model.SelectedRole))
 
         reset_spy = QSignalSpy(model.modelReset)
@@ -31317,12 +31324,22 @@ if return_code != 0 or loaded:
             actions = [{"kind": "entry_log", "time": "10:00", "actor": "9", "target": target,
                         "source": "值班交接", "fields": {"出或入": outin}}
                        for target, outin in (("9", "值退"), ("16", "值班"))]
+            actions.append({"kind": "work_log", "time": "10:00", "actor": "9", "target": "9",
+                            "source": "值班交接", "fields": {"工作時間": "10:00", "處理情形": "交接完成"}})
             controller.replace_schedule_data({"target_date": "1151101", "actions": actions,
                                              "today": {"staff": {"9": {}, "16": {}}}})
             request = controller._handoff_preflight_requests("fixture", "fixture", actions,
-                group_id="fixture-group", group_indices=(0, 1), trigger_type="due", submit_at=datetime(2026, 11, 1, 10))[0]
-            controller.handle_handoff_preflight_paused(request, {"unreturned_entry_at": "2026-11-01T08:15"})
+                group_id="fixture-group", group_indices=(0, 1, 2), trigger_type="due", submit_at=datetime(2026, 11, 1, 10))[0]
+            controller.handle_handoff_preflight_paused(request, {"unreturned_entry_at": "2026-11-01T08:15",
+                                                                 "incident_kind": "火警"})
             record = queue.active_records()[0]
+            model = controller.taskModel
+            self.assertEqual(model.data(model.index(0), model.StatusTextRole), "等待16番返隊")
+            self.assertEqual(model.data(model.index(1), model.StatusTextRole), "火警未返隊")
+            self.assertEqual(model.data(model.index(2), model.StatusTextRole), "等待16番返隊")
+            hint = model.data(model.index(0), model.StatusHintRole)
+            for text in ("16番", "08:15", "火警", record["next_retry_at"][11:16]):
+                self.assertIn(text, hint)
             self.assertEqual(record["blocked_actor_no"], "16")
             self.assertEqual(record["known_departures"], {"16": "2026-11-01T08:15"})
             recovery = controller.recovery_submission_requests("fixture", "fixture", record,
@@ -31330,6 +31347,8 @@ if return_code != 0 or loaded:
             self.assertEqual(recovery.schedule_data["_unreturned_return_known_departures"], {"16": "2026-11-01T08:15"})
             controller.handle_handoff_preflight_paused(recovery, {"unreturned_entry_at": "2026-11-01T09:15"})
             self.assertEqual(queue.get(record["queue_id"])["known_departures"], {"16": "2026-11-01T09:15"})
+            self.assertEqual(model.data(model.index(1), model.StatusTextRole), "未返隊暫停")
+            self.assertNotIn("火警", model.data(model.index(1), model.StatusHintRole))
 
     def test_single_return_recovery_pause_persists_the_new_departure(self):
         from app_core.duty_task_projection import action_completion_key
@@ -31344,8 +31363,10 @@ if return_code != 0 or loaded:
             self.addCleanup(controller.shutdown)
             controller.set_actor_no("9")
             controller.handle_external_return_queue_result(record["queue_id"], action, "paused_external",
-                action_completion_key(action), comparison={"unreturned_entry_at": "2026-11-01T08:15"})
+                action_completion_key(action), comparison={"unreturned_entry_at": "2026-11-01T08:15",
+                                                          "incident_kind": "救護"})
             reopened = UnreturnedReturnQueue(Path(directory)).get(record["queue_id"])
+            self.assertEqual(reopened["departure_kinds"], {"16": "救護"})
             self.assertEqual(reopened["known_departures"], {"16": "2026-11-01T08:15"})
             self.assertEqual(reopened["blocked_actor_no"], "16")
 

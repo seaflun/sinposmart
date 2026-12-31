@@ -80,6 +80,7 @@ class UnreturnedReturnQueue:
         now: datetime | None = None,
         unreturned_entry_at: str = "",
         unreturned_actor_no: str = "",
+        incident_kind: str = "",
     ) -> tuple[dict[str, Any], bool]:
         """Store one paused action once and return whether it was newly created."""
 
@@ -98,7 +99,7 @@ class UnreturnedReturnQueue:
             None,
         )
         if existing is not None:
-            self.remember_departure(str(existing["queue_id"]), blocked_actor_no, normalized_entry_at)
+            self.remember_departure(str(existing["queue_id"]), blocked_actor_no, normalized_entry_at, incident_kind)
             return dict(existing), False
         queue_id = uuid4().hex
         record = {
@@ -109,6 +110,7 @@ class UnreturnedReturnQueue:
             "unreturned_entry_at": normalized_entry_at,
             "blocked_actor_no": blocked_actor_no,
             "known_departures": {blocked_actor_no: normalized_entry_at} if blocked_actor_no and normalized_entry_at else {},
+            "departure_kinds": {blocked_actor_no: incident_kind} if blocked_actor_no and normalized_entry_at and incident_kind else {},
             "action": self._json_mapping(action),
             "schedule_context": self._schedule_context(schedule_data),
             "origin_actor_no": str(owner_actor_no or "").strip(),
@@ -132,6 +134,7 @@ class UnreturnedReturnQueue:
         now: datetime | None = None,
         unreturned_entry_at: str = "",
         unreturned_actor_no: str = "",
+        incident_kind: str = "",
     ) -> tuple[dict[str, Any], bool]:
         """Store one handoff group so every related item pauses and retries together."""
 
@@ -154,7 +157,7 @@ class UnreturnedReturnQueue:
             None,
         )
         if existing is not None:
-            self.remember_departure(str(existing["queue_id"]), blocked_actor_no, normalized_entry_at)
+            self.remember_departure(str(existing["queue_id"]), blocked_actor_no, normalized_entry_at, incident_kind)
             return dict(existing), False
         queue_id = uuid4().hex
         record = {
@@ -167,6 +170,7 @@ class UnreturnedReturnQueue:
             "unreturned_entry_at": normalized_entry_at,
             "blocked_actor_no": blocked_actor_no,
             "known_departures": {blocked_actor_no: normalized_entry_at} if blocked_actor_no and normalized_entry_at else {},
+            "departure_kinds": {blocked_actor_no: incident_kind} if blocked_actor_no and normalized_entry_at and incident_kind else {},
             "actions": group_actions,
             "schedule_context": self._schedule_context(schedule_data),
             "origin_actor_no": str(owner_actor_no or "").strip(),
@@ -181,7 +185,9 @@ class UnreturnedReturnQueue:
         self._write_records()
         return dict(record), True
 
-    def remember_departure(self, queue_id: str, actor_no: str, entry_at: str) -> dict[str, Any] | None:
+    def remember_departure(
+        self, queue_id: str, actor_no: str, entry_at: str, incident_kind: str = "",
+    ) -> dict[str, Any] | None:
         """Keep observed departures attached to the checked person across retries."""
 
         record = self._records.get(str(queue_id or ""))
@@ -191,6 +197,11 @@ class UnreturnedReturnQueue:
         entry_at = str(entry_at or "").strip()
         if actor_no and entry_at:
             departures = dict(record.get("known_departures", {}))
+            kinds = record.setdefault("departure_kinds", {})
+            if incident_kind:
+                kinds[actor_no] = incident_kind
+            elif departures.get(actor_no) != entry_at:
+                kinds.pop(actor_no, None)
             departures[actor_no] = entry_at
             record["known_departures"] = departures
             record["blocked_actor_no"] = actor_no
@@ -215,6 +226,7 @@ class UnreturnedReturnQueue:
                 return
         departures = dict(record.get("known_departures", {}))
         departures.pop(actor_no, None)
+        record.get("departure_kinds", {}).pop(actor_no, None)
         record["known_departures"] = departures
         record["unreturned_entry_at"] = min(departures.values(), default="")
         if str(record.get("blocked_actor_no") or "") == actor_no:
@@ -335,6 +347,8 @@ class UnreturnedReturnQueue:
         record["known_departures"] = {key: value for key, value in dict(record.get("known_departures", {})).items()
                                       if key in incoming}
         record["blocked_actor_no"] = next(iter(record["known_departures"]), "")
+        record["departure_kinds"] = {key: value for key, value in record.get("departure_kinds", {}).items()
+                                     if key in record["known_departures"]}
         record["unreturned_entry_at"] = min(record["known_departures"].values(), default="")
         record.pop("handoff_attempt_at", None)
         self._write_records()
