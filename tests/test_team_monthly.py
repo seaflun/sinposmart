@@ -128,6 +128,28 @@ class TestTeam(unittest.TestCase):
         top[23]="休4"
         self.assertFalse(cases())
 
+    def test_continuous_leave_preserves_duty_prefix(self):
+        top,lower=[""]*31,[""]*31
+        days=(15,18,19,20,21,22,25)
+        plan=(23,"甲","隊員",{d:"△" for d in days},{})
+        for d in days:
+            top[d-1],lower[d-1]="連△","△"
+        pair=("隊員",top,lower)
+        for opened in (False,True):
+            self.assertEqual(team.revision_items(plan,pair,{},116,1,(),attendance=True,
+                             today=20270101,open_sheet=opened),((),[]))
+        stale=dict(no=23,name="甲",role="隊員",day=15,top="連△",lower="△",
+                   target="△",attendance=True,hours=[],before="none")
+        with self.assertRaisesRegex(ValueError,"身分、班表或勤務已變動"):
+            full=(23,"甲","隊員",dict(enumerate(lower,1)),{})
+            team.save_schedule(Mock(),Mock(),116,1,full,[stale],pair,Mock(),revision=True)
+        lower[14]="補"
+        lower[17]="△4"
+        choices,blocked=team.revision_items(plan,pair,{},116,1,(),attendance=True,today=20270101)
+        self.assertEqual([(c.day,c.symbol) for c in choices],[(15,"補")])
+        self.assertEqual(len(blocked),1)
+        self.assertIn("18日",blocked[0])
+
     def test_revision_three_way(self):
         pair=("隊員",["○","△","休2","○","○","○","△","○"],["","","","","","停1","",""])
         plan=(3,"甲","隊員",dict(enumerate(["△","○","△","","⊙","△","連△","連○"],1)),

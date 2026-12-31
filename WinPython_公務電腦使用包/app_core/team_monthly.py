@@ -749,8 +749,13 @@ def revision_items(plan,pair,baseline,year,month,protected,allow_future_swap=Fal
         actual = compact(top[d-1])
         # A plain full-day approval wins even when the roster still matches the first row.
         approved = compact(lower[d-1])
+        # 差勤整日假別不帶勤務列的「連」。保留連假與時數，不產生移除前綴的校正。
         if (attendance and approved in WHOLE_LEAVE and actual in WHOLE_LEAVE
-                and actual!=approved and d not in protected and not by_day.get(d)
+                and actual=="連"+approved and not by_day.get(d)
+                and target in (actual,approved)):
+            continue
+        if (attendance and approved in WHOLE_LEAVE and actual in WHOLE_LEAVE
+                and actual not in (approved,"連"+approved) and d not in protected and not by_day.get(d)
                 and (year+1911)*10000+month*100+d>=today):
             choices.append(Revision(d,actual,approved,(),(),role,target,open_sheet=open_sheet,attendance=True))
             continue
@@ -833,7 +838,8 @@ def save_schedule(driver,db,year,month,plan,review,pair,check,*,revision=False,b
         sheet_edit=revision and item.get("open_sheet") is True
         allowed=SHEET_LEAVE|{""} if sheet_edit else (("","○","⊙","△","連△","連○") if revision else ("","○"))
         attendance=(revision and item.get("attendance") is True and expected[d] in WHOLE_LEAVE
-                    and target in WHOLE_LEAVE and expected[d]!=target and target==lower[d-1]==item["lower"])
+                    and target in WHOLE_LEAVE and expected[d] not in (target,"連"+target)
+                    and target==lower[d-1]==item["lower"])
         conversion=revision and not sheet_edit and target=="連公" and expected[d]=="連補" and lower[d-1]=="公8" and item["lower"]=="公8"
         if (item["no"]!=no or item["name"]!=name or (not revision and not item.get("personId")) or item["role"]!=role
                 or d in edits or (not attendance and symbols[d]!=target) or expected[d]!=item["top"]
