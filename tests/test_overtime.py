@@ -1782,6 +1782,31 @@ class TestOvertime(unittest.TestCase):
         p.details={2:[("休息","08–10","2","")]}
         self.assertEqual(estimated_days(p,prior),set())
 
+    def test_stop_lookup_only_for_unresolved_cases(self):
+        from qt_app.overtime_dialog import stop_checks, personal_stop_days
+        p=Person("甲","隊員",["○停1停2"],["停1停2"],"1",
+                 details={1:[("停休","08–09","1","出勤"),("停休","14–16","2","出勤")]})
+        for stats in ([(1,1),(2,0)],[(3,1)],[(3,3)]):
+            p.stats={1:stats}
+            self.assertEqual(personal_stop_days(p,{1}),set())
+            self.assertFalse(stop_checks(p))
+        p.stats={1:[(1,1)]}
+        self.assertEqual(personal_stop_days(p,{1}),{1})
+        from qt_app.overtime_dialog import covered_stops
+        from app_core.overtime_browser import documents
+        from unittest.mock import Mock
+        driver=Mock()
+        rows=[]
+        for number,span in enumerate(("08:00~09:00","14:00~16:00")):
+            row=Mock()
+            cells=[Mock(text=text) for text in (str(number),"新坡分隊","甲","加班(停休)","","2026-12-01 "+span,"核准","")]
+            cells[-1].find_elements.return_value=[Mock()]
+            row.find_elements.return_value=cells
+            rows.append(row)
+        driver.find_elements.return_value=rows
+        self.assertEqual(list(documents(driver,"甲","2026-12",{1},covered={1:covered_stops(p,1)})),["1"])
+        self.assertEqual(stop_checks(p),{1})
+
     def test_stop_summary_precedes_personal_query(self):
         from qt_app.overtime_dialog import process, stop_checks
         from unittest.mock import patch

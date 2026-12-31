@@ -46,6 +46,53 @@ def restore_person(raw):
     return person
 
 
+def covered_stops(p, day):
+    """Only skip forms whose duty periods are uniquely accounted for by statistics."""
+    rows = p.stats.get(day,[])
+    if not rows:
+        return set()
+    details = [(span,str(h)) for kind,span,h,_ in p.details.get(day,[]) if kind=="停休"]
+    periods = []
+    used = set()
+    for span,h in details:
+        m = re.fullmatch(r"(\d{1,2})[-–~～](\d{1,2})",re.sub(r"翌日|:00|\s","",span))
+        if not m or not h.isdecimal() or not 0<int(h)<=24:
+            return set()
+        a,b = map(int,m.groups())
+        slots = {(a+i)%24 for i in range(int(h))}
+        if a>=24 or b>24 or (a+int(h))%24!=b%24 or used & slots:
+            return set()
+        used.update(slots)
+        periods.append((a,b%24))
+    hours = [int(h) for _,h in details]
+    total = sum(hours)
+    if not total or any(sum(map(int,re.findall(r"停(\d+)",cells[day-1])))!=total for cells in (p.top,p.lower)):
+        return set()
+    if len(rows)==1 and rows[0][0]==total:
+        paid = rows[0][1]
+        if type(paid)!=int or not 0<=paid<=total:
+            return set()
+        # Mixed totals cover all periods only if there is exactly one paid subset.
+        ways = {0:1}
+        for h in hours:
+            for n,count in list(ways.items()):
+                ways[n+h] = ways.get(n+h,0)+count
+        return set(periods) if ways.get(paid)==1 else set()
+    grouped = {}
+    for h,paid in rows:
+        if type(h)!=int or type(paid)!=int or paid not in (0,h):
+            return set()
+        grouped.setdefault(h,[]).append(paid)
+    if any(hours.count(h)!=len(amounts) or len(set(amounts))!=1 for h,amounts in grouped.items()):
+        return set()
+    return {span for span,h in zip(periods,hours) if h in grouped}
+
+
+def personal_stop_days(p, days):
+    return {d for d in days if not (covered:=covered_stops(p,d)) or
+            len(covered)!=sum(row[0]=="停休" for row in p.details.get(d,[]))}
+
+
 def stop_checks(p):
     """Resolve uniform usage from statistics and matching duty detail before personal lookup."""
     days = pending_days(p)
@@ -54,7 +101,9 @@ def stop_checks(p):
             approved = p.approvals.get(d,[])
             paid = sum(a[0] for a in approved if a[1]=="超勤加班費")
             detail = [str(h) for kind,_,h,_ in p.details.get(d,[]) if kind=="停休"]
-            if not approved:
+            if not approved and d in days and not personal_stop_days(p,{d}):
+                days.discard(d)
+            elif not approved:
                 # pending_days already checks the two rows, detail total and paid allocation.
                 if not detail or any(not h.isdigit() or int(h)<=0 for h in detail):
                     days.add(d)
@@ -661,6 +710,7 @@ def process(task, auth, root, workbook, progress, cancelled):
                 days = stops & stop_checks(p)
             else:
                 days = stops if action=="verify" else stop_checks(p)
+            days = personal_stop_days(p,days)
             if days:
                 prior = next((raw for raw in old.get("people",[]) if (raw.get("manualStops") or raw.get("stopBalance"))
                               and same_person(raw,p.name,p.number,directory) and raw["name"]==p.name),None)
@@ -707,6 +757,9 @@ def process(task, auth, root, workbook, progress, cancelled):
                 # Keep application text in memory only, for this verified employee and run.
                 if any(kind not in ("補","△") for kind in leave.values()):
                     options["reasons"] = {}
+                covered = {day:spans for day in days if (spans:=covered_stops(p,day))}
+                if covered:
+                    options["covered"] = covered
                 results = personal(root, p.name, year, month, days, progress, cancelled, *extra, **options)
                 supplements = options.get("supplemental", {})
                 notice_reasons[p.name] = {day:title for day,title in options.get("reasons",{}).items()
@@ -1525,7 +1578,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.29.1944"
+WORKER_VERSION = "2026.12.31.1227"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

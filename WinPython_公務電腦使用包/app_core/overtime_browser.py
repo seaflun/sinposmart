@@ -1113,7 +1113,7 @@ def combined_rows(body, rows, name, doc, period):
     return result if start==end else []
 
 
-def documents(driver, name, prefix, wanted, form="加班(停休)"):
+def documents(driver, name, prefix, wanted, form="加班(停休)", *, covered=None):
     rows = driver.find_elements(By.CSS_SELECTOR, "tr")
     found = {}
     for row in rows:
@@ -1126,6 +1126,11 @@ def documents(driver, name, prefix, wanted, form="加班(停休)"):
             continue
         if not period.startswith(prefix) or not period[8:10].isdigit() or int(period[8:10]) not in wanted:
             continue
+        if covered and form=="加班(停休)":
+            times = re.findall(r"(?<!\d)([01]\d|2[0-3]):(\d\d)(?!\d)",period)
+            if (len(times)==2 and all(m=="00" for _,m in times)
+                    and tuple(int(h) for h,_ in times) in covered.get(int(period[8:10]),())):
+                continue
         buttons = cells[-1].find_elements(By.CSS_SELECTOR, "input[type=image],a,button")
         if doc and len(buttons) == 1 and cells[-1].is_displayed():
             found[doc] = (period if form=="綜合假單" else period[:10], buttons[0])
@@ -1414,7 +1419,7 @@ def supplemental_stops(rows, name, year, month, wanted, periods):
 
 
 def completed_records(driver, name, year, month, wanted, check, leave=None, public_leave=None, warnings=None, reasons=None,
-                      *, supplemental=None, entry_timeout=30):
+                      *, supplemental=None, entry_timeout=30, covered=None):
     from selenium.common.exceptions import StaleElementReferenceException, NoSuchFrameException
     wait = WebDriverWait(driver, 30, ignored_exceptions=(StaleElementReferenceException, NoSuchFrameException))
 
@@ -1518,12 +1523,12 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
                         stage = "綜合假單回列表頁"
                         back.click()
                         lookup("main", listing)
-            selected = documents(driver, name, prefix, wanted)
+            selected = documents(driver, name, prefix, wanted, covered=covered)
             for doc in selected:
                 if doc in seen:
                     continue
                 stage = "核准單檢視"
-                dt, view = lookup("main", lambda: documents(driver, name, prefix, wanted).get(doc))
+                dt, view = lookup("main", lambda: documents(driver, name, prefix, wanted, covered=covered).get(doc))
                 view.click()
                 stage = "本人用途別與時數"
                 def detail():
@@ -1559,7 +1564,7 @@ def completed_records(driver, name, year, month, wanted, check, leave=None, publ
 
 
 def personal(root, name, year, month, wanted, progress, cancelled, leave=None, public_leave=None, warnings=None,
-             *, check_account=None, reasons=None, supplemental=None):
+             *, check_account=None, reasons=None, supplemental=None, covered=None):
     from app_core import login_verifier
 
     def check():
@@ -1607,6 +1612,8 @@ def personal(root, name, year, month, wanted, progress, cancelled, leave=None, p
         # A grant may be withdrawn while the portal is loading a page.
         periods, notes, titles = {}, [], {}
         options = {"supplemental": {}} if supplemental is not None else {}
+        if covered:
+            options["covered"] = covered
         result = completed_records(driver, name, year, month, wanted, check_authorization, leave,
                                    periods if public_leave is not None else None,
                                    notes if warnings is not None else None,
