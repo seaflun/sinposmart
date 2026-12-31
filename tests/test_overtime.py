@@ -7,6 +7,20 @@ from app_core.overtime import audit, defaults, Person, classify
 
 
 class TestOvertime(unittest.TestCase):
+    def test_close_directory_is_versioned_and_rejects_partial_publication(self):
+        from app_core.overtime import publish_month
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with self.assertRaises(ValueError):
+                publish_month(root, "115-12", {}, "a"*32)
+            self.assertFalse(list(root.iterdir()))
+            files={k:k.encode() for k in ("勤務基準表","超勤統計表","備註")}
+            for i in range(1,4):
+                self.assertEqual(publish_month(root,"115-12",files,str(i)*32)["sequence"],i)
+            self.assertEqual(len(list((root/"115年"/"12").glob("*.xlsx"))),9)
+            self.assertEqual((root/"115年"/"12"/"11512勤務基準表-3.xlsx").read_bytes(),files["勤務基準表"])
+
     def test_exact_rest_respects_live_detail_and_target(self):
         from app_core import team_monthly as t
         rt=t.rt

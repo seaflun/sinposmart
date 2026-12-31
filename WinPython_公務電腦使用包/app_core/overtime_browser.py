@@ -2321,3 +2321,63 @@ def check_notices(people, year, month, progress, cancelled, reasons=None):
             # An unavailable mailbox or unreadable PDF must leave the original review open.
             if cancelled():
                 raise InterruptedError from None
+
+
+def filing_downloads(period, leader, credentials, cancelled):
+    """Use the officer session for the two exports only. No sync, save or submission."""
+    import tempfile
+    from duty_rehearsal import login, open_ap, query_authenticated_person_name
+    import rest_time_automation as rt
+    year, month = map(int,period.split("-"))
+    with tempfile.TemporaryDirectory(prefix="sinpo-month-") as folder:
+        driver = background_driver()
+        try:
+            driver.execute_cdp_cmd("Page.setDownloadBehavior",{"behavior":"allow","downloadPath":folder})
+            login(driver,*credentials)
+            actual = rt.current_login_name(driver) or query_authenticated_person_name(driver,credentials[0])
+            if not leader or "".join((actual or "").split())!=leader:
+                raise ValueError("officer identity")
+            wait = WebDriverWait(driver,40)
+            def button(text):
+                if cancelled():
+                    raise InterruptedError
+                if urlsplit(driver.current_url).hostname!="dutymgt.tyfd.gov.tw":
+                    raise ValueError("unexpected export site")
+                return next((e for e in driver.find_elements(By.CSS_SELECTOR,"input[type=button],input[type=submit],button")
+                             if e.is_displayed() and e.is_enabled() and
+                             re.sub(r"\s+","",e.get_attribute("value") or e.text).lower()==text),None)
+
+            def download(label, extension):
+                control=wait.until(lambda _: button(label))
+                control.click()
+                def complete(_):
+                    if cancelled():
+                        raise InterruptedError
+                    paths=list(Path(folder).glob("*."+extension))
+                    if len(paths)==1 and not list(Path(folder).glob("*.crdownload")):
+                        return paths[0]
+                path=wait.until(complete)
+                if not 0<path.stat().st_size<=5000000:
+                    raise ValueError("export size")
+                return path.read_bytes()
+
+            rt.open_duty_base_table(driver)
+            if rt.extract_base_month_from_text(rt.current_page_text(driver))!=(year,month):
+                rt.select_base_month(driver,year,month,acknowledge_alerts=True)
+            if rt.extract_base_month_from_text(rt.current_page_text(driver))!=(year,month):
+                raise ValueError("duty month")
+            duty=download("匯出(ods)","ods")
+            open_ap(driver,"wap119.RPS105030")
+            wait.until(lambda b:"超勤統計表" in b.find_element(By.TAG_NAME,"body").text)
+            for wanted in (year,month):
+                options=[(e,opt) for e in driver.find_elements(By.TAG_NAME,"select") if e.is_displayed()
+                         for opt in Select(e).options if opt.text.strip().isdigit() and int(opt.text.strip())==wanted]
+                (element,option),=options
+                Select(element).select_by_visible_text(option.text)
+            if not any(Select(e).first_selected_option.text.strip()=="新坡分隊"
+                       for e in driver.find_elements(By.TAG_NAME,"select") if e.is_displayed()):
+                raise ValueError("unit")
+            wait.until(lambda _:button("查詢")).click()
+            return duty,download("匯出(xlsx)","xlsx")
+        finally:
+            driver.quit()

@@ -325,3 +325,253 @@ def reports(p, month, rule):
             "\n".join([prefix + "　" + summary, *p.warnings, "公假", *leave, "其他差假", *other,
                        "停休", *stops, "休息遞補", *transfers]),
             "\n".join(f"{prefix}　{x}" for x in stops))
+
+
+# Monthly filing uses the two read-only government exports, never the editable roster.
+def _duty_values(content):
+    from io import BytesIO
+    from zipfile import ZipFile
+    from xml.etree import ElementTree as ET
+    with ZipFile(BytesIO(content)) as archive:
+        if archive.getinfo("content.xml").file_size > 12000000:
+            raise ValueError("oversized duty file")
+        xml = ET.fromstring(archive.read("content.xml"))
+    table = xml.find(".//{*}table")
+    if table is None:
+        raise ValueError("missing table")
+    def repeat(element, axis):
+        key = "{urn:oasis:names:tc:opendocument:xmlns:table:1.0}number-"+axis+"-repeated"
+        return min(256, int(element.get(key, "1")))
+    rows = []
+    for tr in table.findall(".//{*}table-row"):
+        cells = []
+        for cell in tr:
+            if cell.tag.split("}")[-1] not in ("table-cell", "covered-table-cell"):
+                continue
+            lines = ["".join(p.itertext()) for p in cell.findall("{*}p")]
+            value = "\n".join(lines).strip()
+            cells.extend([value] * repeat(cell,"columns"))
+        while cells and not cells[-1]:
+            cells.pop()
+        rows.extend([cells] * repeat(tr,"rows"))
+        if len(rows)>512:
+            break
+    return rows
+
+
+def _file_layout(sheet, widths, end, *, landscape=False, titles=None):
+    from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.page import PageMargins
+    from openpyxl.worksheet.properties import PageSetupProperties
+    sheet.column_dimensions.clear()
+    for col, width in enumerate(widths, 1):
+        sheet.column_dimensions[get_column_letter(col)].width = width
+    sheet.print_area = f"A1:{get_column_letter(len(widths))}{end}"
+    if titles:
+        sheet.print_title_rows = titles
+    sheet.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
+    sheet.page_setup.paperSize = sheet.PAPERSIZE_A3 if landscape else sheet.PAPERSIZE_A4
+    sheet.page_setup.orientation = "landscape" if landscape else "portrait"
+    sheet.page_setup.scale = None
+    sheet.page_setup.fitToWidth, sheet.page_setup.fitToHeight = 1, 2
+    sheet.print_options.horizontalCentered = True
+    sheet.page_margins = PageMargins(left=.32,right=.32,top=.42,bottom=.42,header=.16,footer=.16)
+
+
+def _duty_workbook(rows, count, days):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, Alignment, Border, Side
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Sheet1"
+    book._fonts[0] = Font(name="Liberation Sans", size=10)
+    last = 6+count
+    edge = Side(style="thin")
+    border = Border(top=edge,left=edge,right=edge,bottom=edge)
+    font = Font(name="標楷體",size=12)
+    width = days+7
+    for i, values in enumerate(rows[:last+3],1):
+        for j in range(1,width+1):
+            value = values[j-1] if j<=len(values) else ""
+            if i>last and not value:
+                continue
+            cell = sheet.cell(i,j)
+            if value:
+                cell.value = value
+                if 7<=i<=last and j==1 and value.isdigit():
+                    cell.value = int(value)
+                else:
+                    cell.data_type = "s"
+            cell.font = font
+            align = "center"
+            if 2<=i<=4:
+                if j==width-7:
+                    align = "right"
+                elif j==width-4:
+                    align = "left"
+            cell.alignment = Alignment(horizontal=align,vertical="center",wrap_text=True)
+            if i<=last:
+                cell.border = border
+        if i<=6:
+            height = [26,20,20,24,24,38][i-1]
+        elif i<=last:
+            height = 17*max(2,max(v.count("\n")+1 for v in values))+6
+        else:
+            height = [12,23,37][i-last-1]
+        sheet.row_dimensions[i].height = height
+    sheet.merge_cells(start_row=1,start_column=1,end_row=1,end_column=width)
+    for i in (2,3,4):
+        for start,end in [(3 if i==4 else 1,width-8),(width-7,width-5),(width-4,width)]:
+            if any(rows[i-1][start:end]):
+                raise ValueError("unexpected heading")
+            sheet.merge_cells(start_row=i,start_column=start,end_row=i,end_column=end)
+    for col, value in enumerate(rows[last+2],1):
+        if value:
+            sheet.merge_cells(start_row=last+3,start_column=col,end_row=last+3,end_column=min(width,col+2))
+    _file_layout(sheet,[6,10,11,9,9]+[6.35]*days+[9,9],last+3,landscape=True,titles="1:6")
+    return book
+
+
+def _notes_workbook(people, notes):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, Alignment
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "工作表1"
+    font = Font(name="新細明體",size=11)
+    book._fonts[0] = font
+    def lines(value, width):
+        return sum(max(1,(sum(2 if ord(c)>255 else 1 for c in s)+width-1)//width) for s in value.split("\n"))
+    row = 0
+    if len(notes)!=len(people):
+        raise ValueError("notes")
+    for person, group in zip(people,notes):
+        if not group:
+            raise ValueError("notes")
+        if row:
+            row += 1
+            sheet.row_dimensions[row].height = 9
+        for n,(day,text) in enumerate(group):
+            row += 1
+            for j,v in enumerate(("" if n else person["name"],day,text),1):
+                cell = sheet.cell(row,j)
+                cell.value, cell.data_type = v, "s"
+                cell.font = font
+                cell.alignment = Alignment(vertical="center",wrap_text=True)
+            height = max(lines(day,19),lines(text,58))*17+3
+            if height>405:
+                raise ValueError("note too long")
+            sheet.row_dimensions[row].height = height
+    _file_layout(sheet,[12,22,66],row)
+    return book
+
+
+def month_files(period, people, notes, ods, xlsx):
+    import calendar
+    from io import BytesIO
+    from openpyxl import load_workbook
+    year, month = map(int, period.split("-"))
+    days = calendar.monthrange(year+1911,month)[1]
+    count = len(people)
+    rows = _duty_values(ods)
+    stats = load_workbook(BytesIO(xlsx), keep_links=False)
+    sheet = stats.worksheets[0]
+    compact = lambda value: "".join(str(value).split())
+    if (not count or len({p["name"] for p in people})!=count or
+            compact(rows[0][0])!="桃園市政府消防局新坡分隊勤務基準表" or
+            rows[3][1] not in (f"{year}/{month:02}",f"{year}/{month}") or
+            compact(sheet["A1"].value) not in {f"桃園市政府消防局新坡分隊{year}年{m}月超勤統計表"
+                                               for m in (str(month),f"{month:02}")} or
+            any(c.data_type in ("e","f") for s in stats for r in s for c in r)):
+        raise ValueError("month or unit")
+    if (rows[4][5:5+days] != [str(n) for n in range(1,days+1)]
+            or rows[5][-2:]!=["超勤時數","實際服勤"] or len(rows[5])!=days+7
+            or any(rows[6+count:8+count]) or "單位主管" not in "".join(rows[8+count])
+            or any(len(r)>days+7 for r in rows[:9+count]) or any(rows[9+count:])
+            or sheet.cell(count+3,1).value!="總計" or sheet.max_row!=count+5 or sheet.max_column!=14):
+        raise ValueError("layout")
+    # The website lists duty numbers, while the two official forms use payroll order.
+    by_name = {p["name"]:p for p in people}
+    for i in range(count):
+        line = rows[i+6]
+        stat = [c.value for c in sheet[i+3]]
+        p = by_name.pop(line[2], None)
+        if (not p or stat[2]!=p["name"] or
+                [compact(v) for v in line[5:-2]] != [compact(v) for v in p["top"]] or
+                [int(v) for v in (line[3],line[4],line[-2],line[-1])] !=
+                [p[k] for k in ("workdays","rest_total","overtime_hours","duty_hours")] or
+                int(stat[3])!=p["workdays"] or int(stat[5])!=p["overtime_hours"] or
+                int(stat[6])+int(stat[7])!=int(stat[5])):
+            raise ValueError("duty mismatch")
+    for j in (6,7,8,13):
+        if sum(int(sheet.cell(i,j).value) for i in range(3,count+3))!=int(sheet.cell(count+3,j).value):
+            raise ValueError("total mismatch")
+    _file_layout(sheet,[4.4,6.9,6.9,7,9,7,5.1,5.1,9,5.8,5.1,7,7,5.1],count+5,titles="1:2")
+    for i,h in enumerate([29,56]+[61]*count+[38,40,40],1):
+        sheet.row_dimensions[i].height = h
+    result = {}
+    for kind, book in (("勤務基準表",_duty_workbook(rows,count,days)), ("超勤統計表",stats),
+                       ("備註",_notes_workbook(people,notes))):
+        buf = BytesIO()
+        book.save(buf)
+        check = load_workbook(BytesIO(buf.getvalue()),read_only=True)
+        try:
+            if check.active.max_row!=book.active.max_row or check.active.max_column!=book.active.max_column:
+                raise ValueError("incomplete file")
+        finally:
+            check.close()
+        result[kind] = buf.getvalue()
+    return result
+
+
+def publish_month(root, period, files, job):
+    from hashlib import sha256
+    if (not re.fullmatch(r"1\d\d-(0[1-9]|1[0-2])",period) or not re.fullmatch("[a-f0-9]{32}",job)
+            or set(files)!={"勤務基準表","超勤統計表","備註"} or not all(files.values())):
+        raise ValueError("invalid month export")
+    year, month = period.split("-")
+    parent = root / (year+"年")
+    parent.mkdir(exist_ok=True,parents=True)
+    target = parent/month
+    import os
+    prefix = year+month
+    kinds = ("勤務基準表","超勤統計表","備註")
+    # Include legacy .ods/.xls and incomplete sets, but not trial subfolders.
+    pattern = re.compile(prefix+r"(?:勤務基準表|超勤統計表|備註)(?:-(\d+))?\.(?:ods|xlsx?)",re.I)
+    last = 0
+    if target.exists():
+        for path in target.iterdir():
+            match = pattern.fullmatch(path.name)
+            if match and path.is_file():
+                last=max(last,int(match.group(1) or 1))
+    sequence = last+1
+    suffix = "" if sequence==1 else f"-{sequence}"
+    # A single independent Worker owns this month lease. Never replace a file,
+    # including when an operator adds one while the three files are staged.
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory(dir=parent,prefix=".結案暫存-"+job[:10]+"-") as folder:
+        from pathlib import Path
+        stage=Path(folder)
+        hashes=[]
+        names=[]
+        for kind in kinds:
+            name=prefix+kind+suffix+".xlsx"
+            names.append(name)
+            with (stage/name).open("xb") as stream:
+                stream.write(files[kind])
+            digest=sha256(files[kind]).hexdigest()
+            if sha256((stage/name).read_bytes()).hexdigest()!=digest:
+                raise OSError("NAS readback")
+            hashes.append(digest)
+        target.mkdir(exist_ok=True)
+        if any((target/name).exists() for name in names):
+            raise FileExistsError("month already exists")
+        for name in names:
+            if os.name=="nt":
+                (stage/name).rename(target/name)  # Windows rename fails on collision.
+            else:
+                (target/name).hardlink_to(stage/name)
+        for name,digest in zip(names,hashes):
+            if sha256((target/name).read_bytes()).hexdigest()!=digest:
+                raise OSError("NAS readback")
+    return dict(sequence=sequence,hashes=hashes)

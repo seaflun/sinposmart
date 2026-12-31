@@ -1431,6 +1431,48 @@ def sheet_preview(month, roster, extra=None):
     return "\n".join(lines) if columns else "GSheet 未找到番號及姓名，請核對名冊。"
 
 
+def monthly_root():
+    # Use the existing duty NAS, require one unambiguous monthly filing root.
+    for address in ("10.18.65.30", "100.114.126.58"):
+        public = Path(rf"\\{address}\nas\公務同仁用資料夾")
+        try:
+            matches = [p for p in public.glob("08-*/01業務/17超勤/每月超勤清冊") if p.is_dir()]
+        except OSError:
+            continue
+        if len(matches)==1:
+            return matches[0]
+        if matches:
+            break
+    raise OSError("monthly share unavailable")
+
+
+def file_month(send, task, auth, cancelled):
+    from app_core.overtime import month_files, publish_month
+    from app_core.overtime_browser import filing_downloads
+    ticket = dict(job=task["job"],lease=task["lease"])
+    stage = "download"
+    try:
+        leader = task["leader"]
+        if (leader not in auth or not any(p["name"]==leader and p["role"] in
+                ("小隊長","副小隊長","副分隊長","分隊長") for p in task["people"]) or cancelled()):
+            raise ValueError("officer")
+        raw = filing_downloads(task["month"],leader,auth[leader],cancelled)
+        stage = "verify"
+        send(dict(ticket, action="closeProgress",stage=stage))
+        files = month_files(task["month"],task["people"],task["notes"],*raw)
+        stage = "publish"
+        root = monthly_root()
+        send(dict(ticket, action="closeProgress",stage=stage))
+        if cancelled():
+            raise InterruptedError
+        receipt = publish_month(root,task["month"],files,task["job"])
+    except Exception:
+        send(dict(ticket,action="closeResult",success=False,stage=stage))
+        return
+    # Losing the final acknowledgement must not trigger another export.
+    send(dict(ticket,action="closeResult",success=True,**receipt))
+
+
 def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directory=None):
     read_only = channel in ("query","independent")
     claim = dict(action="claim", leaders=list(auth or {}), channel=channel,
@@ -1440,7 +1482,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
     if channel=="independent":
         if directory is None and root:
             directory = staff_directory(root)
-        claim.update(pid=os.getpid(), version=WORKER_VERSION, teamWriter=True, noticeOcr=True, noticeSearch=True,
+        claim.update(pid=os.getpid(), version=WORKER_VERSION, monthClose=True, teamWriter=True, noticeOcr=True, noticeSearch=True,
                      team=True, directReview=True, cleanup=True, scheduleReview=True, excelOnly=True, sheetPreview=True, dutyView=True, sheetInitial=True, revisionSupport=True, smartSupport=True, sheetCutoff=True)
     if directory is not None:
         directory = dict(directory)
@@ -1450,6 +1492,8 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
         request = reply["bind"]
         claim["binding"] = dict(job=request["job"],ids=[directory.get(n,"") for n in request["names"]])
         reply = send(claim)
+    if channel=="independent" and reply.get("monthClose"):
+        return file_month(send,reply["monthClose"],auth,cancelled)
     if channel=="independent" and reply.get("noticeSearch"):
         process_notice_search(send,reply["noticeSearch"],cancelled)
         return
@@ -1596,7 +1640,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.31.1245"
+WORKER_VERSION = "2026.12.31.2015"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 
