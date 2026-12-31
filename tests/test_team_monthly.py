@@ -111,6 +111,23 @@ class TestTeam(unittest.TestCase):
             rows.assert_not_called()
             remove.assert_not_called()
 
+    def test_attendance_before_excel_only_for_verified_whole_leave(self):
+        plan=(1,"甲","幹部",{10:"△",24:"△"},{})
+        top=["△"]*31
+        lower=[""]*31
+        lower[9],lower[23]="補","消"
+        def cases(protected=()):
+            return team.revision_items(plan,("分隊長",top,lower),{},116,1,protected,
+                                       today=20261231,attendance=True)[0]
+        self.assertEqual([(c.day,c.symbol,c.attendance) for c in cases()],[(10,"補",True),(24,"消",True)])
+        self.assertIn("差勤第二列",cases()[0].label())
+        self.assertEqual([c.day for c in cases([10])],[24])
+        lower[9]="補8"
+        top[23]="消"
+        self.assertFalse(cases())
+        top[23]="休4"
+        self.assertFalse(cases())
+
     def test_revision_three_way(self):
         pair=("隊員",["○","△","休2","○","○","○","△","○"],["","","","","","停1","",""])
         plan=(3,"甲","隊員",dict(enumerate(["△","○","△","","⊙","△","連△","連○"],1)),

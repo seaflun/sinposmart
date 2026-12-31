@@ -702,6 +702,9 @@ def rest_slots(entries):
 SHEET_LEAVE = {"○","⊙","△","補","公","消","喪","病","❤","連△","連○","連補","連公","連喪","連病","連❤"}
 
 
+WHOLE_LEAVE = SHEET_LEAVE - {"○","⊙","連○"}
+
+
 @dataclass(frozen=True)
 class Revision:
     day: int
@@ -713,11 +716,14 @@ class Revision:
     original: str
     future_swap: bool = False
     open_sheet: bool = False
+    attendance: bool = False
 
     def label(self):
         def span(hours):
             return f"休息 {hours[0]%24:02d}–{(hours[-1]+1)%24:02d}"
         before = span(self.before) if self.before else self.top
+        if self.attendance:
+            return f"{self.day:02d}日　{before} → {self.symbol}（依差勤第二列）"
         if self.open_sheet:
             after = self.symbol or "上班，"+span(self.hours)
             return f"{self.day:02d}日　{before} → {after}（結單前依 GSheet）"
@@ -728,7 +734,7 @@ class Revision:
         return f"{self.day:02d}日　{before} → {after}（原排 {self.original or '上班'}）"
 
 
-def revision_items(plan,pair,baseline,year,month,protected,allow_future_swap=False,public_days=(),*,today=None,open_sheet=False):
+def revision_items(plan,pair,baseline,year,month,protected,allow_future_swap=False,public_days=(),*,today=None,open_sheet=False,attendance=False):
     from datetime import datetime,timedelta,timezone
     if today is None:
         today = int((datetime.now(timezone(timedelta(hours=8)))-timedelta(hours=8)).strftime("%Y%m%d"))
@@ -741,6 +747,13 @@ def revision_items(plan,pair,baseline,year,month,protected,allow_future_swap=Fal
     allowed = {"","△","○","⊙","連△","連○"}
     for d,target in symbols.items():
         actual = compact(top[d-1])
+        # A plain full-day approval wins even when the roster still matches the first row.
+        approved = compact(lower[d-1])
+        if (attendance and approved in WHOLE_LEAVE and actual in WHOLE_LEAVE
+                and actual!=approved and d not in protected and not by_day.get(d)
+                and (year+1911)*10000+month*100+d>=today):
+            choices.append(Revision(d,actual,approved,(),(),role,target,open_sheet=open_sheet,attendance=True))
+            continue
         resize = (open_sheet and year>=116 and not target and actual in ("休2","休4")
                   and actual!=f"休{provisional(year,kind,d).hours}")
         if actual==target or (not target and re.fullmatch(r"休\d+",actual) and not resize):
@@ -819,14 +832,16 @@ def save_schedule(driver,db,year,month,plan,review,pair,check,*,revision=False,b
         d,target = item["day"],item["target"]
         sheet_edit=revision and item.get("open_sheet") is True
         allowed=SHEET_LEAVE|{""} if sheet_edit else (("","○","⊙","△","連△","連○") if revision else ("","○"))
+        attendance=(revision and item.get("attendance") is True and expected[d] in WHOLE_LEAVE
+                    and target in WHOLE_LEAVE and expected[d]!=target and target==lower[d-1]==item["lower"])
         conversion=revision and not sheet_edit and target=="連公" and expected[d]=="連補" and lower[d-1]=="公8" and item["lower"]=="公8"
         if (item["no"]!=no or item["name"]!=name or (not revision and not item.get("personId")) or item["role"]!=role
-                or d in edits or symbols[d]!=target or expected[d]!=item["top"]
-                or not conversion and (target not in allowed
+                or d in edits or (not attendance and symbols[d]!=target) or expected[d]!=item["top"]
+                or not (conversion or attendance) and (target not in allowed
                                        or lower[d-1] or item["lower"])
                 or (d not in by_day and not (revision and target))):
             raise ValueError("身分、班表或勤務已變動")
-        old_leave = conversion or revision and expected[d] in (SHEET_LEAVE if sheet_edit else ("○","⊙","△","連△","連○"))
+        old_leave = attendance or conversion or revision and expected[d] in (SHEET_LEAVE if sheet_edit else ("○","⊙","△","連△","連○"))
         if old_leave and target:
             if by_day.get(d) or item["hours"] or item["before"]!="none":
                 raise ValueError("假別時段不符")
@@ -1051,6 +1066,7 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                 options,blocked = revision_items(review_plan,pair,(baseline or {}).get(name,{}),year,month,
                                                  (protected or {}).get(name,[]),allow_future_swap,
                                                  (office_rule or {}).get("publicConversions",{}).get(name,[]),
+                                                 **({"attendance":True} if (office_rule or {}).get("attendanceLeave") else {}),
                                                  **({"open_sheet":True} if open_sheet else {}))
                 if options:
                     records = popup(driver,name,year,month)
@@ -1088,7 +1104,8 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                     lines.append(f"{no} 番 {name}　勤務或保護條件已變動，該員跳過")
                     continue
                 review = [dict(no=no,name=name,role=c.role,day=c.day,target=c.symbol,top=c.top,open_sheet=c.open_sheet,
-                               lower="公8" if c.symbol=="連公" and not c.open_sheet else "",
+                               attendance=c.attendance,
+                               lower=c.symbol if c.attendance else "公8" if c.symbol=="連公" and not c.open_sheet else "",
                                before=list(c.before) if c.before else "none",hours=list(c.hours)) for c in chosen]
                 try:
                     check()
@@ -1222,7 +1239,12 @@ def run_team(auth, path, year, month, correction, approved, status, check, ledge
                                  if kind=="幹部" else pair[0]=="隊員"):
                         first.append([no,name,list(pair[1])])
                 observed = {name:top for _,name,top in first}
-                targets = {name:symbols for _,name,_,symbols,_ in plans}
+                targets = {name:dict(symbols) for _,name,_,symbols,_ in plans}
+                if revision and approved:
+                    for (_,name),changes in approved.items():
+                        for change in changes:
+                            if change.attendance:
+                                targets[name][change.day]=change.symbol
                 verified_days = [[name,day,hours] for name,day,hours in confirmed_days if name in observed
                                  and observed[name][day-1]==(targets[name][day] or f"休{len(hours)}")]
                 return first,reference,verified_days

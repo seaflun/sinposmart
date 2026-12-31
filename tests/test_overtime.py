@@ -332,7 +332,7 @@ class TestOvertime(unittest.TestCase):
         from unittest.mock import patch
         from qt_app import overtime_dialog as q
         p=Person("甲","分隊長",["休2"],[""],"1",details={1:[("休息","12–14","2","")]})
-        with patch.object(q,"identity_seed",return_value=b"x"*32),patch.object(q,"collect",return_value=[p]):
+        with patch.object(q,"identity_seed",return_value=b"x"*32),patch.object(q,"collect",return_value=[p]) as observed:
             prior=q.snapshot(p,12,defaults(115))
             prior["personId"]=q.duty_identity("1234")
             for number in ("1234","9999"):
@@ -342,6 +342,7 @@ class TestOvertime(unittest.TestCase):
                 args=(task,{"乙":("test","test")},None,lambda *_:None,lambda *_:None,lambda:False)
                 if number=="1234":
                     self.assertEqual(q.process(*args)["people"][0]["number"],"1")
+                    self.assertTrue(observed.call_args.kwargs["read_only"])
                 else:
                     with self.assertRaises(ValueError):
                         q.process(*args)

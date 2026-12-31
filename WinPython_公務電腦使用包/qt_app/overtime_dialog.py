@@ -578,7 +578,7 @@ def process(task, auth, root, workbook, progress, cancelled):
             raise ValueError("account")
         if task.get("teamDays"):
             selected = {name for _,name,_ in task["teamDays"]}
-            refreshed = collect(year,month,auth[task["leader"]],path,progress,cancelled,selected)
+            refreshed = collect(year,month,auth[task["leader"]],path,progress,cancelled,selected,read_only=True)
             add_duty_identities(refreshed,directory)
             people = [restore_person(raw) for raw in old["people"]]
             prior = {(raw.get("personId") if directory is not None else str(p.number),p.name):p
@@ -603,7 +603,7 @@ def process(task, auth, root, workbook, progress, cancelled):
                         if len(rows)!=1 or len(rows[0])!=4 or rows[0][3].strip():
                             raise ValueError("invalid")
                         kind,span,hours,_ = rows[0]
-                        if board.get((name,day))=="revision" and cell in ("○","△","⊙","連○","連△","連補","連公"):
+                        if board.get((name,day))=="revision" and cell in ("○","△","⊙","補","消","公","喪","病","❤","連○","連△","連補","連公","連喪","連病","連❤"):
                             from app_core.overtime_browser import revision_detail
                             if span!="08–20" or not revision_detail(cell,["",kind,str(day),"08","20",hours,""]):
                                 raise ValueError("invalid")
@@ -1107,7 +1107,7 @@ def run_web_team(send, task, auth, cancelled, workbook=None):
                         extra.update(smartDigest="" if sheet_mode else digest.hex(),smartBlocked=notes,smartObserved=observed,
                                      smartRows={token:dict(no=no,name=name,day=c.day,top=c.top,target=c.symbol,
                                                            before=list(c.before),hours=list(c.hours),futureSwap=c.future_swap,
-                                                           openSheet=c.open_sheet)
+                                                           openSheet=c.open_sheet,attendance=c.attendance)
                                                 for token,((no,name),c) in changes.items()})
                     extra["choices"] = {token:f"{no} 番 {name}　{c.label()}"
                                         for token,((no,name),c) in changes.items()}
@@ -1482,7 +1482,7 @@ def execute_one(send, auth, root, workbook, cancelled, channel="legacy", directo
     if channel=="independent":
         if directory is None and root:
             directory = staff_directory(root)
-        claim.update(pid=os.getpid(), version=WORKER_VERSION, monthClose=True, teamWriter=True, noticeOcr=True, noticeSearch=True,
+        claim.update(pid=os.getpid(), version=WORKER_VERSION, monthClose=True, readOnlyTeam=True, teamWriter=True, noticeOcr=True, noticeSearch=True,
                      team=True, directReview=True, cleanup=True, scheduleReview=True, excelOnly=True, sheetPreview=True, dutyView=True, sheetInitial=True, revisionSupport=True, smartSupport=True, sheetCutoff=True)
     if directory is not None:
         directory = dict(directory)
@@ -1640,7 +1640,7 @@ def duty_worker_root(*, require_idle=True):
     return None
 
 
-WORKER_VERSION = "2026.12.31.2015"
+WORKER_VERSION = "2026.12.31.2142"
 WORKER_FILES = {"qt_app/overtime_dialog.py", "app_core/overtime.py", "app_core/overtime_browser.py"}
 WORKER_LIMIT = 2 * 1024 * 1024
 

@@ -868,7 +868,7 @@ def preview_leave(driver, year, month, first, check):
 
 
 def collect(year, month, credentials, path, progress, cancelled, selected=None, *, include_stats=False,
-            sync=None, base_only=False, sync_leader=None, leave_at_eight=None):
+            sync=None, base_only=False, sync_leader=None, leave_at_eight=None, read_only=False):
     import rest_time_automation as rt
     from duty_rehearsal import login
 
@@ -934,7 +934,7 @@ def collect(year, month, credentials, path, progress, cancelled, selected=None, 
                 open_month(officer,True)
             finally:
                 officer.quit()
-        open_month(driver,not separate)
+        open_month(driver,not separate and not read_only)
         if cancelled():
             return []
         try:
