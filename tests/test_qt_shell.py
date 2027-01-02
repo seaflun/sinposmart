@@ -2952,7 +2952,7 @@ class DutyTaskProjectionTests(unittest.TestCase):
 
 class DutySheetServiceTests(unittest.TestCase):
     def test_preview_uses_one_snapshot_for_both_destinations(self):
-        from app_core.duty_sheet_service import DutySheetService, BRIGADE_FIELDS
+        from app_core.duty_sheet_service import DutySheetService
         from openpyxl import Workbook
 
         with tempfile.TemporaryDirectory() as directory:
@@ -2970,16 +2970,23 @@ class DutySheetServiceTests(unittest.TestCase):
             legacy.preview_annotation.return_value = "公假 16"
             svc = DutySheetService(Path(directory), module_loader=lambda _: legacy)
             svc.save_personnel_deduction("16", "2027/01/02", "2027/01/02", "公假")
-            values = {key: "" for _, key, _ in BRIGADE_FIELDS}
-            values.update(people_on_duty=10, notes="表單備註")
+            svc.save_personnel_deduction("17", "2027/01/02", "2027/01/03", "請假")
+            rows = svc.load_personnel_deductions(include_expired=True)
+            ids = {row["people"][0]: row["id"] for row in rows}
             with patch("app_core.duty_sheet_service.build_brigade_form_draft",
-                       return_value={"values": values, "warnings": []}) as form:
-                duty, text = svc.preview_outputs(str(source), "2027/01/02")
-            self.assertIs(legacy.preview_annotation.call_args.args[0], form.call_args.args[0])
-            self.assertIn("公假 16", duty)
-            self.assertEqual("公假 16", duty)
-            self.assertIn("表單備註", text)
-            self.assertIn("明日在隊人數(不含替代役男)\n10", text)
+                       return_value={"values": {"notes": ""}, "warnings": []}) as form:
+                duty, text = svc.preview_outputs(str(source), "2027/01/02", ids["16"])
+                self.assertIs(legacy.preview_annotation.call_args.args[0], form.call_args.args[0])
+                self.assertEqual(legacy.preview_annotation.call_args.args[-1], ((("16",), "公假"),))
+                self.assertEqual("公假 16", duty)
+                self.assertEqual("這筆設定不填入表單備註。", text)
+                form.return_value["values"]["notes"] = "本筆請假"
+                _, text = svc.preview_outputs(str(source), "2027/01/02", ids["17"])
+                self.assertEqual("本筆請假", text)
+                self.assertEqual([r["people"] for r in form.call_args.args[-1]], [["17"]])
+                with self.assertRaises(ValueError):
+                    svc.preview_outputs(str(source), "2027/01/02", "deleted")
+                self.assertIn("不適用", svc.preview_outputs(str(source), "2027/01/03", ids["16"])[0])
             self.assertEqual(source.read_bytes(), original)
             legacy.start_automation.assert_not_called()
 
@@ -16950,23 +16957,7 @@ class QtShellTests(unittest.TestCase):
                 panel = window.findChild(QObject, "dutySheetDialog")
                 self.assertTrue(QMetaObject.invokeMethod(panel, "open", Qt.DirectConnection))
                 QTest.qWait(100)
-                preview = window.findChild(QObject, "dutyOutputPreviewButton")
-                with patch.object(service, "preview_outputs", return_value=("勤務附記測試", "表單備註測試")) as build:
-                    self.assertTrue(QMetaObject.invokeMethod(preview, "clicked", Qt.DirectConnection))
-                    popup = window.findChild(QObject, "dutyOutputPreview")
-                    for _ in range(80):
-                        QTest.qWait(10)
-                        if not popup.property("loading"):
-                            break
-                    self.assertTrue(popup.property("visible"))
-                    build.assert_called_once()
-                    self.assertEqual(popup.property("dutyText"), "勤務附記測試")
-                    self.assertTrue(QMetaObject.invokeMethod(window.findChild(QObject, "dutyOutputFormTab"), "clicked"))
-                    self.assertTrue(popup.property("formSelected"))
-                    self.assertEqual(popup.property("formText"), "表單備註測試")
-                    self.assertIsNone(duty._pending_request)
-                    QMetaObject.invokeMethod(popup, "close")
-                    QTest.qWait(100)
+                self.assertIsNone(window.findChild(QObject, "dutyPersonnelDeductionPreviewButton_0"))
                 add = window.findChild(QObject, "dutyPersonnelDeductionAddButton")
                 self.assertTrue(QMetaObject.invokeMethod(add, "clicked", Qt.DirectConnection))
                 QTest.qWait(25)
@@ -17014,6 +17005,23 @@ class QtShellTests(unittest.TestCase):
                 labels = [child.property("text") for child in line.childItems()]
                 self.assertEqual(labels, ["扣除人力", "20、22（TP訓）", "11/01–11/03", "3 天"])
                 edit = find_visual("dutyPersonnelDeductionEditButton_0")
+                preview = find_visual("dutyPersonnelDeductionPreviewButton_0")
+                with patch.object(service, "preview_outputs", return_value=("勤務附記測試", "表單備註測試")) as build:
+                    self.assertTrue(QMetaObject.invokeMethod(preview, "clicked", Qt.DirectConnection))
+                    popup = window.findChild(QObject, "dutyOutputPreview")
+                    for _ in range(80):
+                        QTest.qWait(10)
+                        if not popup.property("loading"):
+                            break
+                    self.assertTrue(popup.property("visible"))
+                    build.assert_called_once()
+                    self.assertEqual(build.call_args.args[-1], record_id)
+                    self.assertEqual(popup.property("dutyText"), "勤務附記測試")
+                    self.assertEqual(popup.property("formText"), "表單備註測試")
+                    self.assertIsNone(duty._pending_request)
+                    QMetaObject.invokeMethod(popup, "close")
+                    QTest.qWait(100)
+                self.assertLess(preview.x(), edit.x())
                 self.assertTrue(QMetaObject.invokeMethod(edit, "clicked", Qt.DirectConnection))
                 self.assertTrue(dialog.property("visible"))
                 category = window.findChild(QObject, "dutyPersonnelDeductionCategory")
@@ -17029,6 +17037,23 @@ class QtShellTests(unittest.TestCase):
                 updated = DutySheetService(root_dir).load_personnel_deductions()
                 self.assertEqual((updated[0]["id"], updated[0]["reason"]), (record_id, "輪休公假：事故安全官複訓"))
                 edit = find_visual("dutyPersonnelDeductionEditButton_0")
+                preview = find_visual("dutyPersonnelDeductionPreviewButton_0")
+                with patch.object(service, "preview_outputs", return_value=("勤務附記測試", "表單備註測試")) as build:
+                    self.assertTrue(QMetaObject.invokeMethod(preview, "clicked", Qt.DirectConnection))
+                    popup = window.findChild(QObject, "dutyOutputPreview")
+                    for _ in range(80):
+                        QTest.qWait(10)
+                        if not popup.property("loading"):
+                            break
+                    self.assertTrue(popup.property("visible"))
+                    build.assert_called_once()
+                    self.assertEqual(build.call_args.args[-1], record_id)
+                    self.assertEqual(popup.property("dutyText"), "勤務附記測試")
+                    self.assertEqual(popup.property("formText"), "表單備註測試")
+                    self.assertIsNone(duty._pending_request)
+                    QMetaObject.invokeMethod(popup, "close")
+                    QTest.qWait(100)
+                self.assertLess(preview.x(), edit.x())
                 self.assertTrue(QMetaObject.invokeMethod(edit, "clicked", Qt.DirectConnection))
                 self.assertEqual(category.property("currentText"), "輪休公假")
                 self.assertEqual(fields["Reason"].property("text"), "事故安全官複訓")

@@ -1396,18 +1396,23 @@ class DutySheetService:
                    for people, start, end, reason in details or ()]
         return build_brigade_form_draft(workbook, target_date, records)
 
-    def preview_outputs(self, path, target_date):
+    def preview_outputs(self, path, target_date, record_id):
         """Read one workbook snapshot without opening a browser or recording a submission."""
         from openpyxl import load_workbook
 
+        target_date = self._personnel_date(target_date.strip())
+        records = [row for row in self.load_personnel_deductions(include_expired=True)
+                   if record_id and row["id"] == record_id]
+        if len(records) != 1:
+            raise DutySheetValidationError("這筆設定已變更，請重新整理後再預覽。")
+        if not records[0]["start_date"] <= target_date <= records[0]["end_date"]:
+            return "這筆設定不適用於所選勤務日。", "這筆設定不填入表單備註。"
         source = Path(path.strip())
         if not source.is_file() or source.suffix.lower() not in (".xlsx", ".xlsm"):
             raise DutySheetValidationError("請先選擇有效的勤務表 Excel 檔案。")
-        target_date = self._personnel_date(target_date.strip())
         target = datetime.strptime(target_date, "%Y/%m/%d")
         before = source.stat()
         self._validate_automatic_workbook(source, target, manual=True)
-        records = self.load_personnel_deductions(include_expired=True)
         self._resolve_training_day(records, target_date, source)
         deductions = self._personnel_snapshot(target_date, source_records=records)
         details = self._personnel_detail_snapshot(target_date, source_records=records)
@@ -1423,10 +1428,7 @@ class DutySheetService:
                 duty = "無法產生附記\n" + str(exc)
             try:
                 draft = self._brigade_values(workbook, target_date, details)
-                warnings = [brigade_form_date_warning(target_date, date.today()), *draft["warnings"]]
-                fields = [f"{title}\n{value if value != '' else '（留白）'}"
-                          for title, key, _ in BRIGADE_FIELDS for value in (draft["values"][key],)]
-                form = "\n\n".join(line for line in [*warnings, *fields] if line)
+                form = draft["values"]["notes"] or "這筆設定不填入表單備註。"
             except ValueError as exc:
                 form = "無法產生大隊表單\n" + str(exc)
             after = source.stat()

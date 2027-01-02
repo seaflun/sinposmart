@@ -3042,9 +3042,9 @@ def sheet_annotation(wb, sheet, day_int, daily_commander, trainee_numbers, perso
 
 
 def preview_annotation(wb, sheet, day_int, deductions):
-    trainees, _, _, _, _, _, commander = sheet_staff(wb, sheet, day_int)
-    _, render = sheet_annotation(wb, sheet, day_int, commander, trainees, deductions)
-    return render(verified_stops={})
+    """只顯示選定設定對附記的影響，不帶入其他人員與每日帶隊官。"""
+    text = build_duty_annotation("", deductions, trainee_numbers=trainee_numbers_from_workbook(wb))
+    return "\n".join(line for line in text.splitlines()[1:] if line != "扣除人力情形：無")
 
 
 @_site.observed("sinposmart_1.start_automation")

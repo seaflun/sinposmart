@@ -335,8 +335,8 @@ class DutySheetController(QObject):
             self._personnel_deductions = rows
             self.stateChanged.emit()
 
-    @Slot(str, str)
-    def previewOutputs(self, path, target):
+    @Slot(str, str, str)
+    def previewOutputs(self, path, target, record_id):
         if self._preview_pending or not self.canEditPersonnelDeductions:
             self.previewReady.emit("前次作業尚未結束，請稍後再預覽。", "")
             return
@@ -345,7 +345,7 @@ class DutySheetController(QObject):
 
         def read():
             try:
-                duty, form = self._service.preview_outputs(path, target)
+                duty, form = self._service.preview_outputs(path, target, record_id)
             except DutySheetValidationError as exc:
                 duty, form = str(exc), ""
             except Exception:

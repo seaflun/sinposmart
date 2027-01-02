@@ -633,7 +633,7 @@ ToolSidePanel {
 
             ColumnLayout {
                 width: dutySheetSettingsScroll.availableWidth
-                spacing: dutySheetDialog.compactLayout ? 6 : 10
+                spacing: dutySheetDialog.compactLayout ? 4 : 8
 
                 ToolFormCard {
                     verticalPadding: dutySheetDialog.cardPadding
@@ -837,20 +837,6 @@ ToolSidePanel {
                             ToolSectionTitle {
                                 text: "人力及假別設定"
                             }
-                            AppleButton {
-                                objectName: "dutyOutputPreviewButton"
-                                implicitHeight: Design.toolSmallButtonHeight
-                                text: "預覽"
-                                enabled: dutySheetDialog.controller.canEditPersonnelDeductions && !outputPreview.loading
-                                onClicked: {
-                                    outputPreview.loading = true
-                                    outputPreview.formSelected = false
-                                    outputPreview.dutyText = "正在讀取勤務表與人力設定…"
-                                    outputPreview.formText = ""
-                                    outputPreview.open()
-                                    dutySheetDialog.controller.previewOutputs(dutyWorkbookField.text, dutyDateField.text)
-                                }
-                            }
                             ToolAddButton {
                                 objectName: "dutyPersonnelDeductionAddButton"
                                 text: "新增"
@@ -936,6 +922,20 @@ ToolSidePanel {
                                                     font.pixelSize: Design.captionSize
                                                 }
                                             }
+                                        }
+                                    }
+                                    AppleButton {
+                                        objectName: "dutyPersonnelDeductionPreviewButton_" + personnelDeductionRow.index
+                                        implicitHeight: Design.toolSmallButtonHeight
+                                        text: "預覽"
+                                        enabled: dutySheetDialog.controller.canEditPersonnelDeductions && !outputPreview.loading
+                                        onClicked: {
+                                            outputPreview.loading = true
+                                            outputPreview.dutyText = "正在讀取勤務表與人力設定…"
+                                            outputPreview.formText = ""
+                                            outputPreview.open()
+                                            dutySheetDialog.controller.previewOutputs(dutyWorkbookField.text, dutyDateField.text,
+                                                personnelDeductionRow.modelData.id)
                                         }
                                     }
                                     AppleButton {
@@ -1056,14 +1056,13 @@ ToolSidePanel {
         objectName: "dutyOutputPreview"
         parent: dutySheetDialog.hostWindow.contentItem
         anchors.centerIn: parent
-        width: Math.min(parent.width - 32, 640)
-        height: Math.min(parent.height - 40, 680)
-        title: "登打預覽　" + dutyDateField.text
+        width: Math.min(parent.width - 32, 460)
+        height: Math.min(parent.height - 40, 330)
+        title: "本筆預覽　" + dutyDateField.text
         standardButtons: Dialog.Close
         property string dutyText: ""
         property string formText: ""
         property bool loading: false
-        property bool formSelected: false
         onClosed: {
             dutyText = ""
             formText = ""
@@ -1072,50 +1071,35 @@ ToolSidePanel {
             target: dutySheetDialog.hostWindow.backend.sessionController
             function onSessionChanged() { outputPreview.close() }
         }
-        contentItem: ColumnLayout {
-            spacing: 10
-            RowLayout {
-                Layout.fillWidth: true
-                AppleTabButton {
-                    text: "勤務附記"
-                    Layout.fillWidth: true
-                    checked: !outputPreview.formSelected
-                    onClicked: outputPreview.formSelected = false
-                }
-                AppleTabButton {
-                    objectName: "dutyOutputFormTab"
-                    text: "大隊表單"
-                    Layout.fillWidth: true
-                    enabled: outputPreview.formText.length > 0
-                    checked: outputPreview.formSelected
-                    onClicked: outputPreview.formSelected = true
-                }
-            }
-            Label {
-                text: outputPreview.formSelected ? "僅供核對，不會送出表單。" : "輪休公假與停休將在登打時核對，附記可能調整。"
-                color: Design.infoText
-                wrapMode: Text.Wrap
-                Layout.fillWidth: true
-            }
-            ScrollView {
-                id: previewScroll
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                clip: true
-                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+        contentItem: ScrollView {
+            id: previewScroll
+            clip: true
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+            ColumnLayout {
+                width: previewScroll.availableWidth
+                spacing: 10
+                ToolSectionTitle { text: "勤務附記" }
                 Label {
-                    objectName: "dutyOutputText"
-                    width: previewScroll.availableWidth
+                    Layout.fillWidth: true
                     color: Design.infoText
-                    font.pixelSize: Design.bodySize
-                    lineHeight: 1.25
                     textFormat: Text.PlainText
                     wrapMode: Text.Wrap
-                    text: outputPreview.formSelected ? outputPreview.formText : outputPreview.dutyText
-                    onTextChanged: if (previewScroll.contentItem) previewScroll.contentItem.contentY = 0
+                    text: outputPreview.dutyText
+                }
+                ToolSectionTitle {
+                    visible: outputPreview.formText.length > 0
+                    text: "大隊表單備註"
+                }
+                Label {
+                    Layout.fillWidth: true
+                    color: Design.infoText
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    text: outputPreview.formText
                 }
             }
         }
+        onOpened: previewScroll.contentItem.contentY = 0
     }
 
     AppleDialog {
