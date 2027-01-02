@@ -11094,6 +11094,23 @@ class SessionControllerTests(unittest.TestCase):
             controller.prepare_shutdown_admission()
             self.assertFalse(controller.personalAccountAllowed)
 
+    def test_ems_consent_requires_confirmed_current_manual_session(self):
+        from app_core.session import LoginSession
+
+        controller = self._oa_settings_controller()
+        uid = "tyfd99998"
+        controller._state.session = LoginSession("08", uid, "dummy", verified=True, login_method="manual")
+        generation = controller.personalAccountGeneration
+        with patch("app_core.credential_repository.set_ems_consent", return_value=True) as save:
+            self.assertFalse(controller.setEmsConsent(generation, True))
+            self.assertTrue(controller.confirmPersonalOperator(generation))
+            self.assertTrue(controller.setEmsConsent(generation, True))
+            controller.logout()
+            controller._state.session = LoginSession("09", "tyfd99999", "dummy", verified=True, login_method="manual")
+            self.assertTrue(controller.confirmPersonalOperator(controller.personalAccountGeneration))
+            self.assertFalse(controller.setEmsConsent(generation, True))
+            save.assert_called_once_with(uid, True)
+
     def test_saved_personal_authorization_skips_repeat_prompt(self):
         from app_core.session import LoginSession
 

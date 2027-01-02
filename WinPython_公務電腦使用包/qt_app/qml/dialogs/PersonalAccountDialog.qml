@@ -11,6 +11,7 @@ AppleDialog {
     objectName: "personalAccountDialog"
     required property var sessionController
     property int generation: -1
+    property bool emsApproved: false
     property string status: ""
     property string errorText: ""
     property bool firstPrompt: false
@@ -43,6 +44,7 @@ AppleDialog {
             return
         generation = sessionController.personalAccountGeneration
         status = sessionController.personalVerificationState()
+        emsApproved = saved && sessionController.emsConsent(generation)
         firstPrompt = initial === true && status === "new"
         errorText = ""
         revoking = false
@@ -68,6 +70,7 @@ AppleDialog {
                 if (root.visible && root.current) {
                     if (root.sessionController.importPersonalTotpQr(root.generation, selectedFile)) {
                         root.status = root.sessionController.personalVerificationState()
+                        root.emsApproved = false
                         root.firstPrompt = false
                     } else {
                         root.errorText = root.sessionController.takePersonalImportError() || "匯入失敗，請確認目前登入身分。"
@@ -92,6 +95,23 @@ AppleDialog {
         }
         Label {
             Layout.fillWidth: true
+            visible: root.saved && !root.revoking
+            text: "僅限本人列名出勤的救護案件。授權後，Worker 可使用本人入口網驗證自動登打義消協勤，無需逐案確認。可隨時撤銷，重新匯入後需再授權。"
+            wrapMode: Text.Wrap
+            color: Design.text
+        }
+        AppleButton {
+            visible: root.saved && !root.revoking
+            enabled: root.current
+            text: root.emsApproved ? "撤銷救護民力授權" : "同意授權救護民力自動登打"
+            onClicked: {
+                const ok = root.sessionController.setEmsConsent(root.generation, !root.emsApproved)
+                root.emsApproved = root.sessionController.emsConsent(root.generation)
+                root.errorText = ok ? "" : "授權設定失敗，請確認目前登入身分。"
+            }
+        }
+        Label {
+            Layout.fillWidth: true
             text: root.revoking ? "確定撤銷授權並移除本人的驗證設定？"
                   : root.firstPrompt ? "是否同意匯入本人的 Google Authenticator QR Code？"
                   : root.saved ? "已儲存個人驗證"
@@ -107,7 +127,7 @@ AppleDialog {
             objectName: "personalScope"
             Layout.fillWidth: true
             text: root.revoking ? "撤銷後將停止使用個人驗證。分隊通報不受影響。"
-                  : "僅供民力系統及超勤系統使用。民力由本人主動確認，超勤 Worker 可在背景補查本人差勤。"
+                  : "僅供民力系統及超勤系統使用。一般民力由本人主動確認，超勤 Worker 可在背景補查本人差勤。"
             color: Design.text
             font.pixelSize: Design.labelSize
             wrapMode: Text.Wrap

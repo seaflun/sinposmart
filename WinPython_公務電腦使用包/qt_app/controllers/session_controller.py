@@ -189,6 +189,20 @@ class SessionController(QObject):
                 and is_active_windows_console())
 
     @Slot(int, result=bool)
+    def emsConsent(self, generation: int) -> bool:
+        from app_core.credential_repository import ems_consent
+
+        return (self.personalOperatorConfirmed and self._personal_account_current(generation)
+                and ems_consent(self.userId))
+
+    @Slot(int, bool, result=bool)
+    def setEmsConsent(self, generation: int, enabled: bool) -> bool:
+        from app_core.credential_repository import set_ems_consent
+
+        return (self.personalOperatorConfirmed and self._personal_account_current(generation)
+                and set_ems_consent(self.userId, enabled))
+
+    @Slot(int, result=bool)
     def declinePersonalTotp(self, generation: int) -> bool:
         from app_core.credential_repository import decline_personal_totp
 

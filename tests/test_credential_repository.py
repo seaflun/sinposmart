@@ -134,6 +134,22 @@ class OaTotpRepositoryTests(unittest.TestCase):
         payload = (b"\x0a" + bytes([len(record)]) + record) * copies + batch + extra
         return "otpauth-migration://offline?data=" + quote(base64.b64encode(payload), safe="")
 
+    def test_ems_grant_requires_saved_factor_and_expires_on_reimport(self):
+        from app_core import credential_repository as store
+        uid = "tyfd99998"
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"LOCALAPPDATA": folder}):
+            self.assertFalse(store.set_ems_consent(uid, True))
+            self.assertTrue(store._write_personal_totp(uid, self.raw))
+            self.assertFalse(store.ems_consent(uid))
+            self.assertTrue(store.set_ems_consent(uid, True))
+            self.assertTrue(store.ems_consent(uid))
+            self.assertFalse(store.ems_consent("tyfd99997"))
+            self.assertTrue(store._write_personal_totp(uid, self.raw))
+            self.assertFalse(store.ems_consent(uid))
+            self.assertTrue(store.set_ems_consent(uid, True))
+            self.assertTrue(store.set_ems_consent(uid, False))
+            self.assertFalse(store.ems_consent(uid))
+
     def test_personal_consent_is_independent_from_station_and_bound_to_user(self):
         from app_core import credential_repository as store
         uid = "tyfd99998"

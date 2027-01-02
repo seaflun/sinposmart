@@ -565,6 +565,44 @@ def personal_totp_record(user_id: str) -> tuple[str, bytes | None]:
     return "unknown", None
 
 
+def _ems_record(user_id: str):
+    path, binding = _personal_totp_location(user_id)
+    data = path.read_bytes()
+    if personal_totp_record(user_id)[0] != "saved" or path.read_bytes() != data:
+        raise PermissionError
+    folder = Path(os.environ["LOCALAPPDATA"]) / "SinpoSmart" / "EmsCivilpower"
+    if not re.fullmatch(r"[A-Za-z]:", folder.drive):
+        raise PermissionError
+    payload = hashlib.sha256(data).digest() + str(path).encode("utf8")
+    return folder / (binding.hex() + ".dpapi"), b"EMS-Civilpower-v1:" + binding, payload
+
+
+def ems_consent(user_id: str) -> bool:
+    try:
+        import win32crypt
+
+        grant, entropy, expected = _ems_record(user_id)
+        return win32crypt.CryptUnprotectData(grant.read_bytes(), entropy, None, None, 1)[1] == expected
+    except Exception:
+        return False
+
+
+def set_ems_consent(user_id: str, enabled: bool) -> bool:
+    try:
+        import win32crypt
+        import uuid
+
+        grant, entropy, payload = _ems_record(user_id)
+        grant.parent.mkdir(parents=True, exist_ok=True)
+        data = win32crypt.CryptProtectData(payload, "EMS Civilpower", entropy, None, None, 1) if enabled else b"revoked"
+        pending = grant.with_suffix("." + uuid.uuid4().hex)
+        pending.write_bytes(data)
+        os.replace(pending, grant)
+        return grant.read_bytes() == data and (not enabled or ems_consent(user_id))
+    except Exception:
+        return False
+
+
 def _write_personal_totp(user_id: str, key: bytes | None) -> bool:
     try:
         import win32crypt
