@@ -386,9 +386,10 @@ def query_grid_rows(driver: webdriver.Chrome, wait: WebDriverWait, context: str,
     for attempt, timeout in enumerate((10, 20)):
         try:
             return _query_grid_rows_once(driver, wait, context, allow_empty=allow_empty, timeout=timeout)
-        except _GridQueryTimeout:
+        except _GridQueryTimeout as error:
             if attempt:
-                print("[sinposmart-vehicle-diagnostic] query_current_response_timeout", flush=True)
+                diagnostic = error.args[0] if error.args else "query_current_response_timeout"
+                print(f"[sinposmart-vehicle-diagnostic] {diagnostic}", flush=True)
                 raise VehicleVerificationError("state_unconfirmed") from None
             print("[sinposmart-vehicle-diagnostic] query_retry_fresh_document", flush=True)
             ensure_requested_date()
@@ -406,9 +407,15 @@ def _query_grid_rows_once(driver: webdriver.Chrome, wait: WebDriverWait, context
     pathname, query_name = (("/CarMaintainCheck/Index", "QueryData") if context == "maintain"
                             else ("/CarEquipCheck/Index", "Query"))
     _site.probe(wait, "ppe_selenium_daily._query_grid_rows_once.1")
-    wait.until(lambda current_driver: current_driver.execute_script(
-        GRID_PAGE_READY_SCRIPT, pathname, query_name, context == "maintain") is True)
-    wait_for_spinner(wait)
+    try:
+        wait.until(lambda current_driver: current_driver.execute_script(
+            GRID_PAGE_READY_SCRIPT, pathname, query_name, context == "maintain") is True)
+    except TimeoutException:
+        raise _GridQueryTimeout("query_page_timeout") from None
+    try:
+        wait_for_spinner(wait)
+    except TimeoutException:
+        raise _GridQueryTimeout("query_initial_spinner_timeout") from None
     try:
         _site.probe(wait, "ppe_selenium_daily._query_grid_rows_once.2")
         search_button = wait.until(
@@ -416,7 +423,7 @@ def _query_grid_rows_once(driver: webdriver.Chrome, wait: WebDriverWait, context
         )
     except TimeoutException:
         observe_ppe_button(None, phase + "_query", query_name)
-        raise
+        raise _GridQueryTimeout("query_button_timeout") from None
     observe_ppe_button(search_button, phase + "_query", query_name)
     token = uuid4().hex
     try:
@@ -448,8 +455,7 @@ def _query_grid_rows_once(driver: webdriver.Chrome, wait: WebDriverWait, context
         try:
             wait_for_spinner(wait)
         except TimeoutException:
-            print("[sinposmart-vehicle-diagnostic] query_spinner_timeout", flush=True)
-            raise VehicleVerificationError("state_unconfirmed") from None
+            raise _GridQueryTimeout("query_spinner_timeout") from None
         except Exception:
             print("[sinposmart-vehicle-diagnostic] query_spinner_driver_error", flush=True)
             raise VehicleVerificationError("state_unconfirmed") from None

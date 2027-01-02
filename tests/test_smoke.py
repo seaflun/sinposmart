@@ -549,15 +549,24 @@ print(json.dumps({'rows': rows, 'error': error, 'readiness_polls': driver.readin
                     driver, wait, _old, _new, actions = self._query_fixture(states)
                     if read_error is not None:
                         driver.find_elements.side_effect = read_error
-                    spinner = mock.patch.object(module, "wait_for_spinner", side_effect=[None, spinner_error]) if spinner_error else mock.patch.object(module, "wait_for_spinner")
+                    retry = code == "query_spinner_timeout"
+                    effects = [None, spinner_error] * (2 if retry else 1)
+                    spinner = mock.patch.object(module, "wait_for_spinner", side_effect=effects if spinner_error else None)
                     report = module.new_vehicle_report("2026-10-19")
-                    with spinner, mock.patch("builtins.print") as output:
+                    with (spinner, mock.patch("builtins.print") as output,
+                          mock.patch.object(module, "ensure_requested_date") as check_date,
+                          mock.patch.object(module, "navigate_vehicle_document") as reopen):
                         with self.assertRaises(module.VehicleVerificationError) as failure:
                             module.verified_grid_rows(driver, wait, operation, report)
                     lines = [str(call.args[0]) for call in output.call_args_list if call.args]
                     diagnostics = [line for line in lines if line.startswith("[sinposmart-vehicle-diagnostic] ")]
-                    self.assertEqual(len(diagnostics), 1, lines)
-                    self.assertIn(code, diagnostics[0])
+                    expected = ["query_retry_fresh_document", code] if retry else [code]
+                    self.assertEqual(diagnostics, [f"[sinposmart-vehicle-diagnostic] {item}" for item in expected])
+                    self.assertEqual(check_date.call_count, int(retry))
+                    self.assertEqual(reopen.call_count, int(retry))
+                    if retry:
+                        reopen.assert_called_once_with(driver, wait, context)
+                        self.assertEqual(actions.count("cleanup"), 2)
                     self.assertEqual(report["reason_code"], "state_unconfirmed")
                     self.assertEqual(driver.find_elements.call_count, read_count)
                     self.assertIn(f"[sinposmart-stage] {operation}_query_verify", lines)
