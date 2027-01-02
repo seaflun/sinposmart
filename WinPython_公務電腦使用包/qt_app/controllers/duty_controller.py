@@ -30,6 +30,7 @@ from app_core.duty_task_projection import (
     is_external_or_rest_return,
     next_duty_task_text,
     parse_roc_date,
+    person_short_label,
     project_audit_tasks,
     project_duty_tasks,
     select_due_existing_task_indices,
@@ -224,6 +225,12 @@ class DutyController(QObject):
     @Property(str, notify=scheduleChanged)
     def targetDateText(self) -> str:
         return self._target_date_text
+
+    @Property("QVariantMap", notify=scheduleChanged)
+    def personnelLabels(self) -> dict[str, str]:
+        """Use the duty entry roster for display only, never for submitting a different day."""
+        return {number.zfill(2): person_short_label(number, self._staff)
+                for number in self._staff if number.isdigit()}
 
     @Property("QStringList", notify=scheduleChanged)
     def auditDateOptions(self) -> list[str]:

@@ -2951,6 +2951,48 @@ class DutyTaskProjectionTests(unittest.TestCase):
 
 
 class DutySheetServiceTests(unittest.TestCase):
+    def test_future_preview_without_workbook(self):
+        from app_core.duty_sheet_service import DutySheetService
+
+        with tempfile.TemporaryDirectory() as directory:
+            svc = DutySheetService(Path(directory))
+            svc.save_personnel_deduction("16", "2099/01/05", "2099/01/11", "請假")
+            rows = svc.load_personnel_deductions()
+            duty, form = svc.preview_outputs("", "2098/12/31", rows[0]["id"])
+            self.assertIn("待核對", duty)
+            self.assertIn("請假達七日以上", duty)
+            self.assertIn("16番", form)
+            self.assertIn("01/05-01/11", form)
+            self.assertIn("可扣除人力", form)
+            self.assertEqual(svc.load_personnel_deductions(), rows)
+            self.assertFalse(svc._personnel_snapshot("2098/12/31"))
+
+    def test_future_training_preview_preserves_distinct_dates_and_unverified_days(self):
+        from app_core.duty_sheet_service import DutySheetService
+
+        with tempfile.TemporaryDirectory() as directory:
+            svc = DutySheetService(Path(directory))
+            data = dict(people="16", start="2099/01/05", end="2099/01/08", training="消防訓練",
+                        deduct=True, ds="2099/01/05", de="2099/01/06", mode="自動", detail="")
+            days = {"2099/01/05": "公假", "2099/01/06": "輪休", "2099/01/07": "輪休公假"}
+            svc.save_training(dict(input=data, days={"16": days}, reason="消防訓練", summary="測試"), "")
+            row = svc.load_personnel_deductions()[0]
+            with patch.object(svc, "_training_sources", side_effect=AssertionError("不應連線")):
+                first, form = svc.preview_outputs("", "2098/12/31", row["id"])
+                self.assertIn("公假", first)
+                self.assertIn("扣除人力", first)
+                self.assertIn("01/05-01/06", form)
+                rest, form = svc.preview_outputs("", "2099/01/06", row["id"])
+                self.assertNotIn("輪休公假", rest)
+                self.assertIn("可扣除人力", form)
+                leave, form = svc.preview_outputs("", "2099/01/07", row["id"])
+                self.assertIn("輪休公假", leave)
+                self.assertIn("不填入", form)
+                unknown, form = svc.preview_outputs("", "2099/01/08", row["id"])
+                self.assertIn("假別待核對", unknown)
+                self.assertNotIn("公假", unknown)
+            self.assertEqual(row, svc.load_personnel_deductions()[0])
+
     def test_preview_uses_one_snapshot_for_both_destinations(self):
         from app_core.duty_sheet_service import DutySheetService
         from openpyxl import Workbook
@@ -2986,7 +3028,7 @@ class DutySheetServiceTests(unittest.TestCase):
                 self.assertEqual([r["people"] for r in form.call_args.args[-1]], [["17"]])
                 with self.assertRaises(ValueError):
                     svc.preview_outputs(str(source), "2027/01/02", "deleted")
-                self.assertIn("不適用", svc.preview_outputs(str(source), "2027/01/03", ids["16"])[0])
+                self.assertEqual(svc.preview_outputs(str(source), "2026/12/31", ids["16"])[0], "公假 16")
             self.assertEqual(source.read_bytes(), original)
             legacy.start_automation.assert_not_called()
 
@@ -3246,7 +3288,7 @@ class DutySheetServiceTests(unittest.TestCase):
         from qt_app.controllers.duty_sheet_controller import personnel_display_lines
         row = dict(people=["22"], start_date="2026/12/21", end_date="2026/12/27", reason="請假達7日以上")
         self.assertEqual(personnel_display_lines(row), [
-            dict(kind="扣除人力", detail="22（請假達七日以上）", period="12/21–12/27", count="7 天")])
+            dict(kind="請假", people=["22"], reason="請假達七日以上", period="12/21–12/27", count="7 天")])
         self.assertEqual(row["reason"], "請假達7日以上")
         data = dict(deduct=True, ds="2026/12/14", de="2026/12/21", training="宣導進階班",
                     start="2026/12/14", end="2026/12/18")
@@ -17002,8 +17044,16 @@ class QtShellTests(unittest.TestCase):
                 self.assertEqual([(row["people"], row["reason"]) for row in rows], [(["20", "22"], "TP訓")])
                 record_id = rows[0]["id"]
                 line = find_visual("personnelDisplayLine_0_0")
-                labels = [child.property("text") for child in line.childItems()]
-                self.assertEqual(labels, ["扣除人力", "20、22（TP訓）", "11/01–11/03", "3 天"])
+                people = find_visual("personnelPeople_0_0")
+                self.assertEqual(people.property("text"), "20、22")
+                desk = controller.dutyController
+                desk._staff = {"20": {"name": "測試甲"}, "22": {"name": "測試乙"}}
+                desk.scheduleChanged.emit()
+                QTest.qWait(30)
+                self.assertEqual(people.property("text"), "20 測試甲、22 測試乙")
+                self.assertEqual(find_visual("personnelKind_0_0").property("text"), "扣除人力")
+                self.assertEqual(find_visual("personnelReason_0_0").property("text"), "TP訓")
+                self.assertEqual(find_visual("personnelPeriod_0_0").property("text"), "11/01–11/03　3 天")
                 edit = find_visual("dutyPersonnelDeductionEditButton_0")
                 preview = find_visual("dutyPersonnelDeductionPreviewButton_0")
                 with patch.object(service, "preview_outputs", return_value=("勤務附記測試", "表單備註測試")) as build:
@@ -17016,9 +17066,24 @@ class QtShellTests(unittest.TestCase):
                     self.assertTrue(popup.property("visible"))
                     build.assert_called_once()
                     self.assertEqual(build.call_args.args[-1], record_id)
+                    self.assertEqual(build.call_args.args[1], "2099/11/01")
+                    self.assertEqual(popup.property("previewDate"), "2099/11/01")
+                    self.assertEqual(popup.property("people"), "20 測試甲、22 測試乙")
                     self.assertEqual(popup.property("dutyText"), "勤務附記測試")
                     self.assertEqual(popup.property("formText"), "表單備註測試")
                     self.assertIsNone(duty._pending_request)
+                    original_day = window.findChild(QObject, "dutyDateField").property("text")
+                    calendar = window.findChild(QObject, "personnelPreviewCalendar")
+                    calendar.dateSelected.emit("2099/11/02")
+                    for _ in range(80):
+                        QTest.qWait(10)
+                        if not popup.property("loading"):
+                            break
+                    self.assertEqual(build.call_args.args[1], "2099/11/02")
+                    self.assertEqual(window.findChild(QObject, "dutyDateField").property("text"), original_day)
+                    calendar.dateSelected.emit("2099/11/10")
+                    self.assertEqual(build.call_count, 2)
+                    self.assertIn("請選擇", popup.property("dutyText"))
                     QMetaObject.invokeMethod(popup, "close")
                     QTest.qWait(100)
                 self.assertLess(preview.x(), edit.x())
@@ -17048,6 +17113,9 @@ class QtShellTests(unittest.TestCase):
                     self.assertTrue(popup.property("visible"))
                     build.assert_called_once()
                     self.assertEqual(build.call_args.args[-1], record_id)
+                    self.assertEqual(build.call_args.args[1], "2099/11/01")
+                    self.assertEqual(popup.property("previewDate"), "2099/11/01")
+                    self.assertEqual(popup.property("people"), "20 測試甲、22 測試乙")
                     self.assertEqual(popup.property("dutyText"), "勤務附記測試")
                     self.assertEqual(popup.property("formText"), "表單備註測試")
                     self.assertIsNone(duty._pending_request)

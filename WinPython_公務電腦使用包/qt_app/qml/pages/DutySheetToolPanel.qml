@@ -21,6 +21,11 @@ ToolSidePanel {
     objectName: "dutySheetDialog"
     canClose: !dutySheetDialog.controller.isRunning
 
+    function personnelLabel(numbers) {
+        const labels = hostWindow.backend.dutyController.personnelLabels
+        return numbers.map(number => labels[number] || number).join("、")
+    }
+
     function resetPersonnelDeductionForm() {
         personnelDeductionEditingId = "";
         dutyPersonnelDeductionPeopleField.text = "";
@@ -844,6 +849,7 @@ ToolSidePanel {
                                 onClicked: {
                                     if (!dutySheetDialog.controller.canEditPersonnelDeductions)
                                         return;
+                                    outputPreview.close()
                                     dutySheetDialog.resetPersonnelDeductionForm();
                                     dutyPersonnelDeductionDialog.errorText = "";
                                     dutyPersonnelDeductionDialog.open();
@@ -867,100 +873,255 @@ ToolSidePanel {
                                     implicitHeight: Design.borderWidth
                                     color: Design.divider
                                 }
-                                RowLayout {
+                                GridLayout {
                                     Layout.fillWidth: true
-                                    spacing: 8
+                                    columns: width >= 480 ? 2 : 1
+                                    columnSpacing: 10
+                                    rowSpacing: 5
 
                                     ColumnLayout {
                                         Layout.fillWidth: true
                                         Layout.minimumWidth: 0
                                         spacing: 5
-
                                         Repeater {
                                             model: dutySheetDialog.controller.personnelDisplayLines(personnelDeductionRow.modelData)
-                                            delegate: GridLayout {
+                                            delegate: ColumnLayout {
                                                 id: leaveLine
                                                 required property int index
-                                                objectName: "personnelDisplayLine_" + personnelDeductionRow.index + "_" + index
                                                 required property var modelData
+                                                readonly property string suffix: personnelDeductionRow.index + "_" + index
+                                                objectName: "personnelDisplayLine_" + suffix
                                                 Layout.fillWidth: true
                                                 Layout.minimumWidth: 0
-                                                columns: width >= 470 ? 4 : 2
-                                                columnSpacing: 8
-                                                rowSpacing: 2
-
-                                                Label {
-                                                    Layout.preferredWidth: 72
-                                                    text: leaveLine.modelData.kind
-                                                    color: window.ink
-                                                    font.pixelSize: Design.bodySize
-                                                    font.weight: Font.DemiBold
-                                                }
-                                                Label {
+                                                spacing: 0
+                                                RowLayout {
                                                     Layout.fillWidth: true
-                                                    Layout.minimumWidth: 0
-                                                    text: leaveLine.modelData.detail
-                                                    textFormat: Text.PlainText
-                                                    font.pixelSize: Design.bodySize
-                                                    color: window.ink
-                                                    wrapMode: Text.WrapAnywhere
+                                                    spacing: 6
+                                                    Label {
+                                                        objectName: "personnelPeople_" + leaveLine.suffix
+                                                        Layout.maximumWidth: dutySheetDialog.wideLayout ? 185 : 138
+                                                        text: dutySheetDialog.personnelLabel(leaveLine.modelData.people)
+                                                        textFormat: Text.PlainText
+                                                        color: window.ink
+                                                        font.pixelSize: Design.bodySize
+                                                        font.bold: true
+                                                        wrapMode: Text.WrapAnywhere
+                                                    }
+                                                    Label {
+                                                        objectName: "personnelKind_" + leaveLine.suffix
+                                                        text: leaveLine.modelData.kind
+                                                        leftPadding: 5
+                                                        rightPadding: 5
+                                                        font.pixelSize: Design.captionSize
+                                                        font.bold: true
+                                                        color: text === "扣除人力" ? Design.deductionText
+                                                             : text === "請假" ? Design.successText : Design.infoText
+                                                        Rectangle {
+                                                            anchors.fill: parent
+                                                            z: -1
+                                                            radius: Design.radiusSmall
+                                                            color: Qt.alpha(parent.color, 0.12)
+                                                        }
+                                                    }
+                                                    Label {
+                                                        objectName: "personnelReason_" + leaveLine.suffix
+                                                        Layout.fillWidth: true
+                                                        Layout.minimumWidth: 0
+                                                        text: leaveLine.modelData.reason === leaveLine.modelData.kind ? "" : leaveLine.modelData.reason
+                                                        textFormat: Text.PlainText
+                                                        color: window.ink
+                                                        font.pixelSize: Design.bodySize
+                                                        wrapMode: Text.WrapAnywhere
+                                                    }
                                                 }
                                                 Label {
-                                                    Layout.preferredWidth: leaveLine.columns === 4 ? 128 : 90
-                                                    Layout.fillWidth: leaveLine.columns === 2
-                                                    text: leaveLine.modelData.period
-                                                    textFormat: Text.PlainText
+                                                    objectName: "personnelPeriod_" + leaveLine.suffix
+                                                    Layout.fillWidth: true
+                                                    text: leaveLine.modelData.period + "　" + leaveLine.modelData.count
                                                     color: window.muted
                                                     font.pixelSize: Design.captionSize
                                                     wrapMode: Text.WrapAnywhere
                                                 }
-                                                Label {
-                                                    Layout.preferredWidth: 56
-                                                    horizontalAlignment: Text.AlignRight
-                                                    text: leaveLine.modelData.count
-                                                    color: window.ink
-                                                    font.pixelSize: Design.captionSize
-                                                }
                                             }
                                         }
                                     }
-                                    AppleButton {
-                                        objectName: "dutyPersonnelDeductionPreviewButton_" + personnelDeductionRow.index
-                                        implicitHeight: Design.toolSmallButtonHeight
-                                        text: "預覽"
-                                        enabled: dutySheetDialog.controller.canEditPersonnelDeductions && !outputPreview.loading
-                                        onClicked: {
-                                            outputPreview.loading = true
-                                            outputPreview.dutyText = "正在讀取勤務表與人力設定…"
-                                            outputPreview.formText = ""
-                                            outputPreview.open()
-                                            dutySheetDialog.controller.previewOutputs(dutyWorkbookField.text, dutyDateField.text,
-                                                personnelDeductionRow.modelData.id)
+                                    RowLayout {
+                                        Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
+                                        spacing: 6
+                                        AppleButton {
+                                            objectName: "dutyPersonnelDeductionPreviewButton_" + personnelDeductionRow.index
+                                            implicitHeight: Design.toolSmallButtonHeight
+                                            implicitWidth: 60
+                                            text: "預覽"
+                                            enabled: dutySheetDialog.controller.canEditPersonnelDeductions && !outputPreview.loading
+                                            selectedState: outputPreview.recordId === personnelDeductionRow.modelData.id
+                                            onClicked: outputPreview.showRecord(personnelDeductionRow.modelData)
                                         }
-                                    }
-                                    AppleButton {
-                                        objectName: "dutyPersonnelDeductionEditButton_" + personnelDeductionRow.index
-                                        implicitHeight: Design.toolSmallButtonHeight
-                                        text: "編輯"
-                                        enabled: dutySheetDialog.controller.canEditPersonnelDeductions
-                                        onClicked: dutySheetDialog.editPersonnelDeduction(personnelDeductionRow.modelData)
-                                    }
-                                    ToolRemoveButton {
-                                        objectName: "dutyPersonnelDeductionRemoveButton_" + personnelDeductionRow.index
-                                        text: "移除"
-                                        enabled: dutySheetDialog.controller.canEditPersonnelDeductions
-                                        onClicked: {
-                                            var panel = dutySheetDialog;
-                                            var recordId = personnelDeductionRow.modelData.id;
-                                            var wasEditing = panel.personnelDeductionEditingId === recordId;
-                                            if (panel.controller.removePersonnelDeduction(recordId) && wasEditing) {
-                                                panel.resetPersonnelDeductionForm();
+                                        AppleButton {
+                                            objectName: "dutyPersonnelDeductionEditButton_" + personnelDeductionRow.index
+                                            implicitHeight: Design.toolSmallButtonHeight
+                                            implicitWidth: 60
+                                            text: "編輯"
+                                            enabled: dutySheetDialog.controller.canEditPersonnelDeductions
+                                            onClicked: {
+                                                outputPreview.close()
+                                                dutySheetDialog.editPersonnelDeduction(personnelDeductionRow.modelData)
+                                            }
+                                        }
+                                        ToolRemoveButton {
+                                            objectName: "dutyPersonnelDeductionRemoveButton_" + personnelDeductionRow.index
+                                            text: "移除"
+                                            implicitWidth: 48
+                                            leftPadding: 6
+                                            rightPadding: 6
+                                            enabled: dutySheetDialog.controller.canEditPersonnelDeductions
+                                            onClicked: {
+                                                outputPreview.close()
+                                                var panel = dutySheetDialog;
+                                                var recordId = personnelDeductionRow.modelData.id;
+                                                var wasEditing = panel.personnelDeductionEditingId === recordId;
+                                                if (panel.controller.removePersonnelDeduction(recordId) && wasEditing) {
+                                                    panel.resetPersonnelDeductionForm();
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
+
+                        Rectangle {
+                            id: outputPreview
+                            objectName: "dutyOutputPreview"
+                            Layout.fillWidth: true
+                            implicitHeight: previewBody.implicitHeight + 20
+                            visible: recordId.length > 0
+                            radius: Design.radius
+                            color: Qt.alpha(Design.blue, 0.04)
+                            border.color: Design.blue
+                            property string recordId: ""
+                            property var numbers: []
+                            readonly property string people: dutySheetDialog.personnelLabel(numbers)
+                            property string previewDate: ""
+                            property string firstDay: ""
+                            property string lastDay: ""
+                            property string dutyText: ""
+                            property string formText: ""
+                            property bool loading: false
+
+                            function close() {
+                                recordId = ""
+                                numbers = []
+                                dutyText = ""
+                                formText = ""
+                            }
+                            function showRecord(row) {
+                                firstDay = row.start_date
+                                lastDay = row.end_date
+                                numbers = row.people
+                                recordId = row.id
+                                const day = dutyDateField.text
+                                showDay(day >= firstDay && day <= lastDay ? day : firstDay)
+                            }
+                            function showDay(day) {
+                                if (loading || !visible)
+                                    return
+                                previewDate = day
+                                formText = ""
+                                if (day < firstDay || day > lastDay) {
+                                    dutyText = "請選擇 " + firstDay + " 至 " + lastDay + " 之間的日期。"
+                                    return
+                                }
+                                loading = true
+                                dutyText = "正在讀取本筆設定…"
+                                dutySheetDialog.controller.previewOutputs(dutyWorkbookField.text, day, recordId)
+                            }
+                            onHeightChanged: if (visible) revealTimer.restart()
+                            Timer {
+                                id: revealTimer
+                                interval: 50
+                                onTriggered: outputPreview.reveal()
+                            }
+                            function reveal() {
+                                if (!visible)
+                                    return
+                                const area = dutySheetSettingsScroll.contentItem
+                                const top = mapToItem(area.contentItem, 0, 0).y
+                                area.contentY = Math.max(0, Math.min(top, area.contentHeight - area.height))
+                            }
+                            Connections {
+                                target: dutySheetDialog.hostWindow.backend.sessionController
+                                function onSessionChanged() { outputPreview.close() }
+                            }
+                            Connections {
+                                target: dutySheetDialog
+                                function onVisibleChanged() { if (!dutySheetDialog.visible) outputPreview.close() }
+                                function onWorkbookPathChanged() { outputPreview.close() }
+                            }
+                            ColumnLayout {
+                                id: previewBody
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.margins: 10
+                                y: 10
+                                spacing: 6
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Label {
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        font.bold: true
+                                        color: window.ink
+                                        text: outputPreview.people + "　登打預覽"
+                                        textFormat: Text.PlainText
+                                        wrapMode: Text.WrapAnywhere
+                                    }
+                                    AppleButton {
+                                        objectName: "personnelPreviewDate"
+                                        text: outputPreview.previewDate + "  ▼"
+                                        implicitHeight: Design.toolSmallButtonHeight
+                                        enabled: !outputPreview.loading
+                                        onClicked: previewCalendar.openForCurrentDate()
+                                        AppleCalendarButton {
+                                            id: previewCalendar
+                                            objectName: "personnelPreviewCalendar"
+                                            triggerOnly: true
+                                            anchorItem: parent
+                                            popupParent: dutySheetDialog.hostWindow.contentItem
+                                            dateText: outputPreview.previewDate
+                                            onDateSelected: function(value) { outputPreview.showDay(value) }
+                                        }
+                                    }
+                                    AppleButton {
+                                        text: "×"
+                                        Accessible.name: "關閉預覽"
+                                        implicitWidth: 32
+                                        implicitHeight: 32
+                                        onClicked: outputPreview.close()
+                                    }
+                                }
+                                ToolSectionTitle { text: "勤務附記" }
+                                Label {
+                                    Layout.fillWidth: true
+                                    color: Design.infoText
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.WrapAnywhere
+                                    text: outputPreview.dutyText
+                                }
+                                ToolSectionTitle {
+                                    visible: outputPreview.formText.length > 0
+                                    text: "大隊表單備註"
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    color: Design.infoText
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.WrapAnywhere
+                                    text: outputPreview.formText
+                                }
+                            }
+                        }
+
                     }
                 }
             }
@@ -1052,57 +1213,6 @@ ToolSidePanel {
     }
 
     AppleDialog {
-        id: outputPreview
-        objectName: "dutyOutputPreview"
-        parent: dutySheetDialog.hostWindow.contentItem
-        anchors.centerIn: parent
-        width: Math.min(parent.width - 32, 460)
-        height: Math.min(parent.height - 40, 330)
-        title: "本筆預覽　" + dutyDateField.text
-        standardButtons: Dialog.Close
-        property string dutyText: ""
-        property string formText: ""
-        property bool loading: false
-        onClosed: {
-            dutyText = ""
-            formText = ""
-        }
-        Connections {
-            target: dutySheetDialog.hostWindow.backend.sessionController
-            function onSessionChanged() { outputPreview.close() }
-        }
-        contentItem: ScrollView {
-            id: previewScroll
-            clip: true
-            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-            ColumnLayout {
-                width: previewScroll.availableWidth
-                spacing: 10
-                ToolSectionTitle { text: "勤務附記" }
-                Label {
-                    Layout.fillWidth: true
-                    color: Design.infoText
-                    textFormat: Text.PlainText
-                    wrapMode: Text.Wrap
-                    text: outputPreview.dutyText
-                }
-                ToolSectionTitle {
-                    visible: outputPreview.formText.length > 0
-                    text: "大隊表單備註"
-                }
-                Label {
-                    Layout.fillWidth: true
-                    color: Design.infoText
-                    textFormat: Text.PlainText
-                    wrapMode: Text.Wrap
-                    text: outputPreview.formText
-                }
-            }
-        }
-        onOpened: previewScroll.contentItem.contentY = 0
-    }
-
-    AppleDialog {
         id: dutySheetConfirmation
         parent: dutySheetDialog.hostWindow.contentItem
         objectName: "dutySheetConfirmation"
@@ -1148,6 +1258,7 @@ ToolSidePanel {
             if (outputPreview.visible) {
                 outputPreview.dutyText = duty
                 outputPreview.formText = form
+                revealTimer.restart()
             }
         }
         function onConfirmationRequested() {

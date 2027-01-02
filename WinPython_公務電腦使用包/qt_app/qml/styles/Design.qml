@@ -11,6 +11,7 @@ QtObject {
     readonly property color text: "#172033"
     readonly property color muted: "#64748B"
     readonly property color blue: "#2563EB"
+    readonly property color deductionText: "#6345A4"
     readonly property color blueHover: "#1D4ED8"
     readonly property color red: "#DC2626"
     readonly property color redHover: "#B91C1C"

@@ -73,8 +73,10 @@ def personnel_display_lines(record):
         period = "、".join(f"{a:{fmt}}–{b:{fmt}}" if a != b else f"{a:{fmt}}" for a, b in spans)
         if kind == "扣除人力":
             reason = re.sub(r"請假達7日以上", "請假達七日以上", reason)
-        detail = "、".join(numbers) + (f"（{reason}）" if reason else "")
-        lines.append(dict(kind=kind, detail=detail, period=period, count=f"{count} 天"))
+        if kind == "扣除人力" and re.fullmatch(r"請假(?:達七日以上)?", reason):
+            kind = "請假"
+        lines.append(dict(kind=kind, people=list(numbers), reason=reason or "",
+                          period=period, count=f"{count} 天"))
 
     if not plan:
         match = re.fullmatch(r"(公假|輪休公假|搶演停休|停休)(?:[\s：:]+(.*))?", record["reason"])
@@ -209,7 +211,11 @@ class DutySheetController(QObject):
 
     @Slot("QVariantMap", result="QVariantList")
     def personnelDisplayLines(self, record):
-        return personnel_display_lines(record)
+        lines = personnel_display_lines(record)
+        if not lines:
+            return [dict(kind="待核對", people=record["people"],
+                         reason=record["reason"], period=record["start_date"] + "–" + record["end_date"], count="")]
+        return sorted(lines, key=lambda line: line["kind"] == "扣除人力")
 
     @Property(bool, notify=stateChanged)
     def canEditPersonnelDeductions(self) -> bool:

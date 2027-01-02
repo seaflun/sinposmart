@@ -1400,28 +1400,62 @@ class DutySheetService:
         """Read one workbook snapshot without opening a browser or recording a submission."""
         from openpyxl import load_workbook
 
-        target_date = self._personnel_date(target_date.strip())
         records = [row for row in self.load_personnel_deductions(include_expired=True)
                    if record_id and row["id"] == record_id]
         if len(records) != 1:
             raise DutySheetValidationError("這筆設定已變更，請重新整理後再預覽。")
-        if not records[0]["start_date"] <= target_date <= records[0]["end_date"]:
-            return "這筆設定不適用於所選勤務日。", "這筆設定不填入表單備註。"
+        row = records[0]
+        target_date = target_date.strip()
+        if not row["start_date"] <= target_date <= row["end_date"]:
+            target_date = row["start_date"]
+        target = datetime.strptime(self._personnel_date(target_date), "%Y/%m/%d")
         source = Path(path.strip())
-        if not source.is_file() or source.suffix.lower() not in (".xlsx", ".xlsm"):
-            raise DutySheetValidationError("請先選擇有效的勤務表 Excel 檔案。")
-        target = datetime.strptime(target_date, "%Y/%m/%d")
-        before = source.stat()
-        self._validate_automatic_workbook(source, target, manual=True)
-        self._resolve_training_day(records, target_date, source)
+        plan = row.get("plan")
+        pending = []
+        if plan:
+            data = plan["input"]
+            if data["training"] and data["start"] <= target_date <= data["end"]:
+                # Only use the saved roster. Unknown days must not trigger a login or imply public leave.
+                pending = [no for no in row["people"] if not plan["days"][no].get(target_date)]
+                if pending:
+                    days = {no: dict(values) for no, values in plan["days"].items()}
+                    for no in pending:
+                        days[no][target_date] = "假別待核對"
+                    records = [dict(row, plan=dict(plan, days=days))]
         deductions = self._personnel_snapshot(target_date, source_records=records)
         details = self._personnel_detail_snapshot(target_date, source_records=records)
+
+        def estimate(message):
+            lines = ["試算（待核對）　" + message]
+            notes = []
+            for (people, label), (_, first, last, reason) in zip(deductions, details):
+                names = "、".join(people) + "番"
+                leave = re.match(r"^(公假|輪休公假|搶演停休|停休|假別待核對)(?:[\s：:]|$)", reason)
+                lines.append(f"{names}　{label}" if leave else f"扣除人力：{names}（{label}）")
+                if not leave:
+                    notes.append(_deduction_line(names, datetime.strptime(first, "%Y/%m/%d"),
+                                                 datetime.strptime(last, "%Y/%m/%d"), reason))
+            if not deductions:
+                lines.append("此日沒有附記。")
+            form = ("試算（姓名與職稱待核對）\n" + "\n".join(notes)
+                    if notes else "這筆設定不填入表單備註。")
+            return "\n".join(lines), form
+
+        if pending:
+            return estimate("訓練假別尚未核對")
+        if not source.is_file() or source.suffix.lower() not in (".xlsx", ".xlsm"):
+            return estimate("尚無對應的勤務表")
+        before = source.stat()
+        try:
+            self._validate_automatic_workbook(source, target, manual=True)
+        except DutySheetValidationError as exc:
+            return estimate(str(exc))
         workbook = load_workbook(BytesIO(source.read_bytes()), data_only=True, keep_links=False)
         try:
             sheet = workbook[f"{target.day}號"]
             legacy = self.module_loader(self.project_dir)
             if legacy.daily_sheet_formula_issues(sheet):
-                raise DutySheetValidationError("勤務表有公式錯誤，請先在 Excel 重算並儲存後再預覽。")
+                return estimate("勤務表有公式錯誤，請先在 Excel 重算並儲存。")
             try:
                 duty = legacy.preview_annotation(workbook, sheet, target.day, deductions) or "（留白）"
             except ValueError as exc:
