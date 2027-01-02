@@ -301,17 +301,25 @@ def _roster_members(workbook):
         raise ValueError("輪休基準表人員清單無法確認。")
     header_row, roster_cols = headers[0]
     members = {}
+    number_rows = {}
     for row in range(header_row + 1, roster.max_row + 1):
         raw_number = roster.cell(row, roster_cols["番號"]).value
         if raw_number is None or str(raw_number).strip() == "":
             continue
         if not str(raw_number).strip().isdigit() or int(raw_number) < 1:
-            raise ValueError("輪休基準表人員番號無法辨識。")
+            raise ValueError(f"輪休基準表第 {row} 列番號無法辨識。")
         number = int(raw_number)
         name = str(roster.cell(row, roster_cols["姓名"]).value or "").strip()
         kind = compact(roster.cell(row, roster_cols["班表欄位"]).value)
-        if not name or not kind or number in members:
-            raise ValueError("輪休基準表人員資料不完整或番號重複。")
+        if number in number_rows:
+            raise ValueError(f"輪休基準表 {number:02d} 番重複，請核對第 {number_rows[number]}、{row} 列。")
+        number_rows[number] = row
+        # 預留空列可先編番號，實習生欄也會預填班別。仍須參與重複番號檢查。
+        if not name and kind in ("", "實習生"):
+            continue
+        if not name or not kind:
+            missing = "姓名" if not name else "班表欄位"
+            raise ValueError(f"輪休基準表 {number:02d} 番第 {row} 列缺少{missing}。")
         members[number] = {"name": name, "kind": kind}
     return members
 
@@ -337,14 +345,17 @@ def _daily_staff(workbook, sheet):
         if raw_number is None or not str(raw_number).strip().isdigit():
             continue
         number = int(raw_number)
-        if number not in members and compact(sheet.cell(row, summary_col + 2).value) == "上班":
-            raise ValueError("勤務表上班人員與輪休基準表不一致。")
-        if number in members:
-            if number in statuses:
-                raise ValueError("勤務表人員班別重複。")
-            if compact(sheet.cell(row, summary_col + 1).value) != compact(members[number]["name"]):
-                raise ValueError("勤務表人員姓名與輪休基準表不一致。")
-            statuses[number] = str(sheet.cell(row, summary_col + 2).value or "").strip()
+        if number not in members:
+            working = compact(sheet.cell(row, summary_col + 2).value) == "上班"
+            if working or compact(sheet.cell(row, summary_col + 1).value):
+                label = "上班人員" if working else "人員姓名"
+                raise ValueError(f"勤務表 {number:02d} 番第 {row} 列{label}與輪休基準表不一致。")
+            continue
+        if number in statuses:
+            raise ValueError("勤務表人員班別重複。")
+        if compact(sheet.cell(row, summary_col + 1).value) != compact(members[number]["name"]):
+            raise ValueError("勤務表人員姓名與輪休基準表不一致。")
+        statuses[number] = str(sheet.cell(row, summary_col + 2).value or "").strip()
     regular_members = {number for number, person in members.items()
                        if not any(label in person["kind"] for label in ("實習", "替代", "役男"))}
     if not regular_members.issubset(statuses) or any(not compact(statuses[number]) for number in regular_members):

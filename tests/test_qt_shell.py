@@ -3376,6 +3376,42 @@ class DutySheetServiceTests(unittest.TestCase):
             self.assertEqual(plan["days"], {})
             self.assertIn(expected + "，可扣除人力。", plan["preview"])
 
+    def test_roster_reservations_preserve_real_member_checks(self):
+        from openpyxl import Workbook
+        from app_core.duty_sheet_service import _roster_members, _daily_staff
+
+        book = Workbook()
+        roster = book.active
+        roster.title = "輪休基準表"
+        roster.append(["番號", "姓名", "班表欄位"])
+        roster.append([1, "甲", "幹部"])
+        roster.append([23, "乙", "A班"])
+        roster.append([29, None, "實習生"])
+        roster.append([30, "  ", None])
+        roster.append([31, "丙", "實習生"])
+        self.assertEqual(set(_roster_members(book)), {1, 23, 31})
+        sheet = book.create_sheet("15號")
+        for i, label in enumerate(("番號", "姓名", "班別"), 1):
+            sheet.cell(8, i, label)
+        sheet.append([1, "甲", "上班"])
+        sheet.append([23, "乙", "輪休"])
+        sheet.append([29, None, None])
+        self.assertEqual(_daily_staff(book, sheet)[-1], {1})
+        for name, status in [(None, "上班"), ("有人", "輪休")]:
+            sheet["B11"], sheet["C11"] = name, status
+            with self.assertRaisesRegex(ValueError, "29.*11"):
+                _daily_staff(book, sheet)
+        for col, value, match in [("A5", "029", "29.*重複.*4.*5"),
+                                  ("A4", 23, "23.*重複.*3.*4"),
+                                  ("B3", None, "23.*3.*姓名"),
+                                  ("C3", None, "23.*3.*班表欄位")]:
+            saved = roster[col].value
+            roster[col] = value
+            with self.assertRaisesRegex(ValueError, match):
+                _roster_members(book)
+            roster[col] = saved
+        book.close()
+
     def test_brigade_form_draft_uses_workbook_officers_and_excludes_trainees(self):
         from openpyxl import Workbook
         from app_core.duty_sheet_service import build_brigade_form_draft
