@@ -2974,6 +2974,79 @@ def should_close_duty_driver(close_driver, keep_browser_open_on_success, submiss
     return close_driver and not (keep_browser_open_on_success and submission_verified)
 
 
+def sheet_staff(wb, sheet, day_int, log_status=lambda _: None):
+    trainee_numbers = trainee_numbers_from_workbook(wb)
+    excluded_numbers = set(trainee_numbers)
+    if trainee_numbers:
+        ordered_excluded = sorted(trainee_numbers, key=lambda x: (0, int(x)) if x.isdigit() else (1, x))
+        log_status(f"ℹ️ 已略過實習生番號：{', '.join(ordered_excluded)}")
+    daily_standby_numbers = expected_on_duty_numbers(wb, sheet, day_int, excluded_numbers)
+
+    ex_map = {"時間": 2, "值班": 3}
+    for r in [5, 6]:
+        for c in range(1, 100):
+            v = str(sheet.cell(row=r, column=c).value or "").strip()
+            if r == 5 and normalize_header_text(v) == "休息": ex_map["休息_Excel"] = c
+            if "備勤緊急救護" in v: ex_map["救護_Excel"] = c
+            if "備勤救災" in v: ex_map["備勤_Excel"] = c
+            if "指揮官" in v: ex_map["指揮官"] = c
+
+    # 救護1車照每日勤務表的車組登打，輪休基準上的假別可能尚未反映停休。
+    ambulance1_excluded_numbers = set(excluded_numbers)
+    normal_on_duty = {normalize_staff_number(number) for number in daily_standby_numbers}
+    if normal_on_duty:
+        non_working_numbers = {
+            number
+            for row in range(10, 34)
+            for col in range(ex_map["值班"], ex_map["指揮官"] + 1)
+            for number in clean_to_list_excluding(get_merged_val(sheet, row, col), excluded_numbers)
+            if normalize_staff_number(number) not in normal_on_duty
+        }
+        excluded_numbers.update(non_working_numbers)
+        if non_working_numbers:
+            ordered_non_working = sorted(non_working_numbers, key=lambda number: int(number))
+            log_status(f"ℹ️ 救護1車照每日勤務表，其餘欄位依正常上班名單排除：{', '.join(ordered_non_working)}")
+
+    cmd_all = []
+    blank_commander_slots = []
+    for r in range(10, 34):
+        val = get_merged_val(sheet, r, ex_map["指揮官"])
+        commanders = clean_to_list_excluding(val, excluded_numbers)
+        if not commanders:
+            slot = str(sheet.cell(row=r, column=ex_map["時間"]).value or "").strip()
+            blank_commander_slots.append(slot or f"第 {r} 列")
+        cmd_all.extend(int(number) for number in commanders if 1 <= int(number) <= 5)
+    daily_commander = daily_commander_from_role_summary(sheet, normal_on_duty)
+    if daily_commander is None:
+        daily_commander = min(cmd_all) if cmd_all else ""
+    return (trainee_numbers, excluded_numbers, daily_standby_numbers, ex_map,
+            ambulance1_excluded_numbers, blank_commander_slots, daily_commander)
+
+
+def sheet_annotation(wb, sheet, day_int, daily_commander, trainee_numbers, personnel_deductions):
+    remark_val = clean_duty_text(sheet["C34"].value, "一")
+    attendance = roster_attendance_for_date(wb, day_int)
+    public_leave = daily_public_leave(sheet)
+    attendance = [(number, kind) for number, kind in attendance
+                  if kind != "輪休公假" and (kind != "公假" or public_leave is None)]
+    attendance.extend((number, "公假") for number in public_leave or [])
+
+    def make_annotation(verified_rotation=None, verified_stops=None):
+        return build_duty_annotation(
+            daily_commander, personnel_deductions, roster_attendance=attendance,
+            remarks=remark_val, trainee_numbers=trainee_numbers, verified_rotation=verified_rotation,
+            verified_stops=verified_stops,
+        )
+
+    return remark_val, make_annotation
+
+
+def preview_annotation(wb, sheet, day_int, deductions):
+    trainees, _, _, _, _, _, commander = sheet_staff(wb, sheet, day_int)
+    _, render = sheet_annotation(wb, sheet, day_int, commander, trainees, deductions)
+    return render(verified_stops={})
+
+
 @_site.observed("sinposmart_1.start_automation")
 def start_automation(
     user_id,
@@ -3053,50 +3126,8 @@ def start_automation(
             return reject_preflight(formula_issues, guidance)
         log_status("Excel 公式已重算，使用重算結果檢查勤務表。")
 
-    trainee_numbers = trainee_numbers_from_workbook(wb)
-    excluded_numbers = set(trainee_numbers)
-    if trainee_numbers:
-        ordered_excluded = sorted(trainee_numbers, key=lambda x: (0, int(x)) if x.isdigit() else (1, x))
-        log_status(f"ℹ️ 已略過實習生番號：{', '.join(ordered_excluded)}")
-    daily_standby_numbers = expected_on_duty_numbers(wb, sheet, day_int, excluded_numbers)
-    
-    ex_map = {"時間": 2, "值班": 3}
-    for r in [5, 6]:
-        for c in range(1, 100):
-            v = str(sheet.cell(row=r, column=c).value or "").strip()
-            if r == 5 and normalize_header_text(v) == "休息": ex_map["休息_Excel"] = c
-            if "備勤緊急救護" in v: ex_map["救護_Excel"] = c
-            if "備勤救災" in v: ex_map["備勤_Excel"] = c
-            if "指揮官" in v: ex_map["指揮官"] = c
-
-    # 救護1車照每日勤務表的車組登打，輪休基準上的假別可能尚未反映停休。
-    ambulance1_excluded_numbers = set(excluded_numbers)
-    normal_on_duty = {normalize_staff_number(number) for number in daily_standby_numbers}
-    if normal_on_duty:
-        non_working_numbers = {
-            number
-            for row in range(10, 34)
-            for col in range(ex_map["值班"], ex_map["指揮官"] + 1)
-            for number in clean_to_list_excluding(get_merged_val(sheet, row, col), excluded_numbers)
-            if normalize_staff_number(number) not in normal_on_duty
-        }
-        excluded_numbers.update(non_working_numbers)
-        if non_working_numbers:
-            ordered_non_working = sorted(non_working_numbers, key=lambda number: int(number))
-            log_status(f"ℹ️ 救護1車照每日勤務表，其餘欄位依正常上班名單排除：{', '.join(ordered_non_working)}")
-
-    cmd_all = []
-    blank_commander_slots = []
-    for r in range(10, 34):
-        val = get_merged_val(sheet, r, ex_map["指揮官"])
-        commanders = clean_to_list_excluding(val, excluded_numbers)
-        if not commanders:
-            slot = str(sheet.cell(row=r, column=ex_map["時間"]).value or "").strip()
-            blank_commander_slots.append(slot or f"第 {r} 列")
-        cmd_all.extend(int(number) for number in commanders if 1 <= int(number) <= 5)
-    daily_commander = daily_commander_from_role_summary(sheet, normal_on_duty)
-    if daily_commander is None:
-        daily_commander = min(cmd_all) if cmd_all else ""
+    (trainee_numbers, excluded_numbers, daily_standby_numbers, ex_map,
+     ambulance1_excluded_numbers, blank_commander_slots, daily_commander) = sheet_staff(wb, sheet, day_int, log_status)
 
     out_names, out_excel_cols = [], []
     for c in range(ex_map["值班"] + 1, ex_map["休息_Excel"]):
@@ -3157,23 +3188,11 @@ def start_automation(
         slots = "、".join(blank_commander_slots)
         log_status(f"⚠️ 指揮官欄空白或番號已排除的時段為 {slots}，依原班表登打。")
     log_status("✅ 勤務表檢查通過，未發現重複或漏排")
-    remark_val = clean_duty_text(sheet["C34"].value, "一")
-    attendance = roster_attendance_for_date(wb, day_int)
     try:
-        public_leave = daily_public_leave(sheet)
+        remark_val, make_annotation = sheet_annotation(
+            wb, sheet, day_int, daily_commander, trainee_numbers, personnel_deductions)
     except ValueError as exc:
         return reject_preflight([str(exc)])
-    attendance = [(number, kind) for number, kind in attendance
-                  if kind != "輪休公假" and (kind != "公假" or public_leave is None)]
-    attendance.extend((number, "公假") for number in public_leave or [])
-
-    def make_annotation(verified_rotation=None, verified_stops=None):
-        return build_duty_annotation(
-            daily_commander, personnel_deductions, roster_attendance=attendance,
-            remarks=remark_val, trainee_numbers=trainee_numbers, verified_rotation=verified_rotation,
-            verified_stops=verified_stops,
-        )
-
     duty_annotation = make_annotation(verified_stops={})
 
     def report_annotation(verification):

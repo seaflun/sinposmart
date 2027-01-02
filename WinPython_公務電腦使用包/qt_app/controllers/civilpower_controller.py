@@ -72,18 +72,17 @@ class CivilpowerController(QObject):
 
     def current_request(self, request):
         session = self._session_state.session
-        return bool(not self._closing and not self._read_only and session and session.verified
-                    and session.login_method == "manual" and session.operator_confirmed
-                    and self._generation == self._session_state.generation
-                    and request and session.user_id == request.user_id and session.actor_no == request.actor_no)
+        return bool(session and request and self._generation == self._session_state.generation
+                    and session.user_id == request.user_id and session.actor_no == request.actor_no
+                    and self._operator_ready() and self._session_state.session is session)
 
     def _operator_ready(self):
         from app_core.login_verifier import personal_oa_ready
 
         session = self._session_state.session
         return bool(not self._read_only and not self._closing and session and session.verified
-                    and session.login_method == "manual" and session.operator_confirmed
-                    and personal_oa_ready(session.user_id))
+                    and session.login_method in ("manual", "automatic") and session.actor_no and session.user_id
+                    and personal_oa_ready(session.user_id) and self._session_state.session is session)
 
     @Property(bool, notify=stateChanged)
     def isPaused(self):

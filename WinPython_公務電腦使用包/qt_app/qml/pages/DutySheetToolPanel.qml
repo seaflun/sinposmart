@@ -837,6 +837,20 @@ ToolSidePanel {
                             ToolSectionTitle {
                                 text: "人力及假別設定"
                             }
+                            AppleButton {
+                                objectName: "dutyOutputPreviewButton"
+                                implicitHeight: Design.toolSmallButtonHeight
+                                text: "預覽"
+                                enabled: dutySheetDialog.controller.canEditPersonnelDeductions && !outputPreview.loading
+                                onClicked: {
+                                    outputPreview.loading = true
+                                    outputPreview.formSelected = false
+                                    outputPreview.dutyText = "正在讀取勤務表與人力設定…"
+                                    outputPreview.formText = ""
+                                    outputPreview.open()
+                                    dutySheetDialog.controller.previewOutputs(dutyWorkbookField.text, dutyDateField.text)
+                                }
+                            }
                             ToolAddButton {
                                 objectName: "dutyPersonnelDeductionAddButton"
                                 text: "新增"
@@ -1038,6 +1052,73 @@ ToolSidePanel {
     }
 
     AppleDialog {
+        id: outputPreview
+        objectName: "dutyOutputPreview"
+        parent: dutySheetDialog.hostWindow.contentItem
+        anchors.centerIn: parent
+        width: Math.min(parent.width - 32, 640)
+        height: Math.min(parent.height - 40, 680)
+        title: "登打預覽　" + dutyDateField.text
+        standardButtons: Dialog.Close
+        property string dutyText: ""
+        property string formText: ""
+        property bool loading: false
+        property bool formSelected: false
+        onClosed: {
+            dutyText = ""
+            formText = ""
+        }
+        Connections {
+            target: dutySheetDialog.hostWindow.backend.sessionController
+            function onSessionChanged() { outputPreview.close() }
+        }
+        contentItem: ColumnLayout {
+            spacing: 10
+            RowLayout {
+                Layout.fillWidth: true
+                AppleTabButton {
+                    text: "勤務附記"
+                    Layout.fillWidth: true
+                    checked: !outputPreview.formSelected
+                    onClicked: outputPreview.formSelected = false
+                }
+                AppleTabButton {
+                    objectName: "dutyOutputFormTab"
+                    text: "大隊表單"
+                    Layout.fillWidth: true
+                    enabled: outputPreview.formText.length > 0
+                    checked: outputPreview.formSelected
+                    onClicked: outputPreview.formSelected = true
+                }
+            }
+            Label {
+                text: outputPreview.formSelected ? "僅供核對，不會送出表單。" : "輪休公假與停休將在登打時核對，附記可能調整。"
+                color: Design.infoText
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+            ScrollView {
+                id: previewScroll
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                Label {
+                    objectName: "dutyOutputText"
+                    width: previewScroll.availableWidth
+                    color: Design.infoText
+                    font.pixelSize: Design.bodySize
+                    lineHeight: 1.25
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    text: outputPreview.formSelected ? outputPreview.formText : outputPreview.dutyText
+                    onTextChanged: if (previewScroll.contentItem) previewScroll.contentItem.contentY = 0
+                }
+            }
+        }
+    }
+
+    AppleDialog {
         id: dutySheetConfirmation
         parent: dutySheetDialog.hostWindow.contentItem
         objectName: "dutySheetConfirmation"
@@ -1078,6 +1159,13 @@ ToolSidePanel {
     Connections {
         target: dutySheetDialog.controller
 
+        function onPreviewReady(duty, form) {
+            outputPreview.loading = false
+            if (outputPreview.visible) {
+                outputPreview.dutyText = duty
+                outputPreview.formText = form
+            }
+        }
         function onConfirmationRequested() {
             dutySheetConfirmation.open();
         }

@@ -220,11 +220,13 @@ class CredentialSyncService:
         except urllib.error.HTTPError as exc:
             raise CredentialSyncError(f"NAS 帳密同步被拒絕或失敗：HTTP {exc.code}") from None
         except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+            if isinstance(getattr(exc, "reason", exc), TimeoutError):
+                raise CredentialSyncError("NAS 帳密同步回覆逾時，結果尚未確認，請先核對後台，勿重送。") from None
             raise CredentialSyncError("NAS 帳密同步連線失敗。") from None
 
     @staticmethod
     def _timeout_seconds() -> int:
         try:
-            return max(1, int(os.environ.get("SINPOSMART_CREDENTIAL_SYNC_TIMEOUT_SECONDS", "8")))
+            return max(1, int(os.environ.get("SINPOSMART_CREDENTIAL_SYNC_TIMEOUT_SECONDS", "15")))
         except ValueError:
-            return 8
+            return 15

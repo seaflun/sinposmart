@@ -1259,23 +1259,48 @@ class AttendanceTests(unittest.TestCase):
         finally:
             controller.shutdown()
 
-    def test_automatic_handoff_cannot_use_civilpower_even_with_personal_consent(self):
+    def test_personal_consent_follows_verified_handoff_without_submitting(self):
         from app_core.session import LoginSession, SessionState
         from qt_app.controllers.civilpower_controller import CivilpowerController
         state = SessionState()
+        controller = CivilpowerController(state, Mock())
+        with patch("app_core.login_verifier.personal_oa_ready") as ready, patch.object(controller, "_start_job") as start:
+            for method in ("manual", "automatic"):
+                state.session = LoginSession("1", "duty1", "fake", verified=True, login_method=method)
+                ready.return_value = True
+                self.assertFalse(controller.isPaused)
+                ready.assert_called_with("duty1")
+                self.assertFalse(state.session.operator_confirmed)
+                controller.confirmRun()
+                start.assert_not_called()
+                ready.return_value = False
+                self.assertTrue(controller.isPaused)
+                controller.prepareRun("2026-09-23", "09:05", "m1", "到勤")
+                controller.confirmRun()
+                start.assert_not_called()
+            state.session = LoginSession("2", "duty2", "fake", verified=True, login_method="automatic")
+            self.assertTrue(controller.isPaused)
+            ready.assert_called_with("duty2")
+
+    def test_handoff_rechecks_authorization_and_generation_during_request(self):
+        from types import SimpleNamespace
+        from app_core.session import LoginSession, SessionState
+        from qt_app.controllers.civilpower_controller import CivilpowerController
+
+        state = SessionState()
         state.session = LoginSession("1", "duty1", "fake", verified=True, login_method="automatic")
         controller = CivilpowerController(state, Mock())
-        with patch("app_core.login_verifier.personal_oa_ready", return_value=True) as ready, \
-                patch.object(controller, "_start_job") as start:
-            self.assertTrue(controller.isPaused)
-            controller.prepareRun("2026-09-23", "09:05", "m1", "到勤")
-            controller.confirmRun()
-            ready.assert_not_called()
-            start.assert_not_called()
-            state.session.login_method = "manual"
-            self.assertTrue(controller.isPaused)
-            state.session.operator_confirmed = True
-            self.assertFalse(controller.isPaused)
+        controller._generation = state.generation
+        request = SimpleNamespace(user_id="duty1", actor_no="1")
+        with patch("app_core.login_verifier.personal_oa_ready", return_value=True) as ready:
+            self.assertTrue(controller.current_request(request))
+            ready.return_value = False
+            self.assertFalse(controller.current_request(request))
+            ready.return_value = True
+            state.session = LoginSession("2", "duty2", "fake", verified=True, login_method="automatic")
+            self.assertFalse(controller.current_request(request))
+            state.session = LoginSession("1", "duty1", "fake", verified=True, login_method="automatic")
+            self.assertFalse(controller.current_request(request))
 
     def test_read_only_controller_never_starts_network_or_browser(self):
         from PySide6.QtWidgets import QApplication

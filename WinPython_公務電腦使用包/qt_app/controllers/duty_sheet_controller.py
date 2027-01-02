@@ -101,6 +101,8 @@ def personnel_display_lines(record):
 class DutySheetController(QObject):
     stateChanged = Signal()
     trainingReady = Signal(str, str)
+    previewReady = Signal(str, str)
+    _previewResult = Signal(int, str, str)
     _training_result = Signal(str, object, str)
     confirmationRequested = Signal()
     runStarted = Signal()
@@ -156,6 +158,8 @@ class DutySheetController(QObject):
         self._automatic_preparing = False
         self._personnel_deductions: list[dict] = []
         self._training_result.connect(self._finish_training)
+        self._previewResult.connect(self._finish_preview)
+        self._preview_pending = False
         self._training_pending = False
         self._training_cache = None
         self._personnel_deduction_timer = QTimer(self)
@@ -330,6 +334,36 @@ class DutySheetController(QObject):
         if rows != self._personnel_deductions:
             self._personnel_deductions = rows
             self.stateChanged.emit()
+
+    @Slot(str, str)
+    def previewOutputs(self, path, target):
+        if self._preview_pending or not self.canEditPersonnelDeductions:
+            self.previewReady.emit("前次作業尚未結束，請稍後再預覽。", "")
+            return
+        generation = self._session_state.generation
+        self._preview_pending = True
+
+        def read():
+            try:
+                duty, form = self._service.preview_outputs(path, target)
+            except DutySheetValidationError as exc:
+                duty, form = str(exc), ""
+            except Exception:
+                duty, form = "無法讀取勤務表，請確認檔案、日期及公式後重試。", ""
+            try:
+                self._previewResult.emit(generation, duty, form)
+            except RuntimeError:
+                pass
+
+        Thread(target=read, daemon=True).start()
+
+    @Slot(int, str, str)
+    def _finish_preview(self, generation, duty, form):
+        self._preview_pending = False
+        if not self._shutdown_admission and self._session_state.generation == generation and not self.isRunning:
+            self.previewReady.emit(duty, form)
+        else:
+            self.previewReady.emit("值班身分或作業狀態已變更，請重新預覽。", "")
 
     @Slot(str)
     def previewTraining(self, key):

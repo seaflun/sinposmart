@@ -2951,6 +2951,38 @@ class DutyTaskProjectionTests(unittest.TestCase):
 
 
 class DutySheetServiceTests(unittest.TestCase):
+    def test_preview_uses_one_snapshot_for_both_destinations(self):
+        from app_core.duty_sheet_service import DutySheetService, BRIGADE_FIELDS
+        from openpyxl import Workbook
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "116年1月.xlsx"
+            book = Workbook()
+            book.active.title = "2號"
+            book.active.append([])
+            for col, heading in enumerate(("值班", "休息", "備勤緊急救護", "備勤救災", "指揮官"), 1):
+                book.active.cell(5, col, heading)
+            book.active.cell(6, 1, "值班")
+            book.save(source)
+            original = source.read_bytes()
+            legacy = Mock()
+            legacy.daily_sheet_formula_issues.return_value = []
+            legacy.preview_annotation.return_value = "公假 16"
+            svc = DutySheetService(Path(directory), module_loader=lambda _: legacy)
+            svc.save_personnel_deduction("16", "2027/01/02", "2027/01/02", "公假")
+            values = {key: "" for _, key, _ in BRIGADE_FIELDS}
+            values.update(people_on_duty=10, notes="表單備註")
+            with patch("app_core.duty_sheet_service.build_brigade_form_draft",
+                       return_value={"values": values, "warnings": []}) as form:
+                duty, text = svc.preview_outputs(str(source), "2027/01/02")
+            self.assertIs(legacy.preview_annotation.call_args.args[0], form.call_args.args[0])
+            self.assertIn("公假 16", duty)
+            self.assertEqual("公假 16", duty)
+            self.assertIn("表單備註", text)
+            self.assertIn("明日在隊人數(不含替代役男)\n10", text)
+            self.assertEqual(source.read_bytes(), original)
+            legacy.start_automation.assert_not_called()
+
     def test_brigade_form_warns_when_undated_form_does_not_describe_tomorrow(self):
         from datetime import date
         from app_core.duty_sheet_service import brigade_form_date_warning
@@ -11013,6 +11045,21 @@ class SessionControllerTests(unittest.TestCase):
             controller.prepare_shutdown_admission()
             self.assertFalse(controller.personalAccountAllowed)
 
+    def test_saved_personal_authorization_skips_repeat_prompt(self):
+        from app_core.session import LoginSession
+
+        ctrl = self._oa_settings_controller()
+        with patch("app_core.credential_repository.personal_totp_record", return_value=("saved", None)) as record:
+            ctrl._state.session = LoginSession("16", "tyfd99998", "dummy", verified=True, login_method="manual")
+            self.assertFalse(ctrl.takePersonalPrompt())
+            self.assertFalse(ctrl.takePersonalPrompt())
+            record.assert_called_once_with("tyfd99998")
+            self.assertFalse(ctrl.personalOperatorConfirmed)
+            ctrl.logout()
+            ctrl._state.session = LoginSession("17", "tyfd99997", "dummy", verified=True, login_method="manual")
+            record.return_value = ("new", None)
+            self.assertTrue(ctrl.takePersonalPrompt())
+
     def test_personal_prompt_skips_automatic_handoff_and_read_only(self):
         from app_core.session import LoginSession
         with patch("app_core.credential_repository.personal_totp_record") as read:
@@ -16268,6 +16315,30 @@ class SecureSyncTransportTests(unittest.TestCase):
 
 
 class CredentialSyncServiceTests(unittest.TestCase):
+    def test_login_timeout_preserves_event_id_and_never_reposts_password(self):
+        from app_core.credential_sync_service import CredentialSyncService, CredentialSyncError
+        from app_core.operational_sync_service import OperationalSyncService
+
+        with patch.dict(os.environ, {"SINPOSMART_CREDENTIAL_SYNC_TOKEN": "dummy"}), patch(
+                "app_core.credential_sync_service.open_sync_request", side_effect=TimeoutError()) as send:
+            os.environ.pop("SINPOSMART_CREDENTIAL_SYNC_TIMEOUT_SECONDS", None)
+            with self.assertRaisesRegex(CredentialSyncError, "尚未確認"):
+                CredentialSyncService().sync([{"actor_no": "16", "user_id": "fixture", "password": "dummy"}])
+            self.assertEqual(send.call_count, 1)
+            self.assertGreater(send.call_args.kwargs["timeout"], 8)
+        with tempfile.TemporaryDirectory() as folder:
+            post = Mock(side_effect=[TimeoutError(), {"ok": True, "ack_id": "same-id"}])
+            svc = OperationalSyncService(Path(folder), event_poster=post)
+            svc.send_event_payload({"event_id": "same-id", "record_type": "login"})
+            self.assertEqual([call.args[0]["event_id"] for call in post.call_args_list], ["same-id"] * 2)
+            self.assertEqual(svc._load_pending_events(), [])
+            post.reset_mock(side_effect=True)
+            post.side_effect = TimeoutError()
+            svc.send_event_payload({"event_id": "later", "record_type": "login"})
+            self.assertEqual(post.call_count, 2)
+            self.assertEqual(svc._load_pending_events()[0]["event_id"], "later")
+
+
     def test_sync_preserves_legacy_multi_account_payload_without_logging_secrets(self) -> None:
         from app_core.credential_sync_service import CredentialSyncService
 
@@ -16879,6 +16950,23 @@ class QtShellTests(unittest.TestCase):
                 panel = window.findChild(QObject, "dutySheetDialog")
                 self.assertTrue(QMetaObject.invokeMethod(panel, "open", Qt.DirectConnection))
                 QTest.qWait(100)
+                preview = window.findChild(QObject, "dutyOutputPreviewButton")
+                with patch.object(service, "preview_outputs", return_value=("勤務附記測試", "表單備註測試")) as build:
+                    self.assertTrue(QMetaObject.invokeMethod(preview, "clicked", Qt.DirectConnection))
+                    popup = window.findChild(QObject, "dutyOutputPreview")
+                    for _ in range(80):
+                        QTest.qWait(10)
+                        if not popup.property("loading"):
+                            break
+                    self.assertTrue(popup.property("visible"))
+                    build.assert_called_once()
+                    self.assertEqual(popup.property("dutyText"), "勤務附記測試")
+                    self.assertTrue(QMetaObject.invokeMethod(window.findChild(QObject, "dutyOutputFormTab"), "clicked"))
+                    self.assertTrue(popup.property("formSelected"))
+                    self.assertEqual(popup.property("formText"), "表單備註測試")
+                    self.assertIsNone(duty._pending_request)
+                    QMetaObject.invokeMethod(popup, "close")
+                    QTest.qWait(100)
                 add = window.findChild(QObject, "dutyPersonnelDeductionAddButton")
                 self.assertTrue(QMetaObject.invokeMethod(add, "clicked", Qt.DirectConnection))
                 QTest.qWait(25)

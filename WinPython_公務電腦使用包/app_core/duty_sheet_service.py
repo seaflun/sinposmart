@@ -49,26 +49,29 @@ def brigade_prior_submission_warning(history: list[dict], target_date: str, reco
     return ""
 
 
+BRIGADE_FIELDS = (
+    ("點選分隊", "station", "radio"),
+    ("主管勤休情形", "supervisor_status", "radio"),
+    ("代理主管(職級姓名)", "deputy", "text"),
+    ("非代理主管幹部A(職級-姓名)", "officer_a", "text"),
+    ("非代理主管幹部A的共同勤務種類", "officer_a_duties", "text"),
+    ("非代理主管幹部B(職級-姓名)", "officer_b", "text"),
+    ("非代理主管幹部B的共同勤務種類", "officer_b_duties", "text"),
+    ("明日幹部在隊人數", "officers_on_duty", "radio"),
+    ("現行分隊幹部總人數", "officers_total", "radio"),
+    ("明日在隊人數(不含替代役男)", "people_on_duty", "text"),
+    ("特殊連休或備註事項", "notes", "text"),
+    ("在隊幹部低於兩人原因", "shortage", "text"),
+)
+
+
 @_site.observed("duty_sheet_service.fill_brigade_google_form")
 def fill_brigade_google_form(driver, values: dict) -> None:
     """Fill the inspected Google form; the user alone chooses whether to submit."""
     from selenium.webdriver.common.by import By
     from selenium.webdriver.support.ui import WebDriverWait
 
-    expected = (
-        ("點選分隊", "station", "radio"),
-        ("主管勤休情形", "supervisor_status", "radio"),
-        ("代理主管(職級姓名)", "deputy", "text"),
-        ("非代理主管幹部A(職級-姓名)", "officer_a", "text"),
-        ("非代理主管幹部A的共同勤務種類", "officer_a_duties", "text"),
-        ("非代理主管幹部B(職級-姓名)", "officer_b", "text"),
-        ("非代理主管幹部B的共同勤務種類", "officer_b_duties", "text"),
-        ("明日幹部在隊人數", "officers_on_duty", "radio"),
-        ("現行分隊幹部總人數", "officers_total", "radio"),
-        ("明日在隊人數(不含替代役男)", "people_on_duty", "text"),
-        ("特殊連休或備註事項", "notes", "text"),
-        ("在隊幹部低於兩人原因", "shortage", "text"),
-    )
+    expected = BRIGADE_FIELDS
     _site.probe(driver, "duty_sheet_service.fill_brigade_google_form.1")
     items = driver.find_elements(By.CSS_SELECTOR, "[role=listitem]")
     matches = {}
@@ -1387,6 +1390,52 @@ class DutySheetService:
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(temporary, path)
 
+    @staticmethod
+    def _brigade_values(workbook, target_date, details):
+        records = [{"people": list(people), "start_date": start, "end_date": end, "reason": reason}
+                   for people, start, end, reason in details or ()]
+        return build_brigade_form_draft(workbook, target_date, records)
+
+    def preview_outputs(self, path, target_date):
+        """Read one workbook snapshot without opening a browser or recording a submission."""
+        from openpyxl import load_workbook
+
+        source = Path(path.strip())
+        if not source.is_file() or source.suffix.lower() not in (".xlsx", ".xlsm"):
+            raise DutySheetValidationError("請先選擇有效的勤務表 Excel 檔案。")
+        target_date = self._personnel_date(target_date.strip())
+        target = datetime.strptime(target_date, "%Y/%m/%d")
+        before = source.stat()
+        self._validate_automatic_workbook(source, target, manual=True)
+        records = self.load_personnel_deductions(include_expired=True)
+        self._resolve_training_day(records, target_date, source)
+        deductions = self._personnel_snapshot(target_date, source_records=records)
+        details = self._personnel_detail_snapshot(target_date, source_records=records)
+        workbook = load_workbook(BytesIO(source.read_bytes()), data_only=True, keep_links=False)
+        try:
+            sheet = workbook[f"{target.day}號"]
+            legacy = self.module_loader(self.project_dir)
+            if legacy.daily_sheet_formula_issues(sheet):
+                raise DutySheetValidationError("勤務表有公式錯誤，請先在 Excel 重算並儲存後再預覽。")
+            try:
+                duty = legacy.preview_annotation(workbook, sheet, target.day, deductions) or "（留白）"
+            except ValueError as exc:
+                duty = "無法產生附記\n" + str(exc)
+            try:
+                draft = self._brigade_values(workbook, target_date, details)
+                warnings = [brigade_form_date_warning(target_date, date.today()), *draft["warnings"]]
+                fields = [f"{title}\n{value if value != '' else '（留白）'}"
+                          for title, key, _ in BRIGADE_FIELDS for value in (draft["values"][key],)]
+                form = "\n\n".join(line for line in [*warnings, *fields] if line)
+            except ValueError as exc:
+                form = "無法產生大隊表單\n" + str(exc)
+            after = source.stat()
+            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                raise DutySheetValidationError("預覽期間勤務表已變更，請重新預覽。")
+            return duty, form
+        finally:
+            workbook.close()
+
     def prepare_brigade_form(
         self, request: DutySheetRequest, *, recalculated_workbook: bytes | None = None,
     ) -> tuple[dict, WorkbookSignature]:
@@ -1401,11 +1450,9 @@ class DutySheetService:
         signature = WorkbookSignature(after.st_size, after.st_mtime_ns)
         if WorkbookSignature(before.st_size, before.st_mtime_ns) != signature:
             raise ValueError("勤務表讀取期間已變更，請重新確認表單。")
-        records = [{"people": list(people), "start_date": start, "end_date": end, "reason": reason}
-                   for people, start, end, reason in request.personnel_deduction_details or ()]
         workbook = load_workbook(BytesIO(data), data_only=True, keep_links=False)
         try:
-            return build_brigade_form_draft(workbook, request.target_date, records), signature
+            return self._brigade_values(workbook, request.target_date, request.personnel_deduction_details), signature
         finally:
             workbook.close()
 

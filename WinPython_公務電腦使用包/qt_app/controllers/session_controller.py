@@ -168,7 +168,7 @@ class SessionController(QObject):
         if not self.personalAccountAllowed or self._personal_prompt_generation == self._state.generation:
             return False
         self._personal_prompt_generation = self._state.generation
-        return self.personalVerificationState() in ("new", "saved")
+        return self.personalVerificationState() == "new"
 
     @Property(bool, notify=personalVerificationChanged)
     def personalOperatorConfirmed(self) -> bool:

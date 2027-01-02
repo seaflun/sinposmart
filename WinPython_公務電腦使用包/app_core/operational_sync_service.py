@@ -615,7 +615,14 @@ class OperationalSyncService:
                     from app_core import site_observation
 
                     outgoing = site_observation.outgoing(entry)
-                    response = self._post_event(outgoing)
+                    try:
+                        response = self._post_event(outgoing)
+                    except (TimeoutError, urllib.error.URLError) as exc:
+                        # Only the event endpoint deduplicates by event_id. Never retry credentials here.
+                        if (outgoing.get("record_type") != "login" or not outgoing.get("event_id")
+                                or not isinstance(getattr(exc, "reason", exc), TimeoutError)):
+                            raise
+                        response = self._post_event(outgoing)
                     if str(response.get("ack_id") or "") != str(entry.get("event_id") or ""):
                         raise RuntimeError("NAS 後台事件同步失敗：未收到正確確認。")
                     site_observation.acknowledge(outgoing)
